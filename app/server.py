@@ -55,6 +55,7 @@ from fastapi.responses import (HTMLResponse, JSONResponse, StreamingResponse,
 from .registry import Registry, Project, RegistryWriteError, LaunchProfiles, clean_profile
 from . import onboarding
 from . import devices as devmod
+from . import devicepower
 from . import repostatus
 from . import hoststats
 from .ui import INDEX_HTML
@@ -154,6 +155,9 @@ LAUNCH_PROFILES = LaunchProfiles(Path(CFG.get(
 # Device inventory (phones / tablets / headsets) — see app/devices.py.
 DEVICES_PATH = Path(CFG.get("devices_path", str(REGISTRY_PATH.parent / "devices.json"))).expanduser()
 DEVICES = devmod.DeviceStore(DEVICES_PATH, _adb_path)
+# Timed "stay awake" holds from the device panel (Android / Quest).
+POWER = devicepower.PowerHolds(Path(CFG.get("device_power_path", str(DEVICES_PATH.parent / "device_power.json"))).expanduser(),
+                               _adb_path, DEVICES)
 app = FastAPI(title="Unity Build Server")
 
 
@@ -655,6 +659,12 @@ async def run_build(build: Build, project: Project) -> None:
         # Launch plan (Android): a TSV of "<adb serial>\t<keep-awake min>\t<args>",
         # one line per target. build.sh looks up each serial when it launches the app.
         "UBS_LAUNCH_PLAN": launch_plan_file,
+        # Android targets that are Quests (keep-awake = proximity override;
+        # other Android = "stay awake while charging"), and targets held awake
+        # from the device panel — build.sh leaves their keep-awake alone.
+        "UBS_QUEST_SERIALS": " ".join(t for i, t in zip(build.deployed_to, transports)
+                                      if (DEVICES.get(i) or {}).get("kind") == "quest"),
+        "UBS_HELD_AWAKE": " ".join(POWER.held_transports()) if platform == "android" else "",
         "UBS_CLEAN_IGNORED": "1" if project.clean_ignored else "0",
         "UBS_OUTPUT_DIR": str(out_dir),
         "UBS_XCODE_BUILD_DIR": str(out_dir / "xcode"),
@@ -975,6 +985,7 @@ async def _startup() -> None:
         print(f"[launch profiles] migration skipped: {e!r}", flush=True)
     asyncio.create_task(worker_loop())
     asyncio.create_task(hoststats.sampler(_build_pid))
+    asyncio.create_task(POWER.run())
     # A clone that was mid-download when the server stopped picks up where it
     # left off (the project dir and record are already there).
     for p in reg.list():
@@ -1451,6 +1462,7 @@ async def api_devices(refresh: bool = Query(default=False)):
     """Every known device with live state. Scans adb + devicectl (cached a few
     seconds, so the UI can poll); refresh=1 forces a fresh scan."""
     devs = await DEVICES.scan(max_age=0 if refresh else 5)
+    devs = [{**d, "hold": POWER.info(d["id"])} for d in devs]
     return {"devices": devs, "errors": DEVICES.last_errors,
             "kinds": devmod.KIND_LABEL, "platform_kinds": devmod.PLATFORM_KINDS}
 
@@ -1487,10 +1499,54 @@ async def api_device_forget(dev_id: str, x_build_token: str = Header(default="")
     _check_token(x_build_token)
     if not DEVICES.forget(dev_id):
         raise HTTPException(status_code=404, detail="no such device")
+    POWER.forget(dev_id)
     for p in reg.list():
         if dev_id in (p.deploy_devices or []):
             reg.update(p.id, deploy_devices=[x for x in p.deploy_devices if x != dev_id])
     return {"removed": True}
+
+
+@app.get("/api/devices/{dev_id}/power")
+async def api_device_power(dev_id: str):
+    """Live screen / lock / battery state plus the device's stay-awake hold."""
+    await DEVICES.scan(max_age=5)
+    d = DEVICES.get(dev_id)
+    if not d:
+        raise HTTPException(status_code=404, detail="no such device")
+    return {"device": {**d, "hold": POWER.info(dev_id)}, "live": await POWER.status(d),
+            "max_minutes": devicepower.MAX_MINUTES}
+
+
+@app.post("/api/devices/{dev_id}/power")
+async def api_device_power_action(dev_id: str, request: Request, x_build_token: str = Header(default="")):
+    """{"action": "wake"} | {"action": "stay_awake", "minutes": N (0 = until idle)}
+    | {"action": "idle"}. Android / Quest only."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    action = body.get("action")
+    await DEVICES.scan(max_age=5)
+    d = DEVICES.get(dev_id)
+    if not d:
+        raise HTTPException(status_code=404, detail="no such device")
+    if d.get("platform") != "android":
+        raise HTTPException(status_code=400, detail="iOS devices can't be woken or held awake "
+                            "from the Mac — set Auto-Lock to Never on the device instead")
+    try:
+        if action == "wake":
+            await POWER.wake(d)
+        elif action == "stay_awake":
+            m = body.get("minutes", 60)
+            if isinstance(m, bool) or not isinstance(m, int):
+                raise ValueError("minutes must be a whole number (0 = until Idle)")
+            await POWER.hold(d, m)
+        elif action == "idle":
+            await POWER.idle(dev_id)
+        else:
+            raise ValueError("action must be wake, stay_awake or idle")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    d = DEVICES.get(dev_id)
+    return {"device": {**d, "hold": POWER.info(dev_id)}, "live": await POWER.status(d)}
 
 
 def _check_address(addr: str) -> str:

@@ -91,6 +91,22 @@ Per project (Edit):
 - **Default deploy targets** — one or more devices; Build / webhook deploys
   install to each one that's online and skip (and log) the rest.
 
+**Device panel** (click a device): install any compatible project's build with
+a launch profile, and power controls for Android / Quest:
+- **Wake** — screen on + dismiss a swipe lock screen (a PIN / pattern can't be
+  dismissed over adb; use swipe or none on farm devices). Every Android launch
+  after an install does this too, since an app started behind the lock screen
+  stays paused (black screen).
+- **Stay awake** for 15 min … 8 h, or until Idle — phones: Android's "Stay awake
+  while charging"; Quest: the proximity override ("act as worn"). The server
+  keeps the hold in `device_power.json` (`device_power_path`), re-applies it
+  every 30 s, and turns it off when it ends — a device that's offline then is
+  released when it's next seen. Builds leave held devices' keep-awake alone.
+- **Idle** — end the hold and turn the screen off.
+
+iOS has no host-side wake / unlock / keep-awake: use no passcode and
+Auto-Lock → Never on devices that live on a cable.
+
 **Quest over WiFi, no cable:** on the headset, Settings → System → Developer →
 Wireless debugging → *Pair device with pairing code*, then enter the address and
 code under Devices → **+ WiFi device** → Pair. Pair once; afterwards every scan
@@ -102,7 +118,8 @@ debugging.
 
 API: `GET /api/devices[?refresh=1]`, `GET /api/projects/{id}/devices`,
 `PATCH`/`DELETE /api/devices/{id}`, `POST /api/devices/pair` `{address, code}`,
-`POST /api/devices/connect` `{address}`. `POST /build/{id}` and
+`POST /api/devices/connect` `{address}`. `GET /api/devices/{id}/power` (live screen / lock / battery + hold),
+`POST /api/devices/{id}/power` `{action: wake | stay_awake | idle, minutes}`. `POST /build/{id}` and
 `POST /build/{id}/install/{build}` take an optional `{"devices": [ids]}`; log
 endpoints take `?device=<id>`.
 

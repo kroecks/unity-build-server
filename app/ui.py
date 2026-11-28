@@ -71,6 +71,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .dev:last-child { border-bottom:0; }
   .dev .grow { flex:1; min-width:0; }
   .dev button { padding:5px 9px; font-size:12px; }
+  .dev.click { cursor:pointer; border-radius:8px; }
+  .dev.click:hover { background:#20242d; }
+  .dp-sec { font-weight:600; font-size:14px; margin:16px 0 2px; padding-top:12px; border-top:1px solid #2a2f3a; }
+  .dp-power .row > * { min-width:0; }
+  #devPanel .meta { word-break:normal; overflow-wrap:anywhere; }
   .dot { width:9px; height:9px; border-radius:50%; background:#4b5563; flex:0 0 auto; }
   .dot.on { background:#22c55e; box-shadow:0 0 6px #22c55e88; }
   .dot.warn { background:#f59e0b; }
@@ -341,13 +346,42 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div class="modal" id="devInstall" style="display:none">
+<div class="modal" id="devPanel" style="display:none">
   <div class="modal-box">
     <div class="proj-head">
-      <b id="diTitle">Install to…</b>
-      <button class="sec" id="diClose" style="padding:6px 10px">✕</button>
+      <b id="dpTitle">Device</b>
+      <button class="sec" id="dpClose" style="padding:6px 10px">✕</button>
     </div>
-    <div class="meta" id="diSub"></div>
+    <div class="meta" id="dpSub"></div>
+    <div class="meta" id="dpLive"></div>
+
+    <div class="dp-sec">Power</div>
+    <div id="dpPower" class="dp-power">
+      <div class="row" style="margin-top:8px; align-items:center">
+        <button class="sec" id="dpWake" title="Turn the screen on and dismiss a swipe lock screen">☀ Wake</button>
+        <button class="sec" id="dpIdle" title="End any stay-awake hold and turn the screen off">☾ Idle</button>
+      </div>
+      <div class="row" style="margin-top:8px; align-items:center">
+        <select id="dpMins" aria-label="Stay awake for" style="flex:1">
+          <option value="15">for 15 min</option>
+          <option value="30">for 30 min</option>
+          <option value="60" selected>for 1 hour</option>
+          <option value="120">for 2 hours</option>
+          <option value="240">for 4 hours</option>
+          <option value="480">for 8 hours</option>
+          <option value="0">until Idle</option>
+        </select>
+        <button class="sec" id="dpStay" style="flex:1">Stay awake</button>
+      </div>
+      <div class="meta" id="dpHold"></div>
+      <div class="meta" id="dpPowerNote"></div>
+    </div>
+    <div class="meta" id="dpIosNote" style="display:none"></div>
+    <div class="meta" id="dpPowerErr" style="color:#fca5a5"></div>
+
+    <div class="dp-sec">Install</div>
+    <div class="meta" id="diBlocked"></div>
+    <div id="diForm">
     <label for="diProject">Project</label>
     <select id="diProject"></select>
     <label for="diBuild">Build</label>
@@ -360,6 +394,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="meta" id="diErr" style="color:#fca5a5"></div>
     <div class="btn-row">
       <button id="diGo">Install</button>
+    </div>
     </div>
   </div>
 </div>
@@ -442,24 +477,21 @@ function renderDevices() {
       (Quest: Developer Mode on, accept “Allow USB debugging”), or add one over WiFi.</div>`;
   }
   for (const d of DEVS) {
-    const row = document.createElement("div"); row.className = "dev";
+    const row = document.createElement("div"); row.className = "dev click";
+    row.title = "Device panel: install, wake, stay awake";
     const users = PROJS.filter(p => defaultIds(p).includes(d.id)).map(p => p.name);
     row.innerHTML = `
       <span class="${dotCls(d)}"></span>
       <div class="grow">
-        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span></div>
+        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span>${holdBadge(d)}</div>
         <div class="meta">${esc(devState(d))}${d.model && d.model !== d.name ? " · " + esc(d.model) : ""}
           · <span title="device id">${esc(d.id)}</span></div>
         ${users.length ? `<div class="meta">default for: ${users.map(esc).join(", ")}</div>` : ""}
       </div>
-      <button class="sec" data-a="inst">📲 Install to…</button>
       <button class="sec" data-a="ren" title="Rename">✎</button>
       <button class="sec" data-a="forget" title="Forget">✕</button>`;
-    const ib = row.querySelector('[data-a="inst"]');
-    const why = devInstallBlocker(d);
-    ib.disabled = !!why;
-    ib.title = why || "Install a build from any compatible project onto this device";
-    ib.onclick = () => installToDevice(d);
+    // The row opens the device panel; its own buttons keep their actions.
+    row.onclick = (e) => { if (!e.target.closest("button")) openDevicePanel(d.id); };
     row.querySelector('[data-a="ren"]').onclick = async () => {
       const n = prompt("Name for this device:", d.name); if (n === null) return;
       try { await api("PATCH", `/api/devices/${encodeURIComponent(d.id)}`, { name:n }); loadDevices(); }
@@ -757,14 +789,16 @@ function launchPayload(id, e) {
                                 : { target: id, profile: e.choice, args: "", keep_awake_minutes: e.awake };
 }
 
-// ---- Install to… from a device row --------------------------------------- //
-// The device is fixed; pick the project, one of its successful builds, and
-// (Android) how it launches. Same API as the build list's 📲 Install.
+// ---- device panel: power controls + Install to… ------------------------- //
+// Opened by clicking a device row. Power (Android / Quest): wake, stay awake
+// for a while (a server-side hold that ends on its own), idle. Install: pick
+// the project, one of its successful builds, and (Android) how it launches —
+// same API as the build list's 📲 Install.
 const devInstallProjects = (d) => PROJS.filter(p => !p.onboard_state && compatible(p, d));
 function devInstallBlocker(d) {
   if (!d.online) return d.state === "unauthorized"
-    ? "Accept the USB debugging prompt on the device first" : "Device is offline";
-  if (!devInstallProjects(d).length) return `No project deploys to ${d.kind_label || d.kind}`;
+    ? "Accept the USB debugging prompt on the device first." : "The device is offline — it can be installed to once it's seen again.";
+  if (!devInstallProjects(d).length) return `No project deploys to ${d.kind_label || d.kind} — allow that device kind in a project's settings.`;
   return "";
 }
 const isInstallable = (b) => b.has_artifact && !["install", "distribute"].includes(b.source);
@@ -774,19 +808,123 @@ function buildOptionText(b) {
   return bits.join(" · ") + (b.label ? ` · 🏷 ${b.label}` : "") + (isAab(b) ? " (AAB — can't sideload)" : "");
 }
 
-async function installToDevice(d) {
+// Stay-awake hold text: "awake · 42 min left (until 14:05)" / "awake until Idle".
+function fmtClock(t) { return new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
+function holdText(h, long) {
+  if (!h) return "";
+  if (h.pending_release) return long ? "Hold ended — it's released as soon as the device is seen again." : "release pending";
+  if (!h.until) return long ? `Staying awake until Idle (since ${fmtClock(h.since)}).` : "awake";
+  const left = h.until - Date.now() / 1000;
+  if (left <= 0) return long ? "Hold ended — releasing…" : "ending…";
+  const l =left >= 3600 ? `${Math.floor(left / 3600)} h ${Math.round(left % 3600 / 60)} min` : `${Math.max(1, Math.round(left / 60))} min`;
+  return long ? `Staying awake · ${l} left (until ${fmtClock(h.until)}).` : `awake ${l}`;
+}
+const holdBadge = (d) => d.hold ? ` <span class="badge amber" title="${esc(holdText(d.hold, true))}">☀ ${esc(holdText(d.hold, false))}</span>` : "";
+
+function liveText(lv) {
+  if (!lv || !Object.keys(lv).length) return "";
+  const bits = [];
+  if (lv.screen) bits.push(`screen ${lv.screen}${lv.locked === true ? " · locked" : lv.locked === false && lv.screen === "on" ? " · unlocked" : ""}`);
+  if (lv.battery != null) bits.push(`battery ${lv.battery}%${lv.charging ? " charging" : ""}${lv.power_source ? ` (${lv.power_source})` : ""}`);
+  if (lv.screen_timeout_s) bits.push(`sleeps after ${lv.screen_timeout_s >= 60 ? Math.round(lv.screen_timeout_s / 60) + " min" : lv.screen_timeout_s + " s"}`);
+  if (lv.stay_on_while_charging) bits.push("stay-awake-while-charging on");
+  return bits.join(" · ");
+}
+
+const DP = { id: null, seq: 0, timer: null, live: null };
+function closeDevicePanel() {
+  $("devPanel").style.display = "none";
+  DP.id = null; DP.seq++; clearInterval(DP.timer); DP.timer = null;
+}
+$("dpClose").onclick = closeDevicePanel;
+$("devPanel").onclick = (e) => { if (e.target === $("devPanel")) closeDevicePanel(); };
+
+// Header, live status and power controls from the latest device record.
+function renderPanelHead(d) {
+  const android = d.platform === "android";
+  $("dpTitle").textContent = d.name;
+  $("dpSub").textContent = `${d.kind_label || d.kind}${d.model && d.model !== d.name ? " · " + d.model : ""} · ${devState(d)}`;
+  $("dpLive").textContent = d.online && android ? (liveText(DP.live) || "") : "";
+  $("dpPower").style.display = android ? "block" : "none";
+  $("dpIosNote").style.display = android ? "none" : "block";
+  $("dpIosNote").innerHTML = android ? "" : `iOS can't be woken, unlocked or held awake from the Mac — there's no
+    devicectl / adb equivalent, and a passcode can only be entered on the device. For a device that lives on a
+    cable: no passcode (or one it never asks for), and Settings → Display &amp; Brightness → Auto-Lock → Never
+    (Low Power Mode forces 30 s, so keep that off). Apps launched while it's locked fail to open.`;
+  if (!android) return;
+  const h = d.hold;
+  $("dpWake").disabled = !d.online;
+  $("dpStay").disabled = !d.online;
+  $("dpIdle").disabled = !d.online && !h;
+  $("dpStay").textContent = h && !h.pending_release ? "Change hold" : "Stay awake";
+  $("dpHold").textContent = holdText(h, true);
+  $("dpPowerNote").textContent = d.kind === "quest"
+    ? "Quest: stay awake makes it act as worn (proximity override), so the display stays on and the app keeps running on the desk."
+    : "Stay awake uses Android's “Stay awake while charging” — it only holds while the device has power. Idle (or the hold ending) turns that setting off.";
+}
+
+async function refreshPanel() {
+  if (!DP.id) return;
+  const my = DP.seq;
+  try {
+    const r = await (await fetch(`/api/devices/${encodeURIComponent(DP.id)}/power`)).json();
+    if (my !== DP.seq || !r.device) return;
+    DP.live = r.live;
+    const i = DEVS.findIndex(x => x.id === r.device.id);
+    if (i >= 0) DEVS[i] = r.device;
+    renderPanelHead(r.device);
+  } catch(e) {}
+}
+
+async function powerAction(action, extra) {
+  const id = DP.id; if (!id) return;
+  const btns = ["dpWake", "dpStay", "dpIdle"].map($);
+  btns.forEach(b => b.disabled = true); $("dpPowerErr").textContent = "";
+  try {
+    const r = await api("POST", `/api/devices/${encodeURIComponent(id)}/power`, { action, ...extra });
+    if (DP.id !== id) return;
+    DP.live = r.live;
+    const i = DEVS.findIndex(x => x.id === r.device.id);
+    if (i >= 0) DEVS[i] = r.device;
+    renderPanelHead(r.device); renderDevices();
+  } catch(e) {
+    $("dpPowerErr").textContent = `${action.replace("_", " ")} failed: ${e.message}`;
+    const d = devById(id); if (d) renderPanelHead(d);
+  }
+}
+$("dpWake").onclick = () => powerAction("wake");
+$("dpStay").onclick = () => powerAction("stay_awake", { minutes: parseInt($("dpMins").value) || 0 });
+$("dpIdle").onclick = () => powerAction("idle");
+
+function openDevicePanel(id) {
+  const d = devById(id); if (!d) return;
+  closeDevicePanel();
+  DP.id = id; DP.live = null;
+  $("dpPowerErr").textContent = "";
+  renderPanelHead(d);
+  setupInstall(d);
+  $("devPanel").style.display = "flex";
+  if (d.platform === "android") {
+    refreshPanel();
+    DP.timer = setInterval(refreshPanel, 10000);   // live screen state + hold countdown
+  }
+}
+
+function setupInstall(d) {
+  const why = devInstallBlocker(d);
+  $("diBlocked").textContent = why;
+  $("diForm").style.display = why ? "none" : "block";
+  $("diErr").textContent = ""; $("diErr").style.color = "#fca5a5";
+  if (why) return;
   const projs = devInstallProjects(d);
-  if (!projs.length) return;
   const withLaunch = d.platform === "android";
   const lastKey = "ubs_devinstall_" + d.id;
   let last = ""; try { last = localStorage.getItem(lastKey) || ""; } catch(e) {}
   let proj = projs.find(p => p.id === last) || projs.find(p => defaultIds(p).includes(d.id)) || projs[0];
   let builds = [], entry = null, entryDefault = "";
+  const panelSeq = DP.seq;
   let seq = 0;   // drops a stale build list if the project changes mid-fetch
 
-  $("diTitle").textContent = `Install to ${d.name}`;
-  $("diSub").textContent = `${d.kind_label || d.kind} · ${devState(d)}`;
-  $("diErr").textContent = "";
   $("diLaunchWrap").style.display = withLaunch ? "block" : "none";
   $("diProject").innerHTML = projs.map(p =>
     `<option value="${esc(p.id)}" ${p.id === proj.id ? "selected" : ""}>${esc(p.name)}</option>`).join("");
@@ -820,7 +958,7 @@ async function installToDevice(d) {
       const r = await (await fetch(`/api/builds?project_id=${encodeURIComponent(proj.id)}&state=success&limit=200`)).json();
       list = (r.builds || []).filter(isInstallable);
     } catch(e) { $("diErr").textContent = "Couldn't load builds: " + e.message; }
-    if (my !== seq) return;
+    if (my !== seq || panelSeq !== DP.seq) return;
     builds = list;
     const first = builds.find(b => !isAab(b)) || builds[0];
     $("diBuild").innerHTML = builds.length
@@ -836,25 +974,24 @@ async function installToDevice(d) {
     drawLaunch(); loadBuilds();
   };
   $("diBuild").onchange = update;
-  const close = () => { $("devInstall").style.display = "none"; seq++; };
-  $("diClose").onclick = close;
-  $("devInstall").onclick = (e) => { if (e.target === $("devInstall")) close(); };
   $("diGo").onclick = async () => {
     const b = picked(); if (!b) return;
     const body = { devices: [d.id] };
     if (withLaunch) body.launches = [launchPayload(d.id, entry)];
-    $("diGo").disabled = true; $("diGo").textContent = "Installing…"; $("diErr").textContent = "";
+    $("diGo").disabled = true; $("diGo").textContent = "Installing…";
+    $("diErr").textContent = ""; $("diErr").style.color = "#fca5a5";
     try {
       await api("POST", `/build/${proj.id}/install/${b.id}`, body);
       try { localStorage.setItem(lastKey, proj.id); } catch(e) {}
-      close(); refreshStatus();
-    } catch(e) { $("diErr").textContent = "Install failed: " + e.message; $("diGo").disabled = false; }
-    finally { $("diGo").textContent = "Install"; }
+      $("diErr").style.color = "#86efac";
+      $("diErr").textContent = `✓ Install queued — ${proj.name} ${b.version_label || ""} → ${d.name}. Progress is in the build list.`;
+      refreshStatus();
+    } catch(e) { $("diErr").textContent = "Install failed: " + e.message; }
+    finally { $("diGo").textContent = "Install"; update(); }
   };
 
   drawLaunch();
-  $("devInstall").style.display = "flex";
-  await loadBuilds();
+  loadBuilds();
 }
 
 // Chips on each project card: its default targets with live status.
@@ -2168,7 +2305,7 @@ refreshHost();
 setInterval(refreshHost, 3000);
 refreshStatus();
 setInterval(refreshStatus, 4000);  // keep the page live without a reload
-setInterval(() => { if ($("picker").style.display === "none" && $("devInstall").style.display === "none") loadDevices(); }, 15000);
+setInterval(() => { if ($("picker").style.display === "none" && $("devPanel").style.display === "none") loadDevices(); }, 15000);
 </script>
 </body>
 </html>

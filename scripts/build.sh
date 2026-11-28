@@ -30,6 +30,9 @@
 #                        args go to `am start -e unity "<args>"`; keep-awake > 0
 #                        holds the device awake that long. A serial with no line
 #                        (or no file) gets a plain launch.
+#   UBS_QUEST_SERIALS    Android: the targets that are Quests (keep-awake differs)
+#   UBS_HELD_AWAKE       Android: targets held awake from the device panel; their
+#                        keep-awake is left to the server
 
 set -euo pipefail
 
@@ -188,24 +191,50 @@ install_apk_to_device() {
   return 1
 }
 
+# Wake the screen and dismiss a swipe-only lock screen before launching: a
+# Unity app started behind the keyguard stays paused (black screen, no
+# progress) until someone swipes. A PIN / pattern lock can't be dismissed over
+# adb — use swipe or None on build-farm devices. Never fails the build.
+wake_android() {
+  local serial="$1"
+  "$ADB" -s "$serial" shell 'input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard' >/dev/null 2>&1 || true
+}
+
+# Is this serial in a space-separated list?
+_in_list() { [[ " ${2:-} " == *" $1 "* ]]; }
+
 # Launch setting "keep awake N min" (from the launch plan; 0 = off):
-# make the Quest act as if it's on someone's head for N minutes, so
-# the display stays on and the app isn't paused while the headset sits on the
-# desk (e.g. to finish a first-launch download). Same broadcast MQDH's
-# "disable proximity sensor" toggle sends. A detached timer sends
-# automation_disable afterwards; it holds none of build.sh's output, so the
-# build finishes right away. A newer deploy to the same headset takes over the
-# timer (per-serial token file), so an older timer never cuts a newer one short.
-# Never fails the build.
+#   Quest   act as if it's on someone's head for N minutes, so the display
+#           stays on and the app isn't paused while the headset sits on the
+#           desk (e.g. to finish a first-launch download). Same broadcast
+#           MQDH's "disable proximity sensor" toggle sends.
+#   other   Android's "Stay awake while charging" for N minutes (holds only
+#           while the device has power — USB counts).
+# A detached timer undoes it afterwards; it holds none of build.sh's output, so
+# the build finishes right away. A newer deploy to the same device takes over
+# the timer (per-serial token file), so an older timer never cuts a newer one
+# short. Devices held awake from the UI's device panel (UBS_HELD_AWAKE) are
+# left alone: the server owns their hold and its end time. Never fails the build.
 keep_awake_android() {
-  local serial="$1" mins="${2:-0}" secs state_dir token_file token
+  local serial="$1" mins="${2:-0}" secs state_dir token_file token on off what
   [[ "$mins" =~ ^[0-9]+$ ]] && (( mins >= 1 )) || return 0
-  secs=$(( mins * 60 ))
-  if ! "$ADB" -s "$serial" shell am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1; then
-    log "  (keep-awake: proximity override failed on $serial — not a Quest, or adb dropped)"
+  if _in_list "$serial" "${UBS_HELD_AWAKE:-}"; then
+    echo "  Keep-awake: $serial is held awake from the device panel — leaving its hold as is." >&2
     return 0
   fi
-  "$ADB" -s "$serial" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+  secs=$(( mins * 60 ))
+  if _in_list "$serial" "${UBS_QUEST_SERIALS:-}"; then
+    on="am broadcast -a com.oculus.vrpowermanager.prox_close"
+    off="am broadcast -a com.oculus.vrpowermanager.automation_disable"
+    what="will act as worn"
+  else
+    on="svc power stayon true"; off="svc power stayon false"
+    what="will stay awake while charging"
+  fi
+  if ! "$ADB" -s "$serial" shell "$on" >/dev/null 2>&1; then
+    log "  (keep-awake: couldn't reach $serial — adb dropped?)"
+    return 0
+  fi
   state_dir="${TMPDIR:-/tmp}/ubs-keep-awake"
   mkdir -p "$state_dir" 2>/dev/null || true
   token_file="$state_dir/${serial//[^A-Za-z0-9._-]/_}"
@@ -214,15 +243,15 @@ keep_awake_android() {
   (
     trap '' HUP
     sleep "$secs"
-    # Only revert if no newer deploy to this headset has taken over.
+    # Only revert if no newer deploy to this device has taken over.
     if [[ "$(cat "$token_file" 2>/dev/null)" == "$token" ]]; then
-      "$ADB" -s "$serial" shell am broadcast -a com.oculus.vrpowermanager.automation_disable >/dev/null 2>&1 || true
+      "$ADB" -s "$serial" shell "$off" >/dev/null 2>&1 || true
       rm -f "$token_file"
     fi
   ) </dev/null >/dev/null 2>&1 &
   disown $! 2>/dev/null || true
-  log "  Keep-awake: $serial will act as worn for ${mins} min (then the proximity sensor is back to normal)."
-  echo "    End it early: $ADB -s $serial shell am broadcast -a com.oculus.vrpowermanager.automation_disable" >&2
+  log "  Keep-awake: $serial $what for ${mins} min."
+  echo "    End it early: $ADB -s $serial shell $off" >&2
 }
 
 # This serial's launch settings from the plan -> PLAN_AWAKE (minutes, 0 = off)
@@ -264,6 +293,7 @@ launch_android_app_with_args() {
 launch_android_app() {
   local serial="$1"
   read_launch_plan "$serial"
+  wake_android "$serial"
   keep_awake_android "$serial" "$PLAN_AWAKE"
   [[ -n "${UBS_BUNDLE_ID:-}" ]] || { log "No package name set — not launching."; return 0; }
   if [[ -n "$PLAN_ARGS" ]]; then
