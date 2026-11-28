@@ -341,6 +341,29 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="devInstall" style="display:none">
+  <div class="modal-box">
+    <div class="proj-head">
+      <b id="diTitle">Install to…</b>
+      <button class="sec" id="diClose" style="padding:6px 10px">✕</button>
+    </div>
+    <div class="meta" id="diSub"></div>
+    <label for="diProject">Project</label>
+    <select id="diProject"></select>
+    <label for="diBuild">Build</label>
+    <select id="diBuild"></select>
+    <div class="meta" id="diBuildInfo"></div>
+    <div id="diLaunchWrap">
+      <label>Launch</label>
+      <div id="diLaunch"></div>
+    </div>
+    <div class="meta" id="diErr" style="color:#fca5a5"></div>
+    <div class="btn-row">
+      <button id="diGo">Install</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const $ = id => document.getElementById(id);
 const token = () => $("token").value;
@@ -429,8 +452,14 @@ function renderDevices() {
           · <span title="device id">${esc(d.id)}</span></div>
         ${users.length ? `<div class="meta">default for: ${users.map(esc).join(", ")}</div>` : ""}
       </div>
+      <button class="sec" data-a="inst">📲 Install to…</button>
       <button class="sec" data-a="ren" title="Rename">✎</button>
       <button class="sec" data-a="forget" title="Forget">✕</button>`;
+    const ib = row.querySelector('[data-a="inst"]');
+    const why = devInstallBlocker(d);
+    ib.disabled = !!why;
+    ib.title = why || "Install a build from any compatible project onto this device";
+    ib.onclick = () => installToDevice(d);
     row.querySelector('[data-a="ren"]').onclick = async () => {
       const n = prompt("Name for this device:", d.name); if (n === null) return;
       try { await api("PATCH", `/api/devices/${encodeURIComponent(d.id)}`, { name:n }); loadDevices(); }
@@ -490,12 +519,7 @@ function pickDevices(p, { title, go, multi = true, launch = false }) {
   const withLaunch = launch && (p.platform || "ios") === "android";
   const plan = new Map();   // target id -> { choice: ""|name|CUSTOM, args }
   const planFor = (id) => {
-    if (!plan.has(id)) {
-      const dl = p.default_launches || {};
-      const name = id in dl ? dl[id] : (p.default_launch_profile || "");
-      const lp = lpByName(name);
-      plan.set(id, { choice: lp ? name : "", args: "", awake: lp ? lp.keep_awake_minutes || 0 : 0 });
-    }
+    if (!plan.has(id)) plan.set(id, defaultLaunchEntry(p, id));
     return plan.get(id);
   };
   return new Promise(async resolve => {
@@ -561,12 +585,7 @@ function pickDevices(p, { title, go, multi = true, launch = false }) {
     $("pickGo").onclick = () => {
       const ids = [...checked];
       if (!withLaunch) return close(ids);
-      close({ ids, launches: ids.map(id => {
-        const e = planFor(id);
-        // keep_awake_minutes is always sent: the row shows it and may override the profile's.
-        return e.choice === LP_CUSTOM ? { target: id, profile: "", args: e.args, keep_awake_minutes: e.awake }
-                                      : { target: id, profile: e.choice, args: "", keep_awake_minutes: e.awake };
-      }) });
+      close({ ids, launches: ids.map(id => launchPayload(id, planFor(id))) });
     };
     render();
     $("picker").style.display = "flex";
@@ -721,6 +740,121 @@ async function installTo(projectId, buildId, btn) {
   try { await api("POST", `/build/${projectId}/install/${buildId}`, body); refreshStatus(); }
   catch(e){ alert("Install failed: " + e.message); }
   finally { if (btn) { btn.disabled = false; btn.textContent = "📲 Install"; } }
+}
+
+// A target's launch settings as the project would launch it by default: its
+// per-target default, else the project's default profile, else a plain launch.
+function defaultLaunchEntry(p, id) {
+  const dl = p.default_launches || {};
+  const name = id in dl ? dl[id] : (p.default_launch_profile || "");
+  const lp = lpByName(name);
+  return { choice: lp ? name : "", args: "", awake: lp ? lp.keep_awake_minutes || 0 : 0 };
+}
+// A launchRow entry as a launch-plan entry for the install / build API.
+// keep_awake_minutes is always sent: the row shows it and may override the profile's.
+function launchPayload(id, e) {
+  return e.choice === LP_CUSTOM ? { target: id, profile: "", args: e.args, keep_awake_minutes: e.awake }
+                                : { target: id, profile: e.choice, args: "", keep_awake_minutes: e.awake };
+}
+
+// ---- Install to… from a device row --------------------------------------- //
+// The device is fixed; pick the project, one of its successful builds, and
+// (Android) how it launches. Same API as the build list's 📲 Install.
+const devInstallProjects = (d) => PROJS.filter(p => !p.onboard_state && compatible(p, d));
+function devInstallBlocker(d) {
+  if (!d.online) return d.state === "unauthorized"
+    ? "Accept the USB debugging prompt on the device first" : "Device is offline";
+  if (!devInstallProjects(d).length) return `No project deploys to ${d.kind_label || d.kind}`;
+  return "";
+}
+const isInstallable = (b) => b.has_artifact && !["install", "distribute"].includes(b.source);
+const isAab = (b) => /\.aab$/i.test(b.artifact || "");
+function buildOptionText(b) {
+  const bits = [b.version_label || "build", b.commit_short, b.created_iso].filter(Boolean);
+  return bits.join(" · ") + (b.label ? ` · 🏷 ${b.label}` : "") + (isAab(b) ? " (AAB — can't sideload)" : "");
+}
+
+async function installToDevice(d) {
+  const projs = devInstallProjects(d);
+  if (!projs.length) return;
+  const withLaunch = d.platform === "android";
+  const lastKey = "ubs_devinstall_" + d.id;
+  let last = ""; try { last = localStorage.getItem(lastKey) || ""; } catch(e) {}
+  let proj = projs.find(p => p.id === last) || projs.find(p => defaultIds(p).includes(d.id)) || projs[0];
+  let builds = [], entry = null, entryDefault = "";
+  let seq = 0;   // drops a stale build list if the project changes mid-fetch
+
+  $("diTitle").textContent = `Install to ${d.name}`;
+  $("diSub").textContent = `${d.kind_label || d.kind} · ${devState(d)}`;
+  $("diErr").textContent = "";
+  $("diLaunchWrap").style.display = withLaunch ? "block" : "none";
+  $("diProject").innerHTML = projs.map(p =>
+    `<option value="${esc(p.id)}" ${p.id === proj.id ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+
+  const picked = () => builds.find(b => b.id === $("diBuild").value);
+  const update = () => {
+    const b = picked();
+    $("diGo").disabled = !b || isAab(b);
+    $("diBuildInfo").textContent = !b ? "" : isAab(b)
+      ? "This build is an AAB (Play Store bundle) — adb can't install it. Pick an APK build."
+      : (b.deploy && (b.device_names || []).length ? `originally deployed to ${b.device_names.join(", ")}` : "");
+  };
+  const drawLaunch = () => {
+    if (!withLaunch) return;
+    // Switching project resets the launch to that project's default for this
+    // device — unless it was changed by hand, in which case it's kept.
+    const fresh = defaultLaunchEntry(proj, d.id);
+    if (!entry || JSON.stringify(entry) === entryDefault) entry = fresh;
+    entryDefault = JSON.stringify(fresh);
+    $("diLaunch").innerHTML = "";
+    const lr = launchRow(entry);
+    lr.style.padding = "0"; lr.style.borderBottom = "none";   // no picker-row indent here
+    $("diLaunch").appendChild(lr);
+  };
+  const loadBuilds = async () => {
+    const my = ++seq;
+    $("diBuild").innerHTML = "<option>Loading…</option>"; $("diBuild").disabled = true;
+    $("diGo").disabled = true; $("diBuildInfo").textContent = "";
+    let list = [];
+    try {
+      const r = await (await fetch(`/api/builds?project_id=${encodeURIComponent(proj.id)}&state=success&limit=200`)).json();
+      list = (r.builds || []).filter(isInstallable);
+    } catch(e) { $("diErr").textContent = "Couldn't load builds: " + e.message; }
+    if (my !== seq) return;
+    builds = list;
+    const first = builds.find(b => !isAab(b)) || builds[0];
+    $("diBuild").innerHTML = builds.length
+      ? builds.map(b => `<option value="${esc(b.id)}" ${b === first ? "selected" : ""} ${isAab(b) ? "disabled" : ""}>${esc(buildOptionText(b))}</option>`).join("")
+      : "<option value=''>No successful builds with an artifact — build this project first</option>";
+    $("diBuild").disabled = !builds.length;
+    update();
+  };
+
+  $("diProject").onchange = () => {
+    proj = projs.find(p => p.id === $("diProject").value) || projs[0];
+    $("diErr").textContent = "";
+    drawLaunch(); loadBuilds();
+  };
+  $("diBuild").onchange = update;
+  const close = () => { $("devInstall").style.display = "none"; seq++; };
+  $("diClose").onclick = close;
+  $("devInstall").onclick = (e) => { if (e.target === $("devInstall")) close(); };
+  $("diGo").onclick = async () => {
+    const b = picked(); if (!b) return;
+    const body = { devices: [d.id] };
+    if (withLaunch) body.launches = [launchPayload(d.id, entry)];
+    $("diGo").disabled = true; $("diGo").textContent = "Installing…"; $("diErr").textContent = "";
+    try {
+      await api("POST", `/build/${proj.id}/install/${b.id}`, body);
+      try { localStorage.setItem(lastKey, proj.id); } catch(e) {}
+      close(); refreshStatus();
+    } catch(e) { $("diErr").textContent = "Install failed: " + e.message; $("diGo").disabled = false; }
+    finally { $("diGo").textContent = "Install"; }
+  };
+
+  drawLaunch();
+  $("devInstall").style.display = "flex";
+  await loadBuilds();
 }
 
 // Chips on each project card: its default targets with live status.
@@ -2034,7 +2168,7 @@ refreshHost();
 setInterval(refreshHost, 3000);
 refreshStatus();
 setInterval(refreshStatus, 4000);  // keep the page live without a reload
-setInterval(() => { if ($("picker").style.display === "none") loadDevices(); }, 15000);
+setInterval(() => { if ($("picker").style.display === "none" && $("devInstall").style.display === "none") loadDevices(); }, 15000);
 </script>
 </body>
 </html>
