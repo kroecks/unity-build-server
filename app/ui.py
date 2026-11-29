@@ -2225,6 +2225,15 @@ async function hdAct(id, btn) {
   catch(e) { alert("Failed: " + e.message); }
   hdLoad();
 }
+// From the load bar: jump to the Storage panel, scanning first if there's
+// nothing (or only a pre-restart report) to show.
+function openStorage() {
+  if (!$("mtBuilds").classList.contains("active")) $("mtBuilds").click();
+  const head = $("hdPanel").previousElementSibling, bar = $("hostBar");
+  const y = head.getBoundingClientRect().top + window.scrollY - bar.getBoundingClientRect().height - 12;
+  window.scrollTo({top: Math.max(0, y), behavior: "smooth"});
+  if ((!HD || !HD.report || HD.report.stale) && !(HD && HD.state === "scanning")) hdScan(false);
+}
 $("scanHostDisk").onclick = e => hdScan(e.shiftKey);
 $("clearLogs").onclick = async () => {
   const days = +$("logAge").value;
@@ -3044,7 +3053,7 @@ async function refreshHost(){
            `${fmtBytes(mem.used)} / ${fmtBytes(mem.total)}` + (swapped ? " · swap" : ""),
            s.mem, lvlClass(mem.pct + (swapped ? 10 : 0), 75, 90));
   setMeter("hmDisk", fullest && fullest.pct, pctTxt(fullest && fullest.pct),
-           fullest ? `${fmtBytes(fullest.free)} free` : "",
+           fullest ? `${fmtBytes(fullest.free)} free · breakdown ›` : "",
            s.disk, lvlClass(fullest && fullest.pct, 80, 92));
 
   // Headroom verdict: CPU averaged over the last minute (a burst isn't "full"),
@@ -3080,6 +3089,17 @@ async function refreshHost(){
   }
   for (const d of disks)
     row("Volume", `<span class="sha">${esc(d.path)}</span> ${Math.round(d.pct)}% · ${fmtBytes(d.free)} free of ${fmtBytes(d.total)}`);
+  const hr = HD && HD.report;
+  const hdg = hr ? Object.values(hr.groups || {}) : [];
+  const hdRecl = hdg.reduce((a, x) => a + (x.reclaimable || 0), 0);
+  const hdUnused = hdg.reduce((a, x) => a + (x.unused || 0), 0);
+  row("Storage", (HD && HD.state === "scanning" ? "measuring… " : "")
+      + (hr ? `${fmtBytes(hdRecl)} reclaimable` + (hdUnused ? ` · ${fmtBytes(hdUnused)} unused installs/caches` : "")
+              + ` <span class="subj">(scanned ${ago(hr.measured_at)})</span>`
+            : '<span class="subj">not scanned yet</span>')
+      + `<br><span style="display:inline-flex; gap:6px; margin-top:4px">
+          <button class="sec" data-storage="open" style="padding:4px 10px; font-size:12px">${hr ? "Breakdown & cleanup →" : "Scan disk →"}</button>
+          <button class="sec" data-storage="logs" style="padding:4px 10px; font-size:12px">Clear logs</button></span>`);
   if (!h.psutil) row("", '<span class="subj">psutil not installed — CPU is estimated from load average; no I/O or per-build stats.</span>');
   $("hbDetail").innerHTML = rows.join("");
 }
@@ -3097,7 +3117,12 @@ async function refreshHost(){
     if (bar.getAttribute("aria-expanded") === "true" && Math.abs(window.scrollY - openedAtY) > 60)
       setOpen(false);
   }, {passive: true});
-  bar.addEventListener("click", toggle);
+  bar.addEventListener("click", e => {
+    const b = e.target.closest("[data-storage]");
+    if (b) { e.stopPropagation(); b.dataset.storage === "logs" ? $("clearLogs").click() : openStorage(); return; }
+    if (e.target.closest("#hmDisk")) { e.stopPropagation(); openStorage(); return; }
+    toggle();
+  });
   bar.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshHost(); });
 })();
