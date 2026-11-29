@@ -232,6 +232,42 @@ Sampled every 3 s by the server (`psutil`, in requirements.txt; without it
 CPU falls back to load average and the I/O / per-build rows are hidden).
 API: `GET /api/host`.
 
+## Storage: what fills the disk, and getting it back
+
+The **Storage** section answers what's using the mini's own disk (where macOS,
+Unity, Xcode and caches live — clones and builds can sit on the USB drive) and
+how much room is left. Tap **Scan**; it measures in the background (the first
+scan walks Xcode and each editor, a minute or so; later scans reuse those sizes
+until the folder changes — shift-click Scan to force a full re-measure).
+
+- **Build tools** — each Unity editor and its build-support modules, every
+  Xcode, simulator runtimes. Each says which projects need it (the editor
+  version is read from each clone's `ProjectVersion.txt`, so a branch that
+  bumps Unity counts; iOS / Android modules are matched to project platforms).
+  Unused ones can be uninstalled from here: editors via `unity uninstall`,
+  modules by removing the folder and unticking it in the editor's
+  `modules.json` (so the next build that needs it reinstalls it), simulator
+  runtimes via `xcrun simctl runtime delete` (builds go to real devices, so
+  simulators are never needed). The active Xcode can't be deleted.
+- **Caches** — DerivedData, Gradle, Unity package cache, Homebrew, iOS
+  DeviceSupport symbol folders (matched to the OS of your known iPhones/iPads),
+  manual Xcode archives (flagged: they hold dSYMs for shipped builds).
+- **Logs** — **Clear logs** empties all of them at once: old build logs (keeps
+  each project's newest build and newest success, and anything running),
+  finished Launch-tab runs and their device logs (keeps running runs and the
+  newest finished one), finished onboarding logs, the server's output log, Unity / Hub logs, crash
+  reports, simulator and Gradle daemon logs. Pick "older than 7 / 30 days" to
+  keep recent ones.
+- **Room for more** — spare space after a safety reserve (host: max(20 GB,
+  10%); other volumes: max(10 GB, 5%)), as "N more Unity versions" on the host
+  and "N more projects" on each volume projects use (average clone + Library +
+  kept builds).
+
+Toolchain and cache removals wait while a build runs; something a project
+still needs asks for an extra confirmation. API: `GET /api/hostdisk`,
+`POST /api/hostdisk/scan[?force=1]`, `POST /api/hostdisk/clean`
+`{ids, force}`, `POST /api/hostdisk/clear-logs` `{older_than_days}`.
+
 ## One-time setup on the Mac mini
 
 ```bash
@@ -309,6 +345,7 @@ app/ui.py            the phone + config web UI
 app/runner.py        detached build runner (lets builds outlive the server)
 app/hoststats.py     CPU / memory / disk sampler for the load bar
 app/launchruns.py    launch plans + runs (Launch tab): deploy, launch, log tails, auto-stop
+app/hostdisk.py      storage breakdown, who-needs-what, cleanup, capacity
 scripts/build.sh     the build pipeline (all inputs via env from the server)
 config/config.example.json
 config/com.local.unitybuild.plist

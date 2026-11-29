@@ -34,6 +34,11 @@ Endpoints
   POST /api/launch-runs/{id}/stop | /extend
   GET  /api/launch-runs/{id}/logs/{n}[/raw]?kind=device|deploy|crash
   GET  /api/launch-runs/{id}/zip      every log of a run, zipped
+  GET  /api/hostdisk          what fills the disks: toolchains, caches, logs,
+                              projects; who needs each; capacity estimate
+  POST /api/hostdisk/scan     re-measure (?force=1 re-walks big installs too)
+  POST /api/hostdisk/clean    reclaim items by id (token)
+  POST /api/hostdisk/clear-logs   clear every log item (token)
 
 Security unchanged from before: bind to the LAN IP, token on /build, HMAC on
 the webhook, no request input is ever passed through a shell string.
@@ -67,6 +72,7 @@ from . import devicepower
 from . import repostatus
 from . import hoststats
 from . import launchruns
+from . import hostdisk
 from .ui import INDEX_HTML
 
 # --------------------------------------------------------------------------- #
@@ -2380,6 +2386,99 @@ async def api_disk():
         "project_count": len(projects),
         "projects": projects,
     }
+
+
+# --------------------------------------------------------------------------- #
+# Host disk: what's using the space, who needs it, and reclaiming it
+# --------------------------------------------------------------------------- #
+
+def _log_keep_ids() -> set:
+    """Build logs that "Clear logs" never removes: anything in flight, and each
+    project's newest build and newest success (the card links to both)."""
+    keep = {b.id for b in QUEUE}
+    if CURRENT:
+        keep.add(CURRENT.id)
+    newest, ok = set(), set()
+    for b in HISTORY:                       # newest first
+        if b.project_id not in newest:
+            newest.add(b.project_id); keep.add(b.id)
+        if b.state == "success" and b.project_id not in ok:
+            ok.add(b.project_id); keep.add(b.id)
+    return keep
+
+
+def _hostdisk_projects() -> list:
+    return [{"id": p.id, "name": p.name, "platform": p.platform,
+             "unity_version": p.unity_version, "local_path": p.local_path,
+             "ready": p.ready} for p in reg.list()]
+
+
+def _launch_delete_quiet(run_id: str) -> bool:
+    try:
+        return LAUNCH_RUNS.delete(run_id)
+    except (launchruns.Conflict, KeyError):   # started running meanwhile, or not a run dir
+        return False
+
+
+hostdisk.CTX = hostdisk.Context(
+    log_dir=LOG_DIR,
+    output_root=OUTPUT_ROOT,
+    builds_root=BUILDS_ROOT,
+    cache_path=REGISTRY_PATH.parent / "hostdisk_cache.json",
+    server_logs=[Path(__file__).resolve().parent.parent / "dev" / "server.log"],
+    projects=_hostdisk_projects,
+    devices=lambda: DEVICES.list(),
+    busy=lambda: bool(CURRENT and CURRENT.state == "running"),
+    log_keep=_log_keep_ids,
+    history_ids=lambda: {b.id for b in HISTORY},
+    launch_dir=LOG_DIR / "runs",
+    launch_active=lambda: set(LAUNCH_RUNS.active),
+    launch_delete=_launch_delete_quiet,
+)
+hostdisk.load_persisted()
+
+
+@app.get("/api/hostdisk")
+async def api_hostdisk():
+    """Last scan's report (sizes, who needs what, capacity) plus scan progress."""
+    return hostdisk.status()
+
+
+@app.post("/api/hostdisk/scan")
+async def api_hostdisk_scan(force: bool = Query(default=False)):
+    """Measure in the background; poll GET /api/hostdisk. Big installs (editors,
+    Xcode) reuse their cached size unless force=1."""
+    started = hostdisk.start_scan(force)
+    return {"started": started, **hostdisk.status()}
+
+
+@app.post("/api/hostdisk/clean")
+async def api_hostdisk_clean(request: Request, x_build_token: str = Header(default="")):
+    """Body: {"ids": [...item ids from the report], "force": false}. force lets
+    you remove something a project still needs (it gets reinstalled by its next
+    build). Toolchain changes are refused while a build runs. Rescans after."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    ids = [str(i) for i in (body.get("ids") or [])][:200]
+    if not ids:
+        raise HTTPException(status_code=400, detail="no ids")
+    results = await asyncio.to_thread(hostdisk.clean, ids, bool(body.get("force")),
+                                      float(body.get("older_than_days") or 0))
+    hostdisk.start_scan()
+    return {"results": results}
+
+
+@app.post("/api/hostdisk/clear-logs")
+async def api_hostdisk_clear_logs(request: Request, x_build_token: str = Header(default="")):
+    """Clear every log on the machine the server knows about: old build logs
+    (keeps in-flight + each project's newest / newest success), finished
+    onboarding logs, the server's output log, Unity / Hub / crash / simulator /
+    Gradle daemon logs. Body: {"older_than_days": N} to keep recent ones."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    results = await asyncio.to_thread(hostdisk.clear_logs, float(body.get("older_than_days") or 0))
+    hostdisk.start_scan()
+    return {"results": results}
 
 
 @app.get("/status")

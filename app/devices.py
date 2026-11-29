@@ -190,7 +190,7 @@ class DeviceStore:
                 # Don't let a half-known (unauthorized) scan downgrade a known kind.
                 if f.get("kind") and not (f.get("state") != "device" and rec.get("kind")):
                     rec["kind"] = f["kind"]
-                for k in ("model", "udid", "wifi_address"):
+                for k in ("model", "udid", "wifi_address", "os_version", "os_build"):
                     if f.get(k):
                         rec[k] = f[k]
                 # Default nickname: the device's own name ("Kyle's iPad") if it
@@ -353,5 +353,9 @@ class DeviceStore:
                 "state": "available" if online else (tunnel or "unpaired"),
                 "transport": udid,
                 "connection": "usb" if transport == "wired" else ("wifi" if transport else ""),
+                # Kept so the storage panel can tell which iOS DeviceSupport
+                # symbol caches still belong to a device in use.
+                "os_version": dp.get("osVersionNumber", ""),
+                "os_build": dp.get("osBuildUpdate", ""),
             })
         return res

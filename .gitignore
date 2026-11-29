@@ -46,3 +46,5 @@ __pycache__/
 *.log
 *.tmp
 *.pid
+# Host disk scan cache/report the service writes
+config/hostdisk_*.json

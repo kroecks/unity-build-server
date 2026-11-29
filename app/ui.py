@@ -195,6 +195,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .run-recent .grow { flex:1; min-width:0; cursor:pointer; }
   .run-recent button { padding:4px 8px; font-size:12px; }
   #lnLog { height:45vh; }
+  /* storage panel */
+  .segbar { display:flex; height:12px; border-radius:6px; overflow:hidden; background:#2a2f3a; margin:8px 0 6px; }
+  .segbar > div { height:100%; min-width:0; }
+  .seg-legend { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:12px; }
+  .seg-legend span::before { content:""; display:inline-block; width:9px; height:9px; border-radius:2px;
+                             margin-right:5px; background:var(--c); vertical-align:-1px; }
+  .g-tool { --c:#3b82f6; } .g-cache { --c:#a78bfa; } .g-logs { --c:#f59e0b; }
+  .g-proj { --c:#22c55e; } .g-other { --c:#6b7280; } .g-free { --c:#2a2f3a; }
+  .segbar > .g-tool, .segbar > .g-cache, .segbar > .g-logs, .segbar > .g-proj, .segbar > .g-other { background:var(--c); }
+  .cap { margin-top:10px; padding:9px 10px; border-radius:8px; background:#11151c; font-size:13px; }
+  .cap b { font-variant-numeric:tabular-nums; }
+  .sgrp { margin-top:10px; border-top:1px solid #2a2f3a; padding-top:6px; }
+  .sgrp > summary { cursor:pointer; display:flex; justify-content:space-between; gap:8px; padding:4px 0;
+                    font-size:14px; font-weight:600; list-style:none; }
+  .sgrp > summary::-webkit-details-marker { display:none; }
+  .sgrp > summary .hint { font-weight:400; font-size:12px; opacity:.65; }
+  .sitem { display:grid; grid-template-columns:1fr auto; gap:2px 10px; padding:8px 0;
+           border-bottom:1px solid #20242d; font-size:13px; align-items:start; }
+  .sitem:last-child { border-bottom:0; }
+  .sitem .sz { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .sitem .sub { grid-column:1 / span 2; font-size:12px; opacity:.7; overflow-wrap:anywhere; }
+  .sitem .acts { grid-column:1 / span 2; display:flex; gap:6px; flex-wrap:wrap; margin-top:3px; }
+  .sitem .acts button { padding:4px 10px; font-size:12px; }
+  .sitem.child { padding-left:14px; }
+  .sitem .chip { margin:2px 4px 0 0; }
 </style>
 </head>
 <body>
@@ -344,11 +369,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   <div class="logbar" style="margin-top:14px">
     <h2 style="margin:0">Storage</h2>
-    <span><button class="sec" id="loadDisk">Measure</button></span>
+    <span style="display:flex; gap:6px; align-items:center">
+      <select id="logAge" aria-label="Which logs to clear" style="width:auto; padding:5px 8px; font-size:12px">
+        <option value="0">all old logs</option>
+        <option value="7">older than 7 days</option>
+        <option value="30">older than 30 days</option>
+      </select>
+      <button class="sec" id="clearLogs" title="Clear build, server, Unity, crash and simulator logs">Clear logs</button>
+      <button class="sec" id="scanHostDisk">Scan</button>
+    </span>
   </div>
-  <div id="diskPanel" class="card meta" style="padding:10px 12px">
-    Tap “Measure” to see disk free and how much each project’s builds use.
+  <div id="hdPanel" class="card" style="padding:10px 12px">
+    <div class="meta">Tap “Scan” to see what fills the build machine's disk — Unity editors,
+      Xcode, simulators, caches, logs — which projects need each, and how much room is left.</div>
   </div>
+  <details class="card" style="padding:8px 12px">
+    <summary style="cursor:pointer; font-size:13px; opacity:.85">Build output by build</summary>
+    <button class="sec" id="loadDisk" style="padding:4px 10px; font-size:12px; margin-top:6px">Measure</button>
+    <div id="diskPanel" class="meta" style="padding-top:6px">
+      Tap “Measure” to see how much each project’s builds use on the output volume.
+    </div>
+  </details>
 
   <div class="logbar" style="margin-top:14px">
     <h2 style="margin:0">All builds</h2>
@@ -2045,6 +2086,158 @@ $("loadDisk").onclick = async () => {
   if (!(d.projects||[]).length) html += `<div class="meta">No build output on disk yet.</div>`;
   panel.innerHTML = html;
 };
+
+// ---- host disk: what fills it, who needs it, reclaiming it -------------- //
+// /api/hostdisk. Sizes come from a background scan (du); big installs keep a
+// cached size between scans. Actions name item ids; the server owns the paths.
+let HD = null, hdPoll = null;
+const HD_GROUPS = [
+  ["toolchains", "Build tools", "g-tool"],
+  ["caches", "Caches", "g-cache"],
+  ["logs", "Logs", "g-logs"],
+  ["projects", "Projects on this disk", "g-proj"],
+];
+const hdOpen = {};   // group -> open, survives re-renders
+function hdStatusChip(it) {
+  const by = it.used_by || [];
+  if (it.status === "required" && by.length)
+    return by.map(u => `<span class="chip">needed by ${esc(u.name)}</span>`).join("");
+  const map = { unused: ["bad", "not used by any project"], missing: ["amber", "not installed yet"],
+                "built-in": ["", "part of the editor"], selected: ["", "active Xcode"],
+                "keep?": ["amber", "check before clearing"], cache: ["", "cache"],
+                logs: ["", "logs"], info: ["", "info only"] };
+  const m = map[it.status];
+  if (!m || it.status === "project") return "";
+  return `<span class="badge ${m[0]}">${m[1]}</span>`;
+}
+function hdItemHtml(it, child) {
+  const a = it.action;
+  const recl = a && it.reclaimable != null && it.bytes != null && it.reclaimable < it.bytes
+    ? ` <span class="subj">· ${fmtBytes(it.reclaimable)} clearable</span>` : "";
+  const sub = [it.detail ? esc(it.detail) : "", it.path ? `<span class="sha">${esc(it.path)}</span>` : ""]
+    .filter(Boolean).join("<br>");
+  const kids = (it.children || []).filter(c => c.bytes);
+  return `<div class="sitem${child ? " child" : ""}">
+    <div><b style="font-weight:${child ? 500 : 600}">${esc(it.label)}</b>${it.on_host === false ? ' <span class="badge">other volume</span>' : ""}
+      <div>${hdStatusChip(it)}</div></div>
+    <div class="sz">${it.bytes == null ? "?" : fmtBytes(it.bytes)}${recl}</div>
+    ${sub ? `<div class="sub">${sub}</div>` : ""}
+    ${a ? `<div class="acts"><button class="${a.risk === "careful" || it.status === "required" ? "danger" : "sec"}"
+            data-hd="${esc(it.id)}">${esc(a.label)}${it.reclaimable ? " · " + fmtBytes(it.reclaimable) : ""}</button></div>` : ""}
+  </div>` + kids.map(c => hdItemHtml(c, true)).join("");
+}
+function hdRender() {
+  const st = HD, panel = $("hdPanel");
+  const r = st && st.report;
+  let html = "";
+  if (st && st.state === "scanning") {
+    const pg = st.progress || {};
+    html += `<div class="meta">Measuring… ${pg.total ? `${pg.done}/${pg.total} · ` : ""}${esc(pg.current || "")}
+             <br>(Xcode and Unity editors take a minute the first time; later scans reuse their size.)</div>`;
+  }
+  if (st && st.error) html += `<div class="meta" style="color:#fca5a5">Last scan failed: ${esc(st.error)}</div>`;
+  if (!r) { panel.innerHTML = html || panel.innerHTML; return; }
+  const h = r.host || {}, g = r.groups || {}, total = h.total || 1;
+  const seg = (cls, b, label) => b > 0 ? `<div class="${cls}" style="width:${(b / total * 100).toFixed(2)}%" title="${label}: ${fmtBytes(b)}"></div>` : "";
+  const recl = Object.values(g).reduce((a, x) => a + (x.reclaimable || 0), 0);
+  const unused = Object.values(g).reduce((a, x) => a + (x.unused || 0), 0);
+  html += `<div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap">
+      <b>Build machine disk</b>
+      <span class="meta" style="margin:0">${fmtBytes(h.free)} free of ${fmtBytes(h.total)}
+        · measured ${ago(r.measured_at)}${r.stale ? " (before restart — rescan to act)" : ""}</span></div>
+    <div class="segbar">${HD_GROUPS.map(([k, l, c]) => seg(c, (g[k] || {}).bytes || 0, l)).join("")}${seg("g-other", h.other, "Everything else")}</div>
+    <div class="seg-legend">${HD_GROUPS.filter(([k]) => (g[k] || {}).bytes)
+        .map(([k, l, c]) => `<span class="${c}">${l} ${fmtBytes(g[k].bytes)}</span>`).join("")}
+      <span class="g-other">macOS, apps &amp; your files ${fmtBytes(h.other)}</span>
+      <span class="g-free">free ${fmtBytes(h.free)}</span></div>
+    <div class="meta">${fmtBytes(recl)} can be reclaimed from here
+      ${unused ? `· <b style="color:#fca5a5">${fmtBytes(unused)}</b> of it is installs/caches no project uses` : ""}</div>`;
+  // Room for more
+  const caps = (r.capacity || []).map(c => {
+    const spare = Math.max(0, c.spare);
+    if (c.on_host) {
+      return `<div><b>This disk</b>: ${fmtBytes(spare)} spare after a ${fmtBytes(c.reserve)} safety reserve`
+        + (c.pending_editors ? ` and ${c.pending_editors} Unity version(s) a build will install` : "")
+        + `. Fits <b>~${c.editors_fit}</b> more Unity version(s) at ~${fmtBytes(c.editor_avg)} each`
+        + (c.projects_fit != null ? `, or <b>~${c.projects_fit}</b> more projects at ~${fmtBytes(c.per_project)} each` : "")
+        + `. Projects on an already-installed Unity version cost almost nothing here.</div>`;
+    }
+    return `<div style="margin-top:6px"><b><span class="sha">${esc(c.path)}</span></b>: ${fmtBytes(spare)} spare`
+      + (c.projects_fit != null ? ` → <b>~${c.projects_fit}</b> more projects at ~${fmtBytes(c.per_project)} each (clone + Library + kept builds, avg of ${c.projects_measured})` : "")
+      + `.</div>`;
+  });
+  if (caps.length) html += `<div class="cap">${caps.join("")}</div>`;
+  if (r.busy) html += `<div class="meta">A build is running — removing build tools and caches waits until it's done. Logs can be cleared now.</div>`;
+  // Groups
+  for (const [k, label] of HD_GROUPS) {
+    const its = (r.items || []).filter(i => i.group === k && (k !== "projects" || i.bytes));
+    if (!its.length) continue;
+    its.sort((a, b) => (b.bytes || 0) - (a.bytes || 0));
+    const gg = g[k] || {};
+    html += `<details class="sgrp" data-g="${k}"${hdOpen[k] ? " open" : ""}><summary>
+        <span>${label} <span class="hint">${its.length} item(s)${gg.unused ? ` · ${fmtBytes(gg.unused)} unused` : ""}</span></span>
+        <span>${fmtBytes(its.reduce((a, i) => a + (i.on_host ? (i.bytes || 0) : 0), 0))}</span></summary>
+      ${its.map(i => hdItemHtml(i)).join("")}</details>`;
+  }
+  panel.innerHTML = html;
+  panel.querySelectorAll("details.sgrp").forEach(d => d.addEventListener("toggle", () => { hdOpen[d.dataset.g] = d.open; }));
+  panel.querySelectorAll("button[data-hd]").forEach(b => b.onclick = () => hdAct(b.dataset.hd, b));
+}
+function hdFind(id) {
+  for (const it of (HD && HD.report && HD.report.items) || []) {
+    if (it.id === id) return it;
+    for (const c of it.children || []) if (c.id === id) return c;
+  }
+  return null;
+}
+async function hdLoad() {
+  try { HD = await api("GET", "/api/hostdisk"); } catch(e) { return; }
+  hdRender();
+  clearTimeout(hdPoll);
+  if (HD.state === "scanning") hdPoll = setTimeout(hdLoad, 1500);
+}
+async function hdScan(force) {
+  try { HD = await api("POST", "/api/hostdisk/scan" + (force ? "?force=1" : "")); }
+  catch(e) { alert("Scan failed: " + e.message); return; }
+  hdRender(); hdLoad();
+}
+function hdResults(rs) {
+  const ok = rs.filter(r => r.ok), bad = rs.filter(r => !r.ok);
+  const freed = ok.reduce((a, r) => a + Math.max(r.freed || 0, r.estimate || 0), 0);
+  let msg = ok.length ? `Freed about ${fmtBytes(freed)}.` : "Nothing was removed.";
+  const notes = ok.filter(r => r.message).map(r => `• ${r.label}: ${r.message}`);
+  if (notes.length) msg += "\n" + notes.join("\n");
+  if (bad.length) msg += "\n\nNot done:\n" + bad.map(r => `• ${r.label || r.id}: ${r.message}`).join("\n");
+  alert(msg);
+}
+async function hdAct(id, btn) {
+  if (HD && HD.report && HD.report.stale) { alert("These numbers are from before the server restarted. Scan first."); return; }
+  const it = hdFind(id); if (!it || !it.action) return;
+  const a = it.action, by = (it.used_by || []).map(u => u.name);
+  let q = `${a.label}: ${it.label} (${fmtBytes(it.reclaimable || it.bytes)})?`;
+  if (a.note) q += "\n\n" + a.note;
+  const force = it.status === "required" && by.length > 0;
+  if (force) q += `\n\n⚠ Still needed by: ${by.join(", ")}. Their next build reinstalls it.`;
+  if (a.risk === "careful") q += "\n\n⚠ This can't be re-downloaded automatically.";
+  if (!confirm(q)) return;
+  btn.disabled = true; btn.textContent = "Working…";
+  try { hdResults((await api("POST", "/api/hostdisk/clean", { ids: [id], force })).results); }
+  catch(e) { alert("Failed: " + e.message); }
+  hdLoad();
+}
+$("scanHostDisk").onclick = e => hdScan(e.shiftKey);
+$("clearLogs").onclick = async () => {
+  const days = +$("logAge").value;
+  const what = days ? `logs older than ${days} days` : "all old logs";
+  if (!confirm(`Clear ${what}?\n\nBuild logs (keeps each project's newest build and newest success, and anything running), `
+      + `finished Launch runs (keeps the newest and any running), finished onboarding logs, ${days ? "" : "the server's output log, "}Unity editor / Hub logs, crash reports, simulator and Gradle daemon logs.`)) return;
+  const b = $("clearLogs"); b.disabled = true; b.textContent = "Clearing…";
+  try { hdResults((await api("POST", "/api/hostdisk/clear-logs", { older_than_days: days })).results); }
+  catch(e) { alert("Clear logs failed: " + e.message); }
+  b.disabled = false; b.textContent = "Clear logs";
+  hdLoad();
+};
+hdLoad();
 
 $("selectMode").onclick = () => {
   selectModeOn = true; selected.clear();
