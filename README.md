@@ -123,6 +123,72 @@ API: `GET /api/devices[?refresh=1]`, `GET /api/projects/{id}/devices`,
 `POST /build/{id}/install/{build}` take an optional `{"devices": [ids]}`; log
 endpoints take `?device=<id>`.
 
+## Launch tab: launch plans and runs
+
+The **▶ Launch** tab (next to **🔨 Builds**) starts apps on one device or on a
+whole set of them at once, and keeps their logs.
+
+- **Manifest**: the plan on screen. **+ Add devices** opens a picker: tick
+  one or several devices, then choose the **project** (only projects that
+  deploy to every ticked device are listed), the **build** ("latest successful
+  build when it runs", or a specific one) and the **launch configuration**
+  (a shared launch profile, custom args, and keep awake). Tap a row to change
+  it later. Each row shows badges for project, platform and build code, plus a
+  launch-profile dropdown. "Latest" is resolved live, so the badge shows the
+  build that will actually be installed. A device that's offline, has no
+  build, or is busy in another run is flagged and skipped.
+- **Run settings**: auto-stop timeout (required, 1 min – 12 h), install first
+  or launch only, capture logs, and stop the apps at the end.
+- **Plans**: **Save** keeps the manifest as a named plan. Saved plans are
+  listed at the top with **▶ Run** (one tap) and **Edit**. Delete is in the
+  manifest. **▶ Launch** runs the manifest as shown, even if it isn't saved.
+- **Runs**: every device is deployed to in parallel (`launch_parallel_deploys`,
+  default 4). Deploys use build.sh's install-only path, so you get the same
+  installer, retries and version-conflict handling as Install. The app is then
+  launched with that device's settings:
+  - Android: `am start -e unity "<args>"`, wake and keep-awake.
+  - iOS: `devicectl device process launch --terminate-existing <bundle> <args…>`.
+    The args become the app's command line.
+
+  While a run is going, each device's log is tailed into a file:
+  - Android: `adb logcat` with the Unity + crash tags. The crash buffer is
+    saved when the app exits or the run ends.
+  - iOS: the app's console (`--console`).
+
+  A run card shows each device's state (deploying / running / app exited /
+  failed / stopped), a live **📜 Log** view, the deploy log, **+15 min**,
+  **■ Stop** and **⤓ Logs**. Logs downloads a zip of every log, the
+  manifest and run.json.
+- **Ending**: a run ends at its timeout, on Stop, or when every app has exited
+  (Android polls `pidof`; on iOS the console closes). Ending stops the log
+  tails and, if the run says so, stops the apps:
+  - Android: `am force-stop`.
+  - iOS: `devicectl process terminate`, finding the app by its `.app` name.
+
+  "Leave apps running" is best-effort on iOS, because ending the console may
+  also end the app.
+- **Limits**, so nothing logs forever:
+  - every run has a timeout;
+  - each device log is capped at `launch_log_max_mb` (default 100);
+  - only the newest `keep_launch_runs` runs are kept (default 30).
+
+Runs live in `<log_dir>/runs/<run id>/`. Like builds, they **survive a server
+restart**: deploys run under `app/runner.py`, and log tails are detached
+processes writing to files. On startup the server picks active runs up again,
+and their deadlines still apply. Plans are stored in `launch_plans.json` next
+to `projects.json` (`launch_plans_path` to override). Forgetting a device
+removes it from every plan.
+
+API: `GET/POST /api/launch-plans`, `PUT/DELETE /api/launch-plans/{id}`,
+`POST /api/launch-plans/resolve` `{plan}` (dry run),
+`POST /api/launch-plans/{id}/run`, `POST /api/launch-runs` `{plan_id}` or
+`{plan}`, `GET /api/launch-runs[/{id}]`, `POST /api/launch-runs/{id}/stop`,
+`POST /api/launch-runs/{id}/extend` `{minutes}`, `DELETE /api/launch-runs/{id}`,
+`GET /api/launch-runs/{id}/logs/{n}[/raw]?kind=device|deploy|crash` (SSE / text),
+`GET /api/launch-runs/{id}/zip`.
+
+Launch runs don't use the build queue, so they run while a Unity build is going.
+
 One global queue — only one Unity build runs at a time across all projects
 (two builds sharing a Library/ would corrupt it).
 
@@ -242,6 +308,7 @@ app/onboarding.py    clone / adopt / verify / install BuildScript.cs
 app/ui.py            the phone + config web UI
 app/runner.py        detached build runner (lets builds outlive the server)
 app/hoststats.py     CPU / memory / disk sampler for the load bar
+app/launchruns.py    launch plans + runs (Launch tab): deploy, launch, log tails, auto-stop
 scripts/build.sh     the build pipeline (all inputs via env from the server)
 config/config.example.json
 config/com.local.unitybuild.plist

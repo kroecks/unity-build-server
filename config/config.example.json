@@ -34,6 +34,11 @@
     }
   },
 
+  "_comment_launch": "Launch tab (optional): each device log in a run is capped at launch_log_max_mb; only the newest keep_launch_runs runs (and their logs) are kept; launch_parallel_deploys devices are installed to at once.",
+  "launch_log_max_mb": 100,
+  "keep_launch_runs": 30,
+  "launch_parallel_deploys": 4,
+
   "_comment_adb": "Optional. Default: adb on PATH (brew install android-platform-tools), else the adb bundled with a Hub editor's Android module.",
   "adb_path": "/opt/homebrew/bin/adb"
 }

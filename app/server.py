@@ -26,6 +26,14 @@ Endpoints
   GET  /logs/{build_id}       SSE live log (resumes via Last-Event-ID)
   GET  /api/host              CPU / memory / disk of the build machine
   GET  /logs/{build_id}/raw   full log text
+  GET/POST/PUT/DELETE /api/launch-plans[/{id}]   saved launch plans (Launch tab)
+  POST /api/launch-plans/resolve      what a plan would launch right now
+  POST /api/launch-plans/{id}/run     run a saved plan
+  POST /api/launch-runs               run a plan (saved or not)
+  GET  /api/launch-runs[/{id}]        active + recent runs
+  POST /api/launch-runs/{id}/stop | /extend
+  GET  /api/launch-runs/{id}/logs/{n}[/raw]?kind=device|deploy|crash
+  GET  /api/launch-runs/{id}/zip      every log of a run, zipped
 
 Security unchanged from before: bind to the LAN IP, token on /build, HMAC on
 the webhook, no request input is ever passed through a shell string.
@@ -58,6 +66,7 @@ from . import devices as devmod
 from . import devicepower
 from . import repostatus
 from . import hoststats
+from . import launchruns
 from .ui import INDEX_HTML
 
 # --------------------------------------------------------------------------- #
@@ -986,6 +995,8 @@ async def _startup() -> None:
     asyncio.create_task(worker_loop())
     asyncio.create_task(hoststats.sampler(_build_pid))
     asyncio.create_task(POWER.run())
+    for note in LAUNCH_RUNS.recover():      # launch runs active before the restart
+        print(f"[launch] {note}", flush=True)
     # A clone that was mid-download when the server stopped picks up where it
     # left off (the project dir and record are already there).
     for p in reg.list():
@@ -1162,6 +1173,384 @@ async def _json_body(request: Request) -> dict:
 def _check_token(token: str) -> None:
     if not BUILD_TOKEN or not hmac.compare_digest(token, BUILD_TOKEN):
         raise HTTPException(status_code=401, detail="bad or missing build token")
+
+
+# --------------------------------------------------------------------------- #
+# Launch plans & runs (the Launch tab) — see app/launchruns.py
+# --------------------------------------------------------------------------- #
+
+LAUNCH_PLANS = launchruns.PlanStore(Path(CFG.get(
+    "launch_plans_path", str(REGISTRY_PATH.parent / "launch_plans.json"))).expanduser())
+
+
+def _live_transport(dev_id: str) -> str:
+    d = DEVICES.get(dev_id) or {}
+    return (d.get("transport") or d.get("udid") or "") if d.get("online") else ""
+
+
+_lctx = launchruns.Ctx()
+_lctx.adb = _adb_path
+_lctx.held_awake = lambda: POWER.held_transports()
+_lctx.transport = _live_transport
+_lctx.build_script = BUILD_SCRIPT
+_lctx.runner = str(RUNNER)
+_lctx.log_max_bytes = int(float(CFG.get("launch_log_max_mb", 100)) * 1024 * 1024)
+_lctx.keep_runs = int(CFG.get("keep_launch_runs", 30))
+_lctx.parallel = int(CFG.get("launch_parallel_deploys", 4))
+LAUNCH_RUNS = launchruns.LaunchRuns(LOG_DIR / "runs", _lctx)
+
+
+def _is_installable(b: Build, platform: str) -> bool:
+    return (b.state == "success" and _is_real_build(b) and bool(b.artifact)
+            and Path(b.artifact).exists()
+            and not (platform == "android" and b.artifact.endswith(".aab")))
+
+
+def latest_installable_build(p: Project) -> Optional[Build]:
+    plat = p.platform or "ios"
+    return next((b for b in HISTORY if b.project_id == p.id and _is_installable(b, plat)), None)
+
+
+def _plan_entry_problem(e: dict) -> str:
+    """Why a plan entry can't be saved ("" = fine). Offline is fine here; it's
+    only a problem when the plan runs."""
+    d = DEVICES.get(e["device"])
+    if not d:
+        return f"unknown device {e['device']!r} — scan devices first"
+    p = reg.get(e["project_id"])
+    if not p:
+        return f"{d.get('name')}: the project no longer exists"
+    if not is_compatible(p, d):
+        want = "/".join(devmod.KIND_LABEL.get(k, k) for k in allowed_kinds(p))
+        return f"{d.get('name')} is a {d.get('kind_label')}; {p.name} deploys to {want} only"
+    if e["profile"] and not LAUNCH_PROFILES.get(e["profile"]):
+        return f"no launch profile named {e['profile']!r}"
+    if e["build"]:
+        b = find_build(e["build"])
+        if not b or b.project_id != p.id:
+            return f"{d.get('name')}: build {e['build']} isn't a build of {p.name}"
+    return ""
+
+
+def _clean_plan_or_400(body) -> dict:
+    try:
+        plan = launchruns.clean_plan(body)
+    except launchruns.PlanError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    for e in plan["entries"]:
+        why = _plan_entry_problem(e)
+        if why:
+            raise HTTPException(status_code=400, detail=why)
+    return plan
+
+
+def resolve_run_entries(plan: dict) -> list:
+    """What each plan entry launches right now: device (and whether it's
+    online), project, the actual build ("" = latest successful), and the
+    launch profile's settings copied in, so the run records exactly what ran.
+    Problems don't raise: the entry is "skipped" with a note and the rest run."""
+    install = plan.get("install", True)
+    out = []
+    for e in plan["entries"]:
+        d = DEVICES.get(e["device"]) or {}
+        p = reg.get(e["project_id"])
+        r = {"device": e["device"], "device_name": d.get("name") or e["device"],
+             "kind": d.get("kind", ""), "kind_label": d.get("kind_label", ""),
+             "platform": d.get("platform") or (p.platform if p else ""),
+             "transport": d.get("transport") or d.get("udid") or "",
+             "online": bool(d.get("online")),
+             "project_id": e["project_id"], "project_name": p.name if p else "(deleted project)",
+             "project_dir": p.local_path if p else "", "bundle_id": p.bundle_id if p else "",
+             "uninstall_on_conflict": bool(p and p.uninstall_on_conflict),
+             "build": e["build"], "build_id": "", "version_label": "", "commit_short": "",
+             "artifact": "", "app_name": "",
+             "profile": e["profile"], "args": e["args"], "keep_awake_minutes": 0,
+             "state": "pending", "note": ""}
+        why = ""
+        if not d:
+            why = "device not in the inventory"
+        elif not p:
+            why = "project was deleted"
+        elif not p.ready:
+            why = f"{p.name} isn't onboarded yet"
+        elif not is_compatible(p, d):
+            why = f"{p.name} doesn't deploy to {d.get('kind_label')}"
+        b = None
+        if p and not why:
+            if e["build"]:
+                b = find_build(e["build"])
+                if not b or b.project_id != p.id:
+                    b = None
+                    if install:
+                        why = f"build {e['build']} no longer exists"
+                elif install and not _is_installable(b, p.platform or "ios"):
+                    why = "that build has no installable artifact any more"
+            else:
+                b = latest_installable_build(p)
+                if not b and install:
+                    why = "no successful build to install — build the project first"
+        if b:
+            r.update(build_id=b.id, version_label=b.public().get("version_label", ""),
+                     commit_short=(b.commit_sha or "")[:8], artifact=b.artifact)
+            if r["platform"] == "ios":
+                r["app_name"] = launchruns.ios_app_name(b.artifact)
+        lp = LAUNCH_PROFILES.get(e["profile"]) if e["profile"] else None
+        if lp:
+            r["args"] = lp["args"]
+            r["keep_awake_minutes"] = lp["keep_awake_minutes"]
+        elif e["profile"]:
+            r["note"] = f"launch profile '{e['profile']}' no longer exists — plain launch"
+            r["args"] = ""
+        if e.get("keep_awake_minutes") is not None:
+            r["keep_awake_minutes"] = e["keep_awake_minutes"]
+        if r["platform"] != "android":
+            r["keep_awake_minutes"] = 0          # no host-side keep-awake on iOS
+        if not why and d and not d.get("online"):
+            why = f"{d.get('state') or 'offline'}"
+        if why:
+            r["state"] = "skipped"
+            r["note"] = why
+        out.append(r)
+    return out
+
+
+def _plan_body(body: dict) -> dict:
+    """{plan_id} (saved) or {plan: {...}} (the manifest as shown, saved or not)."""
+    if isinstance(body.get("plan"), dict):
+        plan = _clean_plan_or_400(body["plan"])
+        plan["id"] = str(body.get("plan_id") or "")
+        return plan
+    pid = str(body.get("plan_id") or "")
+    plan = LAUNCH_PLANS.get(pid) if pid else None
+    if not plan:
+        raise HTTPException(status_code=404, detail="no such launch plan")
+    return {**launchruns.clean_plan(plan), "id": pid}
+
+
+async def _start_run(plan: dict) -> dict:
+    await DEVICES.scan(max_age=0)        # fresh: reconnects WiFi headsets too
+    entries = resolve_run_entries(plan)
+    try:
+        run = LAUNCH_RUNS.start(plan.get("name") or "Launch", plan.get("id") or "",
+                                launchruns.clean_settings(plan), entries)
+    except launchruns.Conflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except launchruns.PlanError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if plan.get("id"):
+        LAUNCH_PLANS.touch_run(plan["id"], run["id"])
+    return LAUNCH_RUNS.public(run)
+
+
+@app.get("/api/launch-plans")
+async def api_launch_plans():
+    return {"plans": LAUNCH_PLANS.all(), "timeout_max_minutes": launchruns.TIMEOUT_MAX_MIN,
+            "busy": LAUNCH_RUNS.busy_devices()}
+
+
+@app.post("/api/launch-plans/resolve")
+async def api_launch_plan_resolve(request: Request):
+    """Dry run for the manifest view: per device, the build that would be
+    installed (resolving "latest"), its launch settings, and whether it's
+    ready (online, has a build) — nothing is started."""
+    body = await _json_body(request)
+    try:
+        plan = launchruns.clean_plan(body.get("plan") if isinstance(body.get("plan"), dict) else body)
+    except launchruns.PlanError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await DEVICES.scan(max_age=5)
+    busy = LAUNCH_RUNS.busy_devices()
+    entries = resolve_run_entries(plan)
+    for r in entries:
+        r.pop("project_dir", None); r.pop("artifact", None)
+        if r["device"] in busy and r["state"] == "pending":
+            r["state"] = "busy"; r["note"] = f"in launch run “{busy[r['device']]}”"
+    return {"entries": entries}
+
+
+@app.post("/api/launch-plans")
+async def api_launch_plan_create(request: Request, x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    plan = _clean_plan_or_400(await _json_body(request))
+    try:
+        return LAUNCH_PLANS.save(plan)
+    except launchruns.PlanError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/api/launch-plans/{plan_id}")
+async def api_launch_plan_update(plan_id: str, request: Request, x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    plan = _clean_plan_or_400(await _json_body(request))
+    try:
+        return LAUNCH_PLANS.save(plan, plan_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no such launch plan")
+    except launchruns.PlanError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/launch-plans/{plan_id}")
+async def api_launch_plan_delete(plan_id: str, x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    if not LAUNCH_PLANS.delete(plan_id):
+        raise HTTPException(status_code=404, detail="no such launch plan")
+    return {"removed": True}
+
+
+@app.post("/api/launch-plans/{plan_id}/run")
+async def api_launch_plan_run(plan_id: str, x_build_token: str = Header(default="")):
+    """One-tap run of a saved plan."""
+    _check_token(x_build_token)
+    return await _start_run(_plan_body({"plan_id": plan_id}))
+
+
+@app.post("/api/launch-runs")
+async def api_launch_run(request: Request, x_build_token: str = Header(default="")):
+    """Run a plan: {"plan_id": id} for a saved one, or {"plan": {...}} for the
+    manifest as it is on screen (optionally with its plan_id, unsaved edits and all)."""
+    _check_token(x_build_token)
+    return await _start_run(_plan_body(await _json_body(request)))
+
+
+@app.get("/api/launch-runs")
+async def api_launch_runs(limit: int = 20):
+    return LAUNCH_RUNS.list(limit=max(1, min(limit, 100)))
+
+
+def _run_or_404(run_id: str) -> dict:
+    try:
+        run = LAUNCH_RUNS.get(run_id)
+    except KeyError:
+        run = None
+    if not run:
+        raise HTTPException(status_code=404, detail="no such launch run")
+    return run
+
+
+@app.get("/api/launch-runs/{run_id}")
+async def api_launch_run_get(run_id: str):
+    return LAUNCH_RUNS.public(_run_or_404(run_id))
+
+
+@app.post("/api/launch-runs/{run_id}/stop")
+async def api_launch_run_stop(run_id: str, x_build_token: str = Header(default="")):
+    """Stop now: log tails end, and the apps are stopped if the run says so."""
+    _check_token(x_build_token)
+    _run_or_404(run_id)
+    try:
+        return LAUNCH_RUNS.public(LAUNCH_RUNS.request_stop(run_id))
+    except KeyError:
+        raise HTTPException(status_code=409, detail="that run has already finished")
+
+
+@app.post("/api/launch-runs/{run_id}/extend")
+async def api_launch_run_extend(run_id: str, request: Request, x_build_token: str = Header(default="")):
+    """Push the auto-stop back: {"minutes": N} (default 15)."""
+    _check_token(x_build_token)
+    _run_or_404(run_id)
+    body = await _json_body(request)
+    try:
+        return LAUNCH_RUNS.public(LAUNCH_RUNS.extend(run_id, body.get("minutes", 15)))
+    except KeyError:
+        raise HTTPException(status_code=409, detail="that run has already finished")
+    except launchruns.PlanError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/launch-runs/{run_id}")
+async def api_launch_run_delete(run_id: str, x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    _run_or_404(run_id)
+    try:
+        LAUNCH_RUNS.delete(run_id)
+    except launchruns.Conflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"removed": True}
+
+
+def _run_log(run_id: str, idx: int, kind: str) -> tuple[dict, Path]:
+    run = _run_or_404(run_id)
+    if not any(e["idx"] == idx for e in run["entries"]):
+        raise HTTPException(status_code=404, detail="no such device in this run")
+    try:
+        return run, LAUNCH_RUNS.log_path(run_id, idx, kind)
+    except KeyError:
+        raise HTTPException(status_code=400, detail="kind must be device, deploy or crash")
+
+
+@app.get("/api/launch-runs/{run_id}/logs/{idx}/raw", response_class=PlainTextResponse)
+async def api_launch_run_log_raw(run_id: str, idx: int, kind: str = "device"):
+    _run, path = _run_log(run_id, idx, kind)
+    if not path.exists():
+        return ""
+    with open(path, "rb") as f:          # the tail end of a big log, like the build viewer
+        size = path.stat().st_size
+        if size > 5_000_000:
+            f.seek(size - 5_000_000)
+        return f.read().decode(errors="replace")
+
+
+@app.get("/api/launch-runs/{run_id}/logs/{idx}")
+async def api_launch_run_log_stream(run_id: str, idx: int, request: Request, kind: str = "device"):
+    """SSE tail of one device's log in a run (same protocol as /logs/{build}:
+    event ids are byte offsets, so a reconnect resumes where it left off). A
+    new viewer starts at most ~256 KB from the end; "full log" is /raw."""
+    _run, path = _run_log(run_id, idx, kind)
+
+    def live() -> bool:
+        r = LAUNCH_RUNS.active.get(run_id)
+        if not r:
+            return False
+        e = next((x for x in r["entries"] if x["idx"] == idx), None)
+        return bool(e and e["state"] in launchruns.ACTIVE_ENTRY)
+
+    try:
+        start = int(request.headers.get("last-event-id") or -1)
+    except ValueError:
+        start = -1
+    if start < 0:
+        start = max(0, (path.stat().st_size if path.exists() else 0) - 262144)
+
+    async def gen():
+        pos, buf = start, b""
+        yield "retry: 2000\n\n"
+        idle = 0
+        while True:
+            alive = live()
+            if path.exists():
+                size = path.stat().st_size
+                if size > pos:
+                    with open(path, "rb") as f:
+                        f.seek(pos); data = f.read(min(size - pos, 4_000_000))
+                    pos += len(data); buf += data
+                    *lines, buf = buf.split(b"\n")
+                    if len(buf) > 262144:
+                        lines.append(buf); buf = b""
+                    off = pos - len(buf)
+                    for i, line in enumerate(lines):
+                        txt = line.decode(errors="replace").rstrip("\r")
+                        yield (f"id: {off}\ndata: {txt}\n\n" if i == len(lines) - 1 else f"data: {txt}\n\n")
+                    continue
+            if not alive:
+                idle += 1
+                if idle >= 2:            # one more look after it ended, for the last lines
+                    if buf:
+                        yield f"id: {pos}\ndata: {buf.decode(errors='replace')}\n\n"
+                    yield "event: done\ndata: done\n\n"
+                    return
+            await asyncio.sleep(0.7)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/launch-runs/{run_id}/zip")
+async def api_launch_run_zip(run_id: str):
+    """Every log of a run (and its manifest / run.json) as one download."""
+    _run_or_404(run_id)
+    path = await asyncio.to_thread(LAUNCH_RUNS.zip, run_id)
+    return FileResponse(str(path), filename=path.name, media_type="application/zip")
 
 
 # --------------------------------------------------------------------------- #
@@ -1500,6 +1889,7 @@ async def api_device_forget(dev_id: str, x_build_token: str = Header(default="")
     if not DEVICES.forget(dev_id):
         raise HTTPException(status_code=404, detail="no such device")
     POWER.forget(dev_id)
+    LAUNCH_PLANS.drop_device(dev_id)
     for p in reg.list():
         if dev_id in (p.deploy_devices or []):
             reg.update(p.id, deploy_devices=[x for x in p.deploy_devices if x != dev_id])

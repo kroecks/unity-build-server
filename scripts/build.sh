@@ -353,15 +353,41 @@ install_app_to_device() {
 # --- Install-only short-circuit -------------------------------------------- #
 # The UI "Install" button re-pushes an already-built artifact to the phone
 # without rebuilding. We skip straight to the install, with the same retries.
+# Launch runs (the UI's Launch tab) reuse this path with two extra switches:
+#   UBS_SKIP_INSTALL=1  don't install, just (re)launch what's on the device
+#   UBS_SKIP_LAUNCH=1   install only; the server launches the app itself (iOS,
+#                       so it can attach the console and pass launch args)
 if [[ "${UBS_INSTALL_ONLY:-0}" == "1" ]]; then
   ART="${UBS_INSTALL_ARTIFACT:-}"
-  log "Install-only: pushing existing artifact to ${#DEVICES[@]} device(s)"
+  SKIP_INSTALL="${UBS_SKIP_INSTALL:-0}"
+  SKIP_LAUNCH="${UBS_SKIP_LAUNCH:-0}"
   [[ ${#DEVICES[@]} -gt 0 ]] || { log "ERROR: no target device is online (see deploy targets above)."; exit 1; }
+  if [[ "$SKIP_INSTALL" == "1" ]]; then
+    log "Launch-only: starting the installed app on ${#DEVICES[@]} device(s)"
+    if [[ "$PLATFORM" == "android" ]]; then
+      for serial in "${DEVICES[@]}"; do
+        android_device_ready "$serial" || { INSTALL_FAILED+=("$serial"); continue; }
+        if [[ "$SKIP_LAUNCH" != "1" ]]; then
+          # Fresh start even when the app is already open (monkey would only
+          # bring it to the front, keeping the old process and its args).
+          [[ -n "${UBS_BUNDLE_ID:-}" ]] && "$ADB" -s "$serial" shell am force-stop "$UBS_BUNDLE_ID" >/dev/null 2>&1 || true
+          launch_android_app "$serial"
+        fi
+        INSTALLED+=("$serial")
+      done
+      install_summary && { log "DONE"; exit 0; }
+      exit 1
+    fi
+    # iOS launch-only: nothing to do here; the server launches the app.
+    log "DONE"; exit 0
+  fi
+  log "Install-only: pushing existing artifact to ${#DEVICES[@]} device(s)"
   [[ -n "$ART" && -e "$ART" ]] || { log "ERROR: artifact not found: $ART"; exit 1; }
   if [[ "$PLATFORM" == "android" ]]; then
     for serial in "${DEVICES[@]}"; do
       if install_apk_to_device "$ART" "$serial"; then
-        INSTALLED+=("$serial"); log "Installed on $serial. Launching…"; launch_android_app "$serial"
+        INSTALLED+=("$serial")
+        if [[ "$SKIP_LAUNCH" != "1" ]]; then log "Installed on $serial. Launching…"; launch_android_app "$serial"; fi
       else
         INSTALL_FAILED+=("$serial")
       fi
@@ -379,8 +405,11 @@ if [[ "${UBS_INSTALL_ONLY:-0}" == "1" ]]; then
   [[ -n "$APP_PATH" && -d "$APP_PATH" ]] || { log "ERROR: no .app found to install from $ART"; exit 1; }
   for udid in "${DEVICES[@]}"; do
     if install_app_to_device "$APP_PATH" "$udid"; then
-      INSTALLED+=("$udid"); log "Installed on $udid. Launching…"
-      xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
+      INSTALLED+=("$udid")
+      if [[ "$SKIP_LAUNCH" != "1" ]]; then
+        log "Installed on $udid. Launching…"
+        xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
+      fi
     else
       INSTALL_FAILED+=("$udid")
     fi

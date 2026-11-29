@@ -1,0 +1,962 @@
+"""
+Launch plans and launch runs — the UI's Launch tab.
+
+A LAUNCH PLAN is a named, saved "manifest": a set of devices, each with the
+project + build to put on it and the launch settings to start it with, plus
+run settings (auto-stop timeout, log capture, reinstall or launch-only).
+
+A LAUNCH RUN executes a plan (saved or not) once:
+
+  1. every device is deployed to in parallel: build.sh's install-only path
+     (the same installer and error handling the Install button uses), run
+     under app/runner.py, so a deploy outlives a server restart;
+  2. the app is launched with that device's launch settings (Android: args
+     via `am start -e unity`, keep-awake; iOS: `devicectl process launch`
+     with the args as the app's command line);
+  3. while it runs, each device's log is tailed into a file in the run's
+     directory (Android: `adb logcat`, Unity + crash tags; iOS: the app's
+     console via `devicectl process launch --console`). The tails are
+     detached processes writing straight to files, so they also survive a
+     server restart;
+  4. the run ends when its timeout passes, when Stop is tapped, or when every
+     app has exited. Ending stops the log tails and (by default) the apps.
+
+Everything a run produced stays in <log_dir>/runs/<run id>/ — run.json, each
+device's deploy log, device log and (Android) crash buffer — and downloads as
+one zip. Old runs are pruned (keep_launch_runs).
+
+Nothing logs indefinitely: a run always has a timeout (max TIMEOUT_MAX_MIN),
+each device log is capped (launch_log_max_mb), and a server restart picks the
+deadline up again from run.json.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Callable, Optional
+
+from . import devices as devmod
+
+TIMEOUT_MAX_MIN = 12 * 60
+TIMEOUT_DEFAULT_MIN = 30
+NAME_MAX = 80
+
+# Same filter as the device-log buttons: Unity's Debug.Log, Java + native crashes.
+LOGCAT_FILTER = ["Unity:V", "AndroidRuntime:E", "DEBUG:V", "libc:E", "CRASH:V",
+                 "ActivityManager:W", "*:S"]
+
+ACTIVE_ENTRY = ("pending", "deploying", "running")
+FINAL_RUN = ("done",)
+
+# How often the monitor loop wakes, and how often it asks Android whether the
+# app is still running (pidof is an adb round trip per device).
+TICK_S = 2.0
+EXIT_POLL_S = 10.0
+TAIL_RESTARTS_MAX = 20
+
+
+class PlanError(ValueError):
+    """Bad plan / run request; the API turns it into a 400."""
+
+
+class Conflict(PlanError):
+    """A device is already busy in another active run (409)."""
+
+
+# --------------------------------------------------------------------------- #
+# Plans
+# --------------------------------------------------------------------------- #
+
+def _int(v, default: int, lo: int, hi: int, what: str) -> int:
+    if v is None or v == "":
+        return default
+    try:
+        n = int(str(v).strip())
+    except ValueError:
+        raise PlanError(f"{what} must be a whole number")
+    if not lo <= n <= hi:
+        raise PlanError(f"{what} must be {lo} to {hi}")
+    return n
+
+
+def clean_entry(x) -> dict:
+    """One device of a plan: which device, what goes on it, how it launches.
+      device               device id (the inventory's stable id)
+      project_id           project whose build is installed
+      build                "" = the project's latest successful build when the
+                           run starts; else a specific build id
+      profile              shared launch profile name ("" = custom / plain)
+      args                 custom args (used when profile is "")
+      keep_awake_minutes   None = the profile's; else an override (Android)"""
+    if not isinstance(x, dict):
+        raise PlanError("each plan entry must be an object")
+    dev = str(x.get("device") or "").strip()
+    pid = str(x.get("project_id") or "").strip()
+    if not dev:
+        raise PlanError("each plan entry needs a device")
+    if not pid:
+        raise PlanError("each plan entry needs a project")
+    args = " ".join(str(x.get("args") or "").split())
+    if len(args) > 4000:
+        raise PlanError("launch args longer than 4000 characters")
+    e = {"device": dev, "project_id": pid,
+         "build": str(x.get("build") or "").strip()[:40],
+         "profile": str(x.get("profile") or "").strip()[:NAME_MAX],
+         "args": args,
+         "keep_awake_minutes": None}
+    if x.get("keep_awake_minutes") is not None and x.get("keep_awake_minutes") != "":
+        e["keep_awake_minutes"] = _int(x["keep_awake_minutes"], 0, 0, 240, "keep_awake_minutes")
+    return e
+
+
+def clean_settings(x: dict) -> dict:
+    return {
+        "timeout_minutes": _int(x.get("timeout_minutes"), TIMEOUT_DEFAULT_MIN, 1,
+                                TIMEOUT_MAX_MIN, "timeout_minutes"),
+        "stop_apps": bool(x.get("stop_apps", True)),
+        "capture_logs": bool(x.get("capture_logs", True)),
+        "install": bool(x.get("install", True)),
+    }
+
+
+def clean_plan(body) -> dict:
+    """Structural validation of a plan from the UI (no lookups here; the
+    server checks devices / projects / profiles exist and fit)."""
+    if not isinstance(body, dict):
+        raise PlanError("plan must be an object")
+    name = " ".join(str(body.get("name") or "").split())[:NAME_MAX]
+    entries = body.get("entries")
+    if not isinstance(entries, list):
+        raise PlanError("entries must be a list")
+    clean = [clean_entry(x) for x in entries]
+    seen = set()
+    for e in clean:
+        if e["device"] in seen:
+            raise PlanError("a device can only be in a plan once")
+        seen.add(e["device"])
+    return {"name": name, "entries": clean, **clean_settings(body)}
+
+
+class PlanStore:
+    """Saved launch plans: one JSON file (id -> plan) next to projects.json."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _read(self) -> dict:
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, self.path)
+
+    def all(self) -> list:
+        plans = list(self._read().values())
+        plans.sort(key=lambda p: (p.get("name") or "").lower())
+        return plans
+
+    def get(self, plan_id: str) -> Optional[dict]:
+        return self._read().get(plan_id)
+
+    def save(self, plan: dict, plan_id: str = "") -> dict:
+        if not plan.get("name"):
+            raise PlanError("a saved plan needs a name")
+        with self._lock:
+            data = self._read()
+            for other in data.values():
+                if other.get("name", "").lower() == plan["name"].lower() and other.get("id") != plan_id:
+                    raise PlanError(f"there's already a plan named {plan['name']!r}")
+            now = time.time()
+            if plan_id:
+                if plan_id not in data:
+                    raise KeyError(plan_id)
+                rec = {**data[plan_id], **plan, "id": plan_id, "updated_at": now}
+            else:
+                plan_id = uuid.uuid4().hex[:12]
+                rec = {**plan, "id": plan_id, "created_at": now, "updated_at": now}
+            data[plan_id] = rec
+            self._write(data)
+        return rec
+
+    def touch_run(self, plan_id: str, run_id: str) -> None:
+        with self._lock:
+            data = self._read()
+            if plan_id in data:
+                data[plan_id]["last_run"] = {"id": run_id, "at": time.time()}
+                self._write(data)
+
+    def delete(self, plan_id: str) -> bool:
+        with self._lock:
+            data = self._read()
+            if plan_id not in data:
+                return False
+            del data[plan_id]
+            self._write(data)
+        return True
+
+    def drop_device(self, dev_id: str) -> None:
+        """A device was forgotten: take it out of every plan."""
+        with self._lock:
+            data = self._read()
+            changed = False
+            for p in data.values():
+                n = len(p.get("entries") or [])
+                p["entries"] = [e for e in p.get("entries") or [] if e.get("device") != dev_id]
+                changed |= len(p["entries"]) != n
+            if changed:
+                self._write(data)
+
+
+# --------------------------------------------------------------------------- #
+# Runs
+# --------------------------------------------------------------------------- #
+
+class Ctx:
+    """What the run engine needs from the server (set in server.py)."""
+    adb: Callable[[], str]
+    held_awake: Callable[[], list]          # adb serials held awake from the device panel
+    transport: Callable[[str], str]         # device id -> current adb serial / UDID ("" = unknown)
+    build_script: str                       # scripts/build.sh (snapshotted per run)
+    runner: str                             # app/runner.py
+    log_max_bytes: int = 100 * 1024 * 1024
+    keep_runs: int = 30
+    parallel: int = 4
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _iso(t: Optional[float]) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else ""
+
+
+def _pid_alive(pid: int, needle: str = "") -> bool:
+    """Is pid running (and, if needle is given, is it still the process we
+    started — checked against its command line, for pid reuse after a reboot)?"""
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    if not needle:
+        return True
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return True
+    return needle in out
+
+
+def _killpg(pid: int, sig=signal.SIGTERM) -> None:
+    if not pid or pid <= 0:
+        return
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _append(path: Path, text: str) -> None:
+    try:
+        with open(path, "a") as f:
+            f.write(text)
+    except OSError:
+        pass
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def ios_app_name(artifact: str) -> str:
+    """The .app bundle name inside a build artifact (.app / .ipa / .xcarchive /
+    a build's output dir), used to find the app's process on the device when
+    stopping it. Bounded walk: an output dir also holds the whole Xcode project."""
+    if not artifact:
+        return ""
+    p = Path(artifact)
+    if p.suffix == ".app":
+        return p.name
+    root = p if p.is_dir() else p.parent
+    best = ""
+    base_depth = len(root.parts)
+    for cur, dirs, _files in os.walk(root):
+        if len(Path(cur).parts) - base_depth >= 6:
+            dirs[:] = []
+            continue
+        apps = [d for d in dirs if d.endswith(".app")]
+        for a in apps:
+            if "Release-iphoneos" in cur or "Applications" in cur:
+                return a
+            best = best or a
+        dirs[:] = [d for d in dirs if not d.endswith(".app")]
+    return best
+
+
+class LaunchRuns:
+    def __init__(self, runs_dir: Path, ctx: Ctx):
+        self.dir = Path(runs_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.ctx = ctx
+        self.active: dict[str, dict] = {}            # run id -> run (while not done)
+        self._procs: dict[tuple, subprocess.Popen] = {}   # (run, idx, kind) -> proc we own
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._wake: dict[str, asyncio.Event] = {}
+        self._sem: Optional[asyncio.Semaphore] = None
+
+    # ---- files ------------------------------------------------------------ #
+    def run_dir(self, run_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{12}", run_id or ""):
+            raise KeyError(run_id)
+        return self.dir / run_id
+
+    def log_path(self, run_id: str, idx: int, kind: str) -> Path:
+        names = {"deploy": f"dev{idx:02d}-deploy.log", "device": f"dev{idx:02d}-device.log",
+                 "crash": f"dev{idx:02d}-crash.txt"}
+        if kind not in names:
+            raise KeyError(kind)
+        return self.run_dir(run_id) / names[kind]
+
+    def _save(self, run: dict) -> None:
+        d = self.run_dir(run["id"])
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / "run.json.tmp"
+        tmp.write_text(json.dumps(run, indent=2))
+        os.replace(tmp, d / "run.json")
+
+    def _load(self, run_id: str) -> Optional[dict]:
+        try:
+            return json.loads((self.run_dir(run_id) / "run.json").read_text())
+        except (OSError, ValueError, KeyError):
+            return None
+
+    # ---- views ------------------------------------------------------------ #
+    def get(self, run_id: str) -> Optional[dict]:
+        return self.active.get(run_id) or self._load(run_id)
+
+    def public(self, run: dict) -> dict:
+        d = json.loads(json.dumps(run))
+        now = _now()
+        d["started_iso"] = _iso(run.get("started_at"))
+        d["finished_iso"] = _iso(run.get("finished_at"))
+        d["remaining_s"] = (max(0, round(run["deadline"] - now))
+                            if run.get("state") != "done" and run.get("deadline") else None)
+        for e in d["entries"]:
+            for k in ("deploy_pid", "tail_pid", "exit_misses", "tail_restarts", "next_exit_poll"):
+                e.pop(k, None)
+            for kind in ("deploy", "device", "crash"):
+                e[f"{kind}_bytes"] = _size(self.log_path(run["id"], e["idx"], kind))
+        return d
+
+    def list(self, limit: int = 30) -> dict:
+        active = sorted(self.active.values(), key=lambda r: -r["started_at"])
+        recent = []
+        try:
+            dirs = [p for p in self.dir.iterdir() if p.is_dir() and p.name not in self.active]
+        except OSError:
+            dirs = []
+        for p in dirs:
+            r = self._load(p.name)
+            if r:
+                recent.append(r)
+        recent.sort(key=lambda r: -(r.get("started_at") or 0))
+        return {"active": [self.public(r) for r in active],
+                "recent": [self.public(r) for r in recent[:limit]]}
+
+    def busy_devices(self) -> dict:
+        """device id -> run name, for devices in an active run that's still
+        holding them (deploying or running)."""
+        out = {}
+        for r in self.active.values():
+            for e in r["entries"]:
+                if e["state"] in ACTIVE_ENTRY:
+                    out[e["device"]] = r.get("name") or r["id"]
+        return out
+
+    # ---- start ------------------------------------------------------------ #
+    def start(self, name: str, plan_id: str, settings: dict, entries: list) -> dict:
+        """entries are resolved by the server (device / project / build looked
+        up, launch profile settings copied in). Entries already in a final
+        state ("skipped") are recorded but not deployed."""
+        busy = self.busy_devices()
+        clash = [f"{e['device_name']} (in {busy[e['device']]})" for e in entries
+                 if e["device"] in busy and e["state"] == "pending"]
+        if clash:
+            raise Conflict("already running in another launch: " + ", ".join(clash))
+        if not any(e["state"] == "pending" for e in entries):
+            raise PlanError("nothing to launch: " + "; ".join(
+                f"{e['device_name']}: {e.get('note') or e['state']}" for e in entries) if entries
+                else "the plan has no devices")
+        now = _now()
+        run = {"id": uuid.uuid4().hex[:12], "plan_id": plan_id or "", "name": name or "Launch",
+               "state": "running", "started_at": now,
+               "deadline": now + settings["timeout_minutes"] * 60,
+               "finished_at": None, "stop_reason": "", "settings": settings,
+               "entries": []}
+        for i, e in enumerate(entries):
+            run["entries"].append({**e, "idx": i, "deploy_pid": 0, "tail_pid": 0,
+                                   "launched_at": None, "ended_at": None, "deploy_rc": None,
+                                   "exit_misses": 0, "tail_restarts": 0})
+        d = self.run_dir(run["id"])
+        d.mkdir(parents=True, exist_ok=True)
+        try:   # scripts snapshot, like builds: editing build.sh mid-run is harmless
+            shutil.copytree(Path(self.ctx.build_script).parent, d / ".ubs-scripts", dirs_exist_ok=True)
+        except Exception:
+            pass
+        self._write_manifest(run)
+        self.active[run["id"]] = run
+        self._save(run)
+        self._spawn(run)
+        return run
+
+    def _write_manifest(self, run: dict) -> None:
+        lines = [f"Launch run {run['id']} — {run['name']}",
+                 f"started: {_iso(run['started_at'])}",
+                 f"auto-stop after {run['settings']['timeout_minutes']} min"
+                 f" · {'stop apps' if run['settings']['stop_apps'] else 'leave apps running'} at the end"
+                 f" · logs {'captured' if run['settings']['capture_logs'] else 'not captured'}"
+                 f" · {'install + launch' if run['settings']['install'] else 'launch only'}", ""]
+        for e in run["entries"]:
+            launch = e.get("profile") or ("custom" if e.get("args") else "plain launch")
+            bits = [b for b in (e.get("args"), f"keep awake {e['keep_awake_minutes']} min"
+                                if e.get("keep_awake_minutes") else "") if b]
+            lines.append(f"dev{e['idx']:02d}  {e['device_name']} ({e.get('kind_label') or e.get('kind')}, {e['device']})")
+            lines.append(f"      {e['project_name']} · {e.get('version_label') or e.get('build_id') or 'installed build'}"
+                         f" · launch: {launch}" + (f" → {' · '.join(bits)}" if bits else ""))
+            if e.get("note"):
+                lines.append(f"      note: {e['note']}")
+        (self.run_dir(run["id"]) / "manifest.txt").write_text("\n".join(lines) + "\n")
+
+    def _spawn(self, run: dict) -> None:
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(max(1, int(self.ctx.parallel or 4)))
+        self._wake[run["id"]] = asyncio.Event()
+        t = asyncio.get_running_loop().create_task(self._drive(run))
+        self._tasks[run["id"]] = t
+
+    # ---- control ---------------------------------------------------------- #
+    def request_stop(self, run_id: str) -> dict:
+        run = self.active.get(run_id)
+        if not run:
+            raise KeyError(run_id)
+        run["stop_requested"] = "stopped"
+        self._save(run)
+        ev = self._wake.get(run_id)
+        if ev:
+            ev.set()
+        return run
+
+    def extend(self, run_id: str, minutes: int) -> dict:
+        run = self.active.get(run_id)
+        if not run:
+            raise KeyError(run_id)
+        minutes = _int(minutes, 15, 1, TIMEOUT_MAX_MIN, "minutes")
+        cap = run["started_at"] + TIMEOUT_MAX_MIN * 60
+        run["deadline"] = min(cap, max(run["deadline"], _now()) + minutes * 60)
+        self._save(run)
+        return run
+
+    def delete(self, run_id: str) -> bool:
+        if run_id in self.active:
+            raise Conflict("stop the run first")
+        d = self.run_dir(run_id)
+        if not d.exists():
+            return False
+        shutil.rmtree(d, ignore_errors=True)
+        return True
+
+    # ---- the per-run driver ----------------------------------------------- #
+    async def _drive(self, run: dict) -> None:
+        rid = run["id"]
+        deploys = [asyncio.create_task(self._deploy(run, e))
+                   for e in run["entries"] if e["state"] in ("pending", "deploying")]
+        try:
+            while True:
+                reason = run.get("stop_requested") or ""
+                if not reason and _now() >= run["deadline"]:
+                    reason = "timeout"
+                if reason:
+                    await self._finish(run, reason, deploys)
+                    return
+                await self._monitor(run)
+                if not any(e["state"] in ACTIVE_ENTRY for e in run["entries"]):
+                    ran = any(e.get("launched_at") for e in run["entries"])
+                    await self._finish(run, "all apps exited" if ran else "nothing launched", deploys)
+                    return
+                ev = self._wake[rid]
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=TICK_S)
+                except asyncio.TimeoutError:
+                    pass
+                ev.clear()
+        except Exception as e:                       # never leave a run dangling
+            print(f"[launch] run {rid} crashed: {e!r}", flush=True)
+            try:
+                await self._finish(run, f"error: {e!r}"[:200], deploys)
+            except Exception:
+                pass
+
+    # ---- deploy + launch one device ----------------------------------------- #
+    def _env(self, run: dict, e: dict, transport: str, plan_file: str) -> dict:
+        env = os.environ.copy()
+        android = e["platform"] == "android"
+        env.update({
+            "UBS_BUILD_ID": f"{run['id']}-{e['idx']}",
+            "UBS_PROJECT_DIR": e.get("project_dir") or str(self.run_dir(run["id"])),
+            "UBS_PLATFORM": e["platform"],
+            "UBS_BUILD_TARGET": "Android" if android else "iOS",
+            "UBS_ADB": self.ctx.adb() if android else "",
+            "UBS_BUNDLE_ID": e.get("bundle_id") or "",
+            "UBS_DEVICES": transport,
+            "UBS_DEVICE_UDID": transport,
+            "UBS_OUTPUT_DIR": str(self.run_dir(run["id"])),
+            "UBS_INSTALL_ONLY": "1",
+            "UBS_INSTALL_ARTIFACT": e.get("artifact") or "",
+            "UBS_SKIP_INSTALL": "0" if run["settings"]["install"] else "1",
+            # iOS: the server launches (console + args). Android: build.sh does
+            # (wake, keep-awake, args via am start) — the tail is already running.
+            "UBS_SKIP_LAUNCH": "0" if android else "1",
+            "UBS_LAUNCH_PLAN": plan_file,
+            "UBS_QUEST_SERIALS": transport if e.get("kind") == "quest" else "",
+            "UBS_HELD_AWAKE": " ".join(self.ctx.held_awake()) if android else "",
+            "UBS_UNINSTALL_ON_CONFLICT": "1" if e.get("uninstall_on_conflict") else "0",
+        })
+        return env
+
+    def _script(self, run: dict) -> str:
+        snap = self.run_dir(run["id"]) / ".ubs-scripts" / Path(self.ctx.build_script).name
+        return str(snap if snap.exists() else self.ctx.build_script)
+
+    def _transport(self, e: dict) -> str:
+        try:
+            t = self.ctx.transport(e["device"])
+        except Exception:
+            t = ""
+        if t:
+            e["transport"] = t
+        return e.get("transport") or e["device"]
+
+    async def _deploy(self, run: dict, e: dict) -> None:
+        rid, idx = run["id"], e["idx"]
+        dlog = self.log_path(rid, idx, "deploy")
+        exit_path = self.run_dir(rid) / f"dev{idx:02d}.exit.json"
+        if e["state"] == "deploying" and e.get("deploy_pid"):
+            # Reattached after a restart: just wait for the runner we started before.
+            rc = await self._wait_runner(run, e, exit_path, None)
+        else:
+            async with self._sem:
+                if run.get("stop_requested") or e["state"] != "pending":
+                    return
+                transport = self._transport(e)
+                e["state"] = "deploying"
+                e["note"] = "installing" if run["settings"]["install"] else "launching"
+                self._save(run)
+                with open(dlog, "w") as f:
+                    f.write(f"=== launch run {rid} · {e['device_name']} · {e['project_name']}"
+                            f" {e.get('version_label') or ''} · {time.ctime()} ===\n"
+                            f"    target: {transport} ({e.get('kind_label') or e.get('kind')})\n")
+                plan_file = ""
+                if e["platform"] == "android":
+                    awake = int(e.get("keep_awake_minutes") or 0)
+                    if e.get("args") or awake:
+                        pf = self.run_dir(rid) / f"dev{idx:02d}-launch.tsv"
+                        pf.write_text(f"{transport}\t{awake}\t{e.get('args') or ''}\n")
+                        plan_file = str(pf)
+                    if run["settings"]["capture_logs"]:
+                        await self._start_android_tail(run, e, clear=True)
+                exit_path.unlink(missing_ok=True)
+                try:
+                    with open(dlog, "ab") as lf:
+                        proc = subprocess.Popen(
+                            [sys.executable, "-I", self.ctx.runner, f"{rid}-{idx}", str(dlog),
+                             str(self.run_dir(rid) / f"dev{idx:02d}.phases.jsonl"), str(exit_path),
+                             "--", "/bin/bash", self._script(run)],
+                            stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                            env=self._env(run, e, transport, plan_file),
+                            start_new_session=True, close_fds=True)
+                except Exception as ex:
+                    _append(dlog, f"\n=== could not start the deploy: {ex!r} ===\n")
+                    self._end_entry(run, e, "failed", f"could not start deploy: {ex!r}"[:200])
+                    return
+                e["deploy_pid"] = proc.pid
+                self._procs[(rid, idx, "deploy")] = proc
+                self._save(run)
+                rc = await self._wait_runner(run, e, exit_path, proc)
+        e["deploy_rc"] = rc
+        e["deploy_pid"] = 0
+        self._procs.pop((rid, idx, "deploy"), None)
+        if run.get("stop_requested") or e["state"] != "deploying":
+            if e["state"] == "deploying":
+                self._end_entry(run, e, "stopped", "stopped during deploy")
+            return
+        if rc != 0:
+            why = "deploy failed" if rc is not None else "deploy interrupted"
+            _append(dlog, f"\n=== {why} (rc={rc}) ===\n")
+            await self._stop_tail(run, e)
+            self._end_entry(run, e, "failed", f"{why} — see the deploy log")
+            return
+        # Launched (Android, by build.sh) / launch now (iOS).
+        if e["platform"] == "ios":
+            ok = await self._launch_ios(run, e)
+            if not ok:
+                return
+        e["state"] = "running"
+        e["launched_at"] = _now()
+        e["note"] = "running" + (" · logging" if run["settings"]["capture_logs"] else "")
+        e["next_exit_poll"] = _now() + 15         # give the app time to start
+        _append(dlog, f"\n=== launched at {time.ctime()} ===\n")
+        self._save(run)
+
+    async def _wait_runner(self, run, e, exit_path: Path, proc) -> Optional[int]:
+        while True:
+            try:
+                ex = json.loads(exit_path.read_text())
+                if proc is not None:
+                    await asyncio.to_thread(proc.wait)
+                return int(ex.get("rc", -1))
+            except (OSError, ValueError):
+                pass
+            gone = proc.poll() is not None if proc is not None else not _pid_alive(e.get("deploy_pid", 0))
+            if gone:
+                try:
+                    return int(json.loads(exit_path.read_text()).get("rc", -1))
+                except (OSError, ValueError):
+                    return proc.returncode if proc is not None and proc.returncode else None
+            await asyncio.sleep(1.0)
+
+    async def _launch_ios(self, run: dict, e: dict) -> bool:
+        rid, idx = run["id"], e["idx"]
+        udid = self._transport(e)
+        try:
+            args = shlex.split(e.get("args") or "")
+        except ValueError:
+            args = (e.get("args") or "").split()
+        base = ["xcrun", "devicectl", "device", "process", "launch", "--terminate-existing",
+                "--device", udid]
+        if not e.get("bundle_id"):
+            self._end_entry(run, e, "failed", "project has no bundle id to launch")
+            return False
+        if run["settings"]["capture_logs"]:
+            cmd = base[:5] + ["--console"] + base[5:] + [e["bundle_id"], *args]
+            dev_log = self.log_path(rid, idx, "device")
+            _append(dev_log, f"=== {e['device_name']} · {e['bundle_id']} · console from {time.ctime()} ===\n"
+                             f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
+            try:
+                with open(dev_log, "ab") as lf:
+                    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                                         start_new_session=True, close_fds=True)
+            except Exception as ex:
+                self._end_entry(run, e, "failed", f"launch failed: {ex!r}"[:200])
+                return False
+            e["tail_pid"] = p.pid
+            self._procs[(rid, idx, "tail")] = p
+            return True
+        rc, out = await devmod._run(base + [e["bundle_id"], *args], timeout=60)
+        _append(self.log_path(rid, idx, "deploy"), f"\n$ devicectl process launch\n{out}\n")
+        if rc != 0:
+            self._end_entry(run, e, "failed", "launch failed — see the deploy log")
+            return False
+        return True
+
+    async def _start_android_tail(self, run: dict, e: dict, clear: bool) -> None:
+        rid, idx = run["id"], e["idx"]
+        serial = self._transport(e)
+        adb = self.ctx.adb()
+        dev_log = self.log_path(rid, idx, "device")
+        if clear:
+            await devmod._run([adb, "-s", serial, "logcat", "-c"], timeout=15)
+            _append(dev_log, f"=== {e['device_name']} · {e.get('bundle_id')} · logcat from {time.ctime()} ===\n")
+            cmd = [adb, "-s", serial, "logcat", "-v", "time", *LOGCAT_FILTER]
+        else:
+            _append(dev_log, f"\n--- log tail reconnected {time.ctime()} "
+                             "(lines while the device was unreachable may be missing) ---\n")
+            cmd = [adb, "-s", serial, "logcat", "-v", "time", "-T", "1", *LOGCAT_FILTER]
+        try:
+            with open(dev_log, "ab") as lf:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                                     start_new_session=True, close_fds=True)
+        except Exception as ex:
+            _append(dev_log, f"(could not start logcat: {ex!r})\n")
+            return
+        e["tail_pid"] = p.pid
+        self._procs[(rid, idx, "tail")] = p
+        self._save(run)
+
+    def _tail_alive(self, run: dict, e: dict) -> bool:
+        p = self._procs.get((run["id"], e["idx"], "tail"))
+        if p is not None:
+            return p.poll() is None
+        return _pid_alive(e.get("tail_pid", 0))
+
+    async def _stop_tail(self, run: dict, e: dict, grace: float = 0) -> None:
+        key = (run["id"], e["idx"], "tail")
+        pid = e.get("tail_pid") or 0
+        if not pid:
+            return
+        if grace:
+            await asyncio.sleep(grace)          # let the last lines (a crash) land
+        if self._tail_alive(run, e):
+            # devicectl --console forwards SIGINT to the app session like ^C.
+            _killpg(pid, signal.SIGINT if e["platform"] == "ios" else signal.SIGTERM)
+            for _ in range(20):
+                if not self._tail_alive(run, e):
+                    break
+                await asyncio.sleep(0.25)
+            if self._tail_alive(run, e):
+                _killpg(pid, signal.SIGKILL)
+        p = self._procs.pop(key, None)
+        if p is not None:
+            try:
+                p.wait(timeout=2)
+            except Exception:
+                pass
+        e["tail_pid"] = 0
+
+    def _end_entry(self, run: dict, e: dict, state: str, note: str) -> None:
+        e["state"] = state
+        e["note"] = note
+        e["ended_at"] = e.get("ended_at") or _now()
+        self._save(run)
+
+    # ---- while running ----------------------------------------------------- #
+    async def _monitor(self, run: dict) -> None:
+        cap = int(self.ctx.log_max_bytes or 0)
+        for e in run["entries"]:
+            if e["state"] != "running":
+                continue
+            capture = run["settings"]["capture_logs"]
+            dev_log = self.log_path(run["id"], e["idx"], "device")
+            if capture and cap and not e.get("log_capped") and _size(dev_log) > cap:
+                e["log_capped"] = True
+                await self._stop_tail(run, e)
+                _append(dev_log, f"\n=== log capped at {cap / 1048576:g} MB — tail stopped "
+                                 "(launch_log_max_mb) ===\n")
+                e["note"] = "running · log capped"
+                self._save(run)
+            if e.get("log_capped"):
+                capture = False
+            if e["platform"] == "ios":
+                if capture and e.get("tail_pid") and not self._tail_alive(run, e):
+                    # --console returns when the app exits (or devicectl lost it).
+                    self._procs.pop((run["id"], e["idx"], "tail"), None)
+                    e["tail_pid"] = 0
+                    self._end_entry(run, e, "exited", "app exited (console closed)")
+                continue
+            # Android: is the app still running?
+            if _now() >= e.get("next_exit_poll", 0):
+                e["next_exit_poll"] = _now() + EXIT_POLL_S
+                rc, out = await devmod._run([self.ctx.adb(), "-s", self._transport(e), "shell",
+                                             "pidof", e.get("bundle_id") or "-"], timeout=8)
+                if rc == 0 and out.strip():
+                    e["exit_misses"] = 0
+                    if e.get("note", "").startswith("device unreachable"):
+                        e["note"] = "running" + (" · logging" if capture else "")
+                elif rc == 1 and not out.strip():
+                    e["exit_misses"] = e.get("exit_misses", 0) + 1
+                    if e["exit_misses"] >= 2:
+                        await self._dump_crash(run, e)
+                        await self._stop_tail(run, e, grace=2)
+                        self._end_entry(run, e, "exited", "app exited (no process on the device)")
+                        continue
+                else:
+                    e["note"] = "device unreachable — still waiting"
+            # Restart a log tail that died (adb over WiFi drops) while the app runs.
+            if capture and not self._tail_alive(run, e):
+                if e.get("tail_restarts", 0) < TAIL_RESTARTS_MAX:
+                    e["tail_restarts"] = e.get("tail_restarts", 0) + 1
+                    self._procs.pop((run["id"], e["idx"], "tail"), None)
+                    await self._start_android_tail(run, e, clear=False)
+
+    async def _dump_crash(self, run: dict, e: dict) -> None:
+        if e["platform"] != "android" or not run["settings"]["capture_logs"]:
+            return
+        rc, out = await devmod._run([self.ctx.adb(), "-s", self._transport(e), "logcat", "-d",
+                                     "-b", "crash", "-v", "time"], timeout=30)
+        if out.strip():
+            self.log_path(run["id"], e["idx"], "crash").write_text(out)
+
+    # ---- finishing ---------------------------------------------------------- #
+    async def _stop_app(self, run: dict, e: dict) -> str:
+        if not e.get("bundle_id"):
+            return ""
+        t = self._transport(e)
+        if e["platform"] == "android":
+            rc, out = await devmod._run([self.ctx.adb(), "-s", t, "shell", "am", "force-stop",
+                                         e["bundle_id"]], timeout=15)
+            return "app stopped" if rc == 0 else f"couldn't stop the app ({out.strip()[:80]})"
+        # iOS: find the app's process by its .app bundle name and terminate it.
+        app = e.get("app_name") or ""
+        if not app:
+            return "app left running (unknown .app name)"
+        fd, tmp = tempfile.mkstemp(suffix=".json", prefix="devicectl-ps-")
+        os.close(fd)
+        try:
+            await devmod._run(["xcrun", "devicectl", "device", "info", "processes",
+                               "--device", t, "--json-output", tmp], timeout=30)
+            try:
+                procs = (json.loads(Path(tmp).read_text() or "{}").get("result") or {}).get("runningProcesses") or []
+            except ValueError:
+                procs = []
+        finally:
+            try: os.unlink(tmp)
+            except OSError: pass
+        pids = [p.get("processIdentifier") for p in procs
+                if f"/{app}/" in str(p.get("executable") or "") and p.get("processIdentifier")]
+        if not pids:
+            return "app not running"
+        for pid in pids:
+            await devmod._run(["xcrun", "devicectl", "device", "process", "terminate",
+                               "--device", t, "--pid", str(pid)], timeout=20)
+        return "app stopped"
+
+    async def _finish(self, run: dict, reason: str, deploys: list) -> None:
+        rid = run["id"]
+        run["state"] = "stopping"
+        run["stop_reason"] = reason
+        run["stop_requested"] = reason          # deploys still going see this and stand down
+        self._save(run)
+        # Stop deploys still going (their runner is a session leader).
+        for e in run["entries"]:
+            if e["state"] == "deploying":
+                p = self._procs.get((rid, e["idx"], "deploy"))
+                _killpg(e.get("deploy_pid") or (p.pid if p else 0))
+        for t in deploys:
+            if not t.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(t), timeout=15)
+                except (asyncio.TimeoutError, Exception):
+                    t.cancel()
+        tasks = []
+        for e in run["entries"]:
+            if e["state"] in ("pending", "deploying"):
+                self._end_entry(run, e, "stopped", f"not launched ({reason})")
+            elif e["state"] == "running":
+                tasks.append(self._finish_entry(run, e, reason))
+            else:
+                await self._stop_tail(run, e)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        run["state"] = "done"
+        run["finished_at"] = _now()
+        run.pop("stop_requested", None)
+        self._save(run)
+        self.active.pop(rid, None)
+        self._tasks.pop(rid, None)
+        self._wake.pop(rid, None)
+        self.prune()
+
+    async def _finish_entry(self, run: dict, e: dict, reason: str) -> None:
+        note = ""
+        await self._dump_crash(run, e)
+        if run["settings"]["stop_apps"]:
+            try:
+                note = await self._stop_app(run, e)
+            except Exception as ex:
+                note = f"couldn't stop the app: {ex!r}"[:120]
+        await self._stop_tail(run, e, grace=1 if e["platform"] == "android" else 0)
+        self._end_entry(run, e, "stopped", ", ".join(b for b in (reason, note) if b))
+
+    def prune(self) -> None:
+        keep = int(self.ctx.keep_runs or 0)
+        if keep <= 0:
+            return
+        done = []
+        try:
+            for p in self.dir.iterdir():
+                if p.is_dir() and p.name not in self.active:
+                    r = self._load(p.name)
+                    done.append(((r or {}).get("started_at") or p.stat().st_mtime, p))
+        except OSError:
+            return
+        done.sort(reverse=True)
+        for _t, p in done[keep:]:
+            shutil.rmtree(p, ignore_errors=True)
+
+    # ---- restart recovery ---------------------------------------------------- #
+    def recover(self) -> list:
+        """At startup: pick up runs that were active when the server stopped.
+        Deploy runners and log tails are detached, so they may still be going;
+        the deadline still applies (an expired run is stopped right away)."""
+        notes = []
+        try:
+            dirs = [p for p in self.dir.iterdir() if p.is_dir()]
+        except OSError:
+            return notes
+        for p in dirs:
+            run = self._load(p.name)
+            if not run or run.get("state") == "done":
+                continue
+            for e in run["entries"]:
+                if e["state"] == "deploying":
+                    exit_path = p / f"dev{e['idx']:02d}.exit.json"
+                    if not exit_path.exists() and not _pid_alive(e.get("deploy_pid", 0), "runner.py"):
+                        e["state"] = "failed"
+                        e["note"] = "deploy interrupted (server restarted and its process was gone)"
+                        e["ended_at"] = _now()
+                elif e["state"] == "running" and e.get("tail_pid"):
+                    needle = "devicectl" if e["platform"] == "ios" else "logcat"
+                    if not _pid_alive(e["tail_pid"], needle):
+                        e["tail_pid"] = 0
+                        if e["platform"] == "ios" and run["settings"]["capture_logs"]:
+                            e["state"] = "exited"
+                            e["note"] = "app exited while the server was down"
+                            e["ended_at"] = _now()
+            if run.get("state") == "stopping":
+                run["stop_requested"] = run.get("stop_reason") or "stopped"
+            run["state"] = "running"
+            self.active[run["id"]] = run
+            self._save(run)
+            self._spawn(run)
+            notes.append(f"resumed launch run {run['id']} ({run.get('name')})")
+        return notes
+
+    # ---- artifacts ------------------------------------------------------------ #
+    def zip(self, run_id: str) -> Path:
+        d = self.run_dir(run_id)
+        if not d.exists():
+            raise KeyError(run_id)
+        run = self.get(run_id) or {}
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(run.get("started_at") or _now()))
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", run.get("name") or "launch").strip("-")[:40] or "launch"
+        out = Path(tempfile.gettempdir()) / f"launch-{safe}-{stamp}-{run_id}.zip"
+        names = {e["idx"]: re.sub(r"[^A-Za-z0-9._-]+", "-", e.get("device_name") or "")[:40]
+                 for e in run.get("entries", [])}
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in sorted(d.iterdir()):
+                if not f.is_file() or f.name.endswith((".tmp", ".exit.json", ".phases.jsonl")):
+                    continue
+                arc = f.name
+                m = re.match(r"dev(\d+)-(.*)", f.name)
+                if m and int(m.group(1)) in names:
+                    arc = f"dev{m.group(1)}-{names[int(m.group(1))]}/{m.group(2)}"
+                zf.write(f, arc)
+        return out

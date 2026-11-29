@@ -157,6 +157,44 @@ INDEX_HTML = r"""<!DOCTYPE html>
                                                 overscroll-behavior:contain; }
   .hb-detail .st-row { grid-template-columns:78px 1fr; }
   .hostbar.stale { opacity:.55; }
+  /* main tabs + Launch tab */
+  .maintabs { margin:16px 0 12px; }
+  .maintabs button { padding:10px 12px; }
+  .maintabs .badge { margin-left:4px; background:#1e3a8a; color:#bfdbfe; }
+  .ln-entry { display:flex; gap:10px; align-items:flex-start; padding:10px 4px; border-bottom:1px solid #222733;
+              cursor:pointer; border-radius:8px; }
+  .ln-entry:last-child { border-bottom:0; }
+  .ln-entry:hover { background:#20242d; }
+  .ln-entry .dot { margin-top:6px; }
+  .ln-entry .grow { flex:1; min-width:0; }
+  .ln-entry select { padding:6px 8px; font-size:13px; margin-top:6px; }
+  .ln-entry > button { padding:5px 9px; font-size:12px; }
+  .ln-badges { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+  .badge.plat { background:#1f2937; color:#d1d5db; }
+  .badge.proj { background:#312e81; color:#c7d2fe; }
+  .badge.build { background:#172554; color:#bfdbfe; font-family:ui-monospace,Menlo,monospace; }
+  .badge.awake { background:#78350f; color:#fde68a; }
+  .ln-warn { font-size:12px; color:#fbbf24; margin-top:3px; }
+  .ln-plan { display:flex; align-items:center; gap:10px; }
+  .ln-plan .grow { flex:1; min-width:0; }
+  .ln-plan button { padding:7px 12px; font-size:13px; }
+  .ln-plan.current { outline:1px solid #3b82f6; }
+  .ln-set .toggle { margin-top:6px; font-size:14px; }
+  .run-dev { display:flex; gap:10px; align-items:flex-start; padding:8px 2px; border-top:1px solid #222733; }
+  .run-dev .grow { flex:1; min-width:0; }
+  .run-dev button { padding:4px 8px; font-size:12px; }
+  .st-badge { font-size:11px; padding:2px 7px; border-radius:20px; background:#2a2f3a; white-space:nowrap; }
+  .st-badge.running { background:#14532d; color:#bbf7d0; }
+  .st-badge.deploying, .st-badge.pending, .st-badge.stopping { background:#1e3a8a; color:#bfdbfe; }
+  .st-badge.failed { background:#7f1d1d; color:#fecaca; }
+  .st-badge.exited { background:#78350f; color:#fde68a; }
+  .st-badge.skipped, .st-badge.busy { background:#3f3f46; color:#e4e4e7; }
+  .run-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .run-head button { padding:6px 10px; font-size:13px; }
+  .run-recent { display:flex; align-items:center; gap:8px; padding:8px 2px; border-bottom:1px solid #222733; font-size:13px; }
+  .run-recent .grow { flex:1; min-width:0; cursor:pointer; }
+  .run-recent button { padding:4px 8px; font-size:12px; }
+  #lnLog { height:45vh; }
 </style>
 </head>
 <body>
@@ -233,6 +271,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="tabs maintabs" id="mainTabs" role="tablist">
+    <button id="mtBuilds" class="active" role="tab">🔨 Builds</button>
+    <button id="mtLaunch" role="tab">▶ Launch<span class="badge" id="mtLaunchBadge" style="display:none"></span></button>
+  </div>
+
+  <div id="paneBuilds">
   <div id="projects"></div>
 
   <button class="full sec" id="toggleAdd">+ Onboard a project</button>
@@ -330,6 +374,64 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
   <div id="allbuilds"></div>
   <button class="sec full" id="loadMore" style="display:none; margin-top:8px">Load more</button>
+  </div><!-- /paneBuilds -->
+
+  <div id="paneLaunch" style="display:none">
+    <div class="logbar" style="margin-top:0">
+      <h2 style="margin:0">Launch plans</h2>
+      <span><button class="sec" id="lnNew">+ New plan</button></span>
+    </div>
+    <div id="lnPlans"></div>
+
+    <div class="card" id="lnManifest">
+      <div class="proj-head">
+        <input id="lnName" type="text" placeholder="Plan name (needed to save it)" style="flex:1" autocomplete="off">
+        <span class="badge" id="lnDirty" style="display:none"></span>
+      </div>
+      <div class="logbar" style="margin-top:12px">
+        <b style="opacity:1">Manifest <span class="hint" id="lnCount"></span></b>
+        <span><button class="sec" id="lnAdd">+ Add devices</button></span>
+      </div>
+      <div id="lnEntries"></div>
+      <details class="ln-set" id="lnSettings" style="margin-top:10px">
+        <summary style="cursor:pointer; font-size:13px; opacity:.85">Run settings · <span id="lnSetSum"></span></summary>
+        <label for="lnTimeout">Auto-stop after (minutes)</label>
+        <div class="row" style="align-items:center">
+          <input id="lnTimeout" type="number" min="1" max="720" step="1" value="30" style="flex:0 0 110px">
+          <small class="hint" style="flex:1">The run ends then: log tails stop and (below) the apps are stopped. Max 12 h; “+15 min” on a running run extends it.</small>
+        </div>
+        <label class="toggle"><input type="checkbox" id="lnInstall" checked> Install the build first <small class="hint">(untick: launch what's already on each device)</small></label>
+        <label class="toggle"><input type="checkbox" id="lnCapture" checked> Capture each device's log <small class="hint">(logcat / iOS console, saved with the run)</small></label>
+        <label class="toggle"><input type="checkbox" id="lnStopApps" checked> Stop the apps when the run ends</label>
+      </details>
+      <div class="btn-row">
+        <button class="sec" id="lnSave">Save</button>
+        <button class="sec" id="lnSaveAs">Save as new…</button>
+        <button class="danger" id="lnDelete" style="flex:0 0 auto">Delete</button>
+      </div>
+      <button class="full" id="lnGo">▶ Launch</button>
+      <div class="meta" id="lnErr" style="color:#fca5a5; white-space:pre-wrap"></div>
+    </div>
+
+    <div class="logbar" style="margin-top:14px">
+      <h2 style="margin:0">Runs</h2>
+      <span><button class="sec" id="lnRunsRefresh">↻</button></span>
+    </div>
+    <div id="lnRunsActive"></div>
+    <div id="lnRunView"></div>
+    <div class="card" id="lnLogCard" style="display:none">
+      <div class="proj-head">
+        <div class="proj-name" id="lnLogTitle" style="min-width:0; overflow:hidden; text-overflow:ellipsis"></div>
+        <span style="flex:0 0 auto">
+          <a class="sec" id="lnLogRaw" target="_blank" style="font-size:12px; color:#93c5fd; margin-right:8px">full log ↗</a>
+          <button class="sec" id="lnLogClose" style="padding:6px 10px">✕</button>
+        </span>
+      </div>
+      <div class="meta" id="lnLogState"></div>
+      <pre id="lnLog"></pre>
+    </div>
+    <div class="card" id="lnRecent" style="padding:4px 12px"></div>
+  </div><!-- /paneLaunch -->
 
 <div class="modal" id="picker" style="display:none">
   <div class="modal-box">
@@ -342,6 +444,30 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="btn-row">
       <button class="sec" id="pickRescan" style="flex:0 0 auto">↻</button>
       <button id="pickGo">Install</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="lnModal" style="display:none">
+  <div class="modal-box">
+    <div class="proj-head">
+      <b id="lmTitle">Add devices</b>
+      <button class="sec" id="lmClose" style="padding:6px 10px">✕</button>
+    </div>
+    <label id="lmDevLabel">Devices</label>
+    <div id="lmDevices"></div>
+    <label for="lmProject">Project</label>
+    <select id="lmProject"></select>
+    <div class="meta" id="lmProjNote"></div>
+    <label for="lmBuild">Build</label>
+    <select id="lmBuild"></select>
+    <label>Launch</label>
+    <div id="lmLaunch"></div>
+    <div class="meta" id="lmAwakeNote"></div>
+    <div class="meta" id="lmErr" style="color:#fca5a5"></div>
+    <div class="btn-row">
+      <button class="danger" id="lmRemove" style="flex:0 0 auto; display:none">Remove</button>
+      <button id="lmGo">Add</button>
     </div>
   </div>
 </div>
@@ -637,6 +763,7 @@ async function saveLaunchProfiles(list) {
   const r = await api("PUT", "/api/launch-profiles", { profiles: list });
   LAUNCH_PROFILES = r.profiles || [];
   renderLaunchProfiles();
+  if (typeof lnRenderEntries === "function") { lnRenderEntries(); lnResolveSoon(); }
 }
 let lpDraft = null;   // edits in the Launch profiles section, until Save
 function renderLaunchProfiles() {
@@ -2177,8 +2304,10 @@ function wireStatus(el, p) {
 
 // ---- deep links: #build=<id> opens that build's log ----------------------- //
 async function openBuildFromHash() {
+  if (location.hash === "#launch") { switchMain("launch"); return; }
   const m = location.hash.match(/^#build=([\w-]+)/);
   if (!m) return;
+  switchMain("builds");
   try {
     const b = await api("GET", `/api/builds/${m[1]}`);
     (b.state === "running" || b.state === "queued") ? reattach(b) : viewLog(b);
@@ -2191,8 +2320,486 @@ document.addEventListener("click", ev => {
   if (a && a.getAttribute("href") === location.hash) { ev.preventDefault(); openBuildFromHash(); }
 });
 
+// ---- main tabs: Builds | Launch ------------------------------------------- //
+function switchMain(tab) {
+  const launch = tab === "launch";
+  $("paneBuilds").style.display = launch ? "none" : "block";
+  $("paneLaunch").style.display = launch ? "block" : "none";
+  $("mtBuilds").classList.toggle("active", !launch);
+  $("mtLaunch").classList.toggle("active", launch);
+  try { localStorage.setItem("ubs_main_tab", launch ? "launch" : "builds"); } catch(e) {}
+  if (launch) { lnRenderEntries(); lnResolveSoon(); lnLoadRuns(); }
+}
+$("mtBuilds").onclick = () => { if (location.hash === "#launch") history.replaceState(null, "", " "); switchMain("builds"); };
+$("mtLaunch").onclick = () => { history.replaceState(null, "", "#launch"); switchMain("launch"); };
+const lnVisible = () => $("paneLaunch").style.display !== "none";
+
+// ---- Launch tab: the manifest (a plan being edited) ----------------------- //
+// A plan = devices, each with a project, a build ("" = latest successful when
+// it runs) and launch settings (a shared profile, or custom args, + keep awake),
+// plus run settings. The manifest is the plan on screen; it can run unsaved.
+const LN = { planId: "", name: "", entries: [], settings: null, saved: "", resolved: {}, plans: [], busy: {} };
+const LN_DEFAULTS = { timeout_minutes: 30, install: true, capture_logs: true, stop_apps: true };
+const lnPlanBody = () => ({ name: $("lnName").value.trim(), entries: LN.entries, ...LN.settings });
+const lnSig = () => JSON.stringify(lnPlanBody());
+function lnLoadPlan(plan) {
+  LN.planId = plan ? plan.id : "";
+  LN.entries = plan ? JSON.parse(JSON.stringify(plan.entries || [])) : [];
+  LN.settings = { ...LN_DEFAULTS };
+  if (plan) for (const k of Object.keys(LN_DEFAULTS)) if (plan[k] !== undefined) LN.settings[k] = plan[k];
+  $("lnName").value = plan ? plan.name : "";
+  lnSettingsToForm();
+  LN.saved = lnSig();
+  try { localStorage.setItem("ubs_ln_plan", LN.planId); } catch(e) {}
+  lnRenderEntries(); lnRenderPlans(); lnResolveSoon();
+}
+function lnSettingsToForm() {
+  const s = LN.settings;
+  $("lnTimeout").value = s.timeout_minutes; $("lnInstall").checked = s.install;
+  $("lnCapture").checked = s.capture_logs; $("lnStopApps").checked = s.stop_apps;
+  lnSetSummary();
+}
+function lnSetSummary() {
+  const s = LN.settings;
+  $("lnSetSum").textContent = [`auto-stop ${fmtMins(s.timeout_minutes)}`, s.install ? "install + launch" : "launch only",
+    s.capture_logs ? "logs captured" : "no logs", s.stop_apps ? "apps stopped at the end" : "apps left running"].join(" · ");
+}
+const fmtMins = m => m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`;
+for (const [id, k] of [["lnInstall", "install"], ["lnCapture", "capture_logs"], ["lnStopApps", "stop_apps"]])
+  $(id).onchange = () => { LN.settings[k] = $(id).checked; lnSetSummary(); lnDirty(); if (k === "install") lnResolveSoon(); };
+$("lnTimeout").oninput = () => { const v = parseInt($("lnTimeout").value); if (v > 0) { LN.settings.timeout_minutes = Math.min(720, v); lnSetSummary(); lnDirty(); } };
+$("lnName").oninput = lnDirty;
+function lnDirty() {
+  const dirty = lnSig() !== LN.saved;
+  const b = $("lnDirty");
+  b.style.display = (LN.planId || LN.entries.length) ? "inline" : "none";
+  b.className = "badge" + (dirty ? " amber" : " ok");
+  b.textContent = !LN.planId ? "not saved" : dirty ? "unsaved changes" : "saved";
+  $("lnSave").textContent = LN.planId ? "Save" : "Save plan";
+  $("lnSave").disabled = LN.planId ? !dirty : !LN.entries.length;
+  $("lnSaveAs").style.display = LN.planId ? "" : "none";
+  $("lnDelete").style.display = LN.planId ? "" : "none";
+}
+
+// launchRow() (shared with Install) edits {choice, args, awake}; plan entries
+// keep {profile, args, keep_awake_minutes: null = the profile's}.
+function lnToRow(e) {
+  const lp = lpByName(e.profile);
+  return { choice: e.profile ? (lp ? e.profile : "") : (e.args ? LP_CUSTOM : ""), args: e.args || "",
+           awake: e.keep_awake_minutes != null ? e.keep_awake_minutes : (lp ? lp.keep_awake_minutes || 0 : 0) };
+}
+function lnFromRow(r, e) {
+  if (r.choice === LP_CUSTOM) { e.profile = ""; e.args = r.args; e.keep_awake_minutes = r.awake || null; return e; }
+  const lp = lpByName(r.choice);
+  e.profile = r.choice; e.args = "";
+  e.keep_awake_minutes = (lp ? (lp.keep_awake_minutes || 0) : 0) === (r.awake || 0) ? null : r.awake;
+  return e;
+}
+function lnLaunchText(e) {
+  if (e.profile) return e.profile;
+  return e.args ? `custom: ${e.args}` : "no arguments";
+}
+
+function lnRenderEntries() {
+  if (!LN.settings) return;
+  const wrap = $("lnEntries"); wrap.innerHTML = "";
+  const n = LN.entries.length;
+  $("lnCount").textContent = n ? `· ${n} device${n > 1 ? "s" : ""}` : "";
+  if (!n) wrap.innerHTML = `<div class="meta" style="padding:10px 0">No devices yet. <b>+ Add devices</b> picks one
+    or several, the project and build to put on them, and how each launches.</div>`;
+  LN.entries.forEach((e, i) => {
+    const d = devById(e.device) || { name: e.device, kind_label: "?", platform: "" };
+    const p = PROJS.find(x => x.id === e.project_id);
+    const r = LN.resolved[e.device];
+    const plat = (d.platform || (p && p.platform) || "") === "ios" ? "iOS" : "Android";
+    const buildTxt = r && r.version_label ? (e.build ? r.version_label : `latest · ${r.version_label}`)
+                   : (e.build ? `build ${e.build}` : "latest build");
+    const row = document.createElement("div"); row.className = "ln-entry";
+    row.title = "Tap to change the project, build or launch settings";
+    const awake = r ? r.keep_awake_minutes : 0;
+    row.innerHTML = `
+      <span class="${dotCls(d)}"></span>
+      <div class="grow">
+        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind || "")}</span></div>
+        <div class="ln-badges">
+          <span class="badge proj" title="project">${esc(p ? p.name : "(deleted project)")}</span>
+          <span class="badge plat" title="platform">${plat}</span>
+          <span class="badge build" title="build${r && r.commit_short ? " · " + esc(r.commit_short) : ""}">${esc(buildTxt)}</span>
+          ${awake ? `<span class="badge awake" title="keep awake after launch">☀ ${awake} min</span>` : ""}
+        </div>
+        <select data-l="lp" aria-label="Launch configuration">${lpOptions(e.profile, [["", "▶ no arguments"]])}
+          <option value="${LP_CUSTOM}" ${!e.profile && e.args ? "selected" : ""}>${!e.profile && e.args ? esc("Custom: " + e.args) : "Custom…"}</option></select>
+        ${r && r.state !== "pending" ? `<div class="ln-warn">⚠ ${esc(r.note || r.state)} — this device will be skipped</div>`
+          : r && r.note ? `<div class="ln-warn">${esc(r.note)}</div>` : ""}
+      </div>
+      <button class="sec" data-a="rm" title="Remove from the manifest">✕</button>`;
+    const sel = row.querySelector("select");
+    if (!e.profile && !e.args) sel.value = "";
+    sel.onclick = ev => ev.stopPropagation();
+    sel.onchange = () => {
+      if (sel.value === LP_CUSTOM) { lnOpenModal(i); return; }
+      e.profile = sel.value; e.args = ""; e.keep_awake_minutes = null;
+      lnChanged();
+    };
+    row.querySelector('[data-a="rm"]').onclick = ev => { ev.stopPropagation(); LN.entries.splice(i, 1); lnChanged(); };
+    row.onclick = () => lnOpenModal(i);
+    wrap.appendChild(row);
+  });
+  const ready = LN.entries.filter(e => (LN.resolved[e.device] || {}).state === "pending").length;
+  $("lnGo").disabled = !n;
+  $("lnGo").textContent = !n ? "▶ Launch" : `▶ Launch on ${ready || n} device${(ready || n) > 1 ? "s" : ""}`
+    + (Object.keys(LN.resolved).length && ready < n ? ` (${n - ready} skipped)` : "");
+  lnDirty();
+}
+function lnChanged() { lnRenderEntries(); lnResolveSoon(); }
+
+// What would run right now: resolves "latest" to a build code, flags offline
+// devices / missing builds. Debounced; refreshed while the tab is open.
+let lnResolveTimer = null, lnResolveSeq = 0;
+function lnResolveSoon() { clearTimeout(lnResolveTimer); lnResolveTimer = setTimeout(lnResolve, 250); }
+async function lnResolve() {
+  if (!LN.entries.length) { LN.resolved = {}; lnRenderEntries(); return; }
+  const my = ++lnResolveSeq;
+  try {
+    const r = await api("POST", "/api/launch-plans/resolve", { plan: lnPlanBody() });
+    if (my !== lnResolveSeq) return;
+    LN.resolved = Object.fromEntries((r.entries || []).map(x => [x.device, x]));
+    lnRenderEntries();
+  } catch(e) { /* unknown device etc. — shown when saving / launching */ }
+}
+
+// ---- saved plans ----------------------------------------------------------- //
+async function lnLoadPlans() {
+  try { const r = await (await fetch("/api/launch-plans")).json(); LN.plans = r.plans || []; LN.busy = r.busy || {}; }
+  catch(e) { LN.plans = []; }
+  lnRenderPlans();
+}
+function lnRenderPlans() {
+  const wrap = $("lnPlans"); wrap.innerHTML = "";
+  if (!LN.plans.length) {
+    wrap.innerHTML = '<div class="card meta">No saved plans. Build a manifest below and Save it to run it again with one tap.</div>';
+    return;
+  }
+  for (const pl of LN.plans) {
+    const el = document.createElement("div");
+    el.className = "card ln-plan" + (pl.id === LN.planId ? " current" : "");
+    el.style.padding = "10px 12px";
+    const n = (pl.entries || []).length;
+    const devs = (pl.entries || []).map(e => (devById(e.device) || {}).name || e.device);
+    el.innerHTML = `
+      <div class="grow">
+        <div><b>${esc(pl.name)}</b> ${pl.id === LN.planId ? '<span class="badge">editing</span>' : ""}</div>
+        <div class="meta">${n} device${n === 1 ? "" : "s"} · auto-stop ${fmtMins(pl.timeout_minutes || 30)}
+          ${pl.install === false ? " · launch only" : ""}${pl.last_run ? ` · last run ${ago(pl.last_run.at)}` : ""}</div>
+        <div class="meta" style="word-break:normal">${esc(devs.join(", "))}</div>
+      </div>
+      <button class="sec" data-a="edit">Edit</button>
+      <button data-a="run" ${n ? "" : "disabled"}>▶ Run</button>`;
+    el.querySelector('[data-a="edit"]').onclick = () => {
+      if (lnSig() !== LN.saved && LN.entries.length && !confirm("Discard the unsaved changes in the manifest?")) return;
+      lnLoadPlan(pl); $("lnManifest").scrollIntoView({ behavior: "smooth" });
+    };
+    const rb = el.querySelector('[data-a="run"]');
+    rb.onclick = async () => {
+      rb.disabled = true; rb.textContent = "Starting…";
+      try { const run = await api("POST", `/api/launch-plans/${pl.id}/run`); lnShowRun(run.id); lnLoadRuns(); lnLoadPlans(); }
+      catch(e) { alert("Couldn't start " + pl.name + ": " + e.message); }
+      finally { rb.disabled = false; rb.textContent = "▶ Run"; }
+    };
+    wrap.appendChild(el);
+  }
+}
+async function lnSavePlan(asNew) {
+  $("lnErr").textContent = "";
+  let name = $("lnName").value.trim();
+  if (asNew || !name) {
+    name = (prompt("Name for this launch plan:", asNew ? (name ? name + " copy" : "") : name) || "").trim();
+    if (!name) return;
+    $("lnName").value = name;
+  }
+  try {
+    const body = lnPlanBody();
+    const pl = (LN.planId && !asNew) ? await api("PUT", `/api/launch-plans/${LN.planId}`, body)
+                                     : await api("POST", "/api/launch-plans", body);
+    await lnLoadPlans();
+    lnLoadPlan(pl);
+  } catch(e) { $("lnErr").textContent = "Save failed: " + e.message; }
+}
+$("lnSave").onclick = () => lnSavePlan(false);
+$("lnSaveAs").onclick = () => lnSavePlan(true);
+$("lnDelete").onclick = async () => {
+  if (!LN.planId || !confirm(`Delete the plan “${$("lnName").value}”? Past runs and their logs are kept.`)) return;
+  try { await api("DELETE", `/api/launch-plans/${LN.planId}`); await lnLoadPlans(); lnLoadPlan(null); }
+  catch(e) { alert("Delete failed: " + e.message); }
+};
+$("lnNew").onclick = () => {
+  if (lnSig() !== LN.saved && LN.entries.length && !confirm("Discard the unsaved changes in the manifest?")) return;
+  lnLoadPlan(null); $("lnManifest").scrollIntoView({ behavior: "smooth" });
+};
+$("lnGo").onclick = async () => {
+  $("lnErr").textContent = "";
+  const skipped = LN.entries.filter(e => LN.resolved[e.device] && LN.resolved[e.device].state !== "pending");
+  if (skipped.length && skipped.length < LN.entries.length
+      && !confirm(`${skipped.length} device(s) will be skipped:\n` + skipped.map(e =>
+           `• ${(devById(e.device) || {}).name || e.device}: ${LN.resolved[e.device].note}`).join("\n") + "\n\nLaunch the rest?")) return;
+  $("lnGo").disabled = true; $("lnGo").textContent = "Starting…";
+  try {
+    const run = await api("POST", "/api/launch-runs", { plan_id: LN.planId, plan: lnPlanBody() });
+    lnShowRun(run.id); await lnLoadRuns(); lnLoadPlans();
+    $("lnRunView").scrollIntoView({ behavior: "smooth" });
+  } catch(e) { $("lnErr").textContent = "Launch failed: " + e.message; }
+  finally { lnRenderEntries(); }
+};
+
+// ---- add / edit devices (modal) --------------------------------------------- //
+// Add: tick one or several devices, then the project (only ones that deploy to
+// every ticked device), build and launch settings shared by all of them.
+// Edit (tap a manifest row): the same for one device.
+function lnOpenModal(editIdx) {
+  const editing = editIdx != null;
+  const cur = editing ? LN.entries[editIdx] : null;
+  const inPlan = new Set(LN.entries.map(e => e.device));
+  const picked = new Set(editing ? [cur.device] : []);
+  let proj = editing ? PROJS.find(p => p.id === cur.project_id) : null;
+  let build = editing ? cur.build : "";
+  let row = editing ? lnToRow(cur) : { choice: "", args: "", awake: 0 };
+  let seq = 0;
+  $("lmTitle").textContent = editing ? `${(devById(cur.device) || {}).name || cur.device}` : "Add devices";
+  $("lmDevLabel").style.display = editing ? "none" : "block";
+  $("lmRemove").style.display = editing ? "" : "none";
+  $("lmErr").textContent = "";
+
+  const devs = () => [...picked].map(devById).filter(Boolean);
+  const okProjects = () => PROJS.filter(p => !p.onboard_state && devs().length && devs().every(d => compatible(p, d)));
+  const drawDevices = () => {
+    const wrap = $("lmDevices"); wrap.innerHTML = "";
+    if (editing) return;
+    const list = DEVS.filter(d => !inPlan.has(d.id));
+    if (!list.length) wrap.innerHTML = '<div class="meta">Every known device is already in the manifest.</div>';
+    for (const d of list) {
+      const busy = LN.busy[d.id];
+      const lab = document.createElement("label"); lab.className = "pick";
+      lab.innerHTML = `<input type="checkbox" ${picked.has(d.id) ? "checked" : ""}>
+        <span class="${dotCls(d)}"></span>
+        <div class="grow" style="flex:1"><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label)}</span>
+          <div class="meta">${esc(devState(d))}${busy ? ` · in launch run “${esc(busy)}”` : ""}</div></div>`;
+      lab.querySelector("input").onchange = ev => { ev.target.checked ? picked.add(d.id) : picked.delete(d.id); drawProject(); };
+      wrap.appendChild(lab);
+    }
+  };
+  const drawProject = () => {
+    const ps = okProjects();
+    if (!proj || !ps.includes(proj)) {
+      // Prefer a project that already targets these devices by default.
+      proj = ps.find(p => devs().every(d => defaultIds(p).includes(d.id))) || ps[0] || null;
+      build = "";
+    }
+    $("lmProject").innerHTML = ps.length ? ps.map(p => `<option value="${esc(p.id)}" ${p === proj ? "selected" : ""}>${esc(p.name)}</option>`).join("")
+      : `<option value="">${picked.size ? "No project deploys to all of these devices" : "Tick a device first"}</option>`;
+    $("lmProject").disabled = !ps.length;
+    const mixed = new Set(devs().map(d => d.platform)).size > 1;
+    $("lmProjNote").textContent = mixed ? "iOS and Android devices need different projects — add them separately." : "";
+    drawLaunch(); loadBuilds();
+  };
+  const drawLaunch = () => {
+    $("lmLaunch").innerHTML = "";
+    const lr = launchRow(row); lr.style.padding = "0"; lr.style.borderBottom = "none";
+    $("lmLaunch").appendChild(lr);
+    $("lmAwakeNote").textContent = devs().some(d => d.platform === "ios")
+      ? "iOS: launch args are passed as the app's command line; keep awake doesn't apply (set Auto-Lock → Never)." : "";
+  };
+  const loadBuilds = async () => {
+    const my = ++seq;
+    const sel = $("lmBuild");
+    if (!proj) { sel.innerHTML = "<option value=''>—</option>"; sel.disabled = true; update(); return; }
+    sel.innerHTML = "<option>Loading…</option>"; sel.disabled = true;
+    let list = [];
+    try {
+      const r = await (await fetch(`/api/builds?project_id=${encodeURIComponent(proj.id)}&state=success&limit=200`)).json();
+      list = (r.builds || []).filter(b => isInstallable(b) && !(proj.platform === "android" && isAab(b)));
+    } catch(e) {}
+    if (my !== seq) return;
+    const latest = list[0];
+    sel.innerHTML = `<option value="">Latest successful build when it runs${latest ? ` (now ${esc(latest.version_label || latest.created_iso)})` : " (none yet)"}</option>`
+      + list.map(b => `<option value="${esc(b.id)}">${esc(buildOptionText(b))}</option>`).join("");
+    if (build && !list.some(b => b.id === build)) sel.innerHTML += `<option value="${esc(build)}">build ${esc(build)} (no longer available)</option>`;
+    sel.value = build || "";
+    sel.disabled = false;
+    update();
+  };
+  const update = () => {
+    $("lmGo").disabled = !picked.size || !proj;
+    $("lmGo").textContent = editing ? "Save" : picked.size > 1 ? `Add ${picked.size} devices` : "Add";
+  };
+  $("lmProject").onchange = () => { proj = PROJS.find(p => p.id === $("lmProject").value) || null; build = ""; loadBuilds(); };
+  $("lmBuild").onchange = () => { build = $("lmBuild").value; };
+  const close = () => { $("lnModal").style.display = "none"; seq++; };
+  $("lmClose").onclick = close;
+  $("lnModal").onclick = ev => { if (ev.target === $("lnModal")) close(); };
+  $("lmRemove").onclick = () => { LN.entries.splice(editIdx, 1); close(); lnChanged(); };
+  $("lmGo").onclick = () => {
+    if (!proj) return;
+    if (editing) {
+      Object.assign(cur, lnFromRow(row, { device: cur.device, project_id: proj.id, build }));
+    } else {
+      for (const id of picked) LN.entries.push(lnFromRow(row, { device: id, project_id: proj.id, build }));
+    }
+    close(); lnChanged();
+  };
+  drawDevices(); drawProject();
+  $("lnModal").style.display = "flex";
+}
+$("lnAdd").onclick = () => {
+  if (!DEVS.length) { alert("No devices known yet — plug one in or add one over WiFi (Devices, above)."); return; }
+  lnOpenModal(null);
+};
+
+// ---- runs -------------------------------------------------------------------- //
+const RUN_ICON = { pending: "…", deploying: "⇣", running: "●", exited: "⏏", stopped: "■", failed: "✕", skipped: "–" };
+const RUN_TEXT = { pending: "waiting", deploying: "deploying", running: "running", exited: "app exited",
+                   stopped: "stopped", failed: "failed", skipped: "skipped" };
+let LN_RUNS = { active: [], recent: [] }, lnShownRun = "";
+async function lnLoadRuns() {
+  try { LN_RUNS = await (await fetch("/api/launch-runs")).json(); } catch(e) { return; }
+  const n = LN_RUNS.active.length;
+  $("mtLaunchBadge").style.display = n ? "inline" : "none";
+  $("mtLaunchBadge").textContent = `● ${n}`;
+  if (!lnVisible()) return;
+  const wrap = $("lnRunsActive"); wrap.innerHTML = "";
+  for (const r of LN_RUNS.active) wrap.appendChild(lnRunCard(r));
+  // A finished run picked from the list (or one that just ended) stays open below.
+  const shown = lnShownRun && !LN_RUNS.active.some(r => r.id === lnShownRun)
+    ? LN_RUNS.recent.find(r => r.id === lnShownRun) : null;
+  $("lnRunView").innerHTML = "";
+  if (shown) $("lnRunView").appendChild(lnRunCard(shown));
+  const rec = $("lnRecent"); rec.innerHTML = "";
+  const recent = LN_RUNS.recent.filter(r => r !== shown);
+  if (!n && !recent.length && !shown) rec.innerHTML = '<div class="meta" style="padding:8px 0">No runs yet.</div>';
+  if (recent.length) rec.innerHTML = '<div class="thead">Recent runs</div>';
+  for (const r of recent) {
+    const el = document.createElement("div"); el.className = "run-recent";
+    const c = {};
+    for (const e of r.entries) c[e.state] = (c[e.state] || 0) + 1;
+    const sum = Object.entries(c).map(([k, v]) => `${RUN_ICON[k] || ""}${v} ${RUN_TEXT[k] || k}`).join(" · ");
+    el.innerHTML = `<div class="grow"><b>${esc(r.name)}</b> <span class="meta">${esc(r.started_iso)}</span>
+        <div class="meta" style="margin-top:0">${esc(r.stop_reason || "")} · ${esc(sum)}</div></div>
+      <a href="/api/launch-runs/${r.id}/zip" title="Download every log of this run"><button class="sec">⤓ Logs</button></a>
+      <button class="sec" data-a="rm" title="Delete this run and its logs">✕</button>`;
+    el.querySelector(".grow").onclick = () => { lnShownRun = r.id; lnLoadRuns(); };
+    el.querySelector('[data-a="rm"]').onclick = async () => {
+      if (!confirm(`Delete the run “${r.name}” (${r.started_iso}) and its logs?`)) return;
+      try { await api("DELETE", `/api/launch-runs/${r.id}`); lnLoadRuns(); } catch(e) { alert("Delete failed: " + e.message); }
+    };
+    rec.appendChild(el);
+  }
+}
+function lnShowRun(id) { lnShownRun = id; }
+function lnRunCard(r) {
+  const el = document.createElement("div"); el.className = "card";
+  const live = r.state !== "done";
+  const left = r.remaining_s;
+  el.innerHTML = `
+    <div class="run-head">
+      <div style="min-width:0"><b>${esc(r.name)}</b>
+        <span class="st-badge ${live ? (r.state === "stopping" ? "stopping" : "running") : ""}">${live ? (r.state === "stopping" ? "stopping…" : "● live") : "finished"}</span>
+        <div class="meta">started ${esc(r.started_iso)}${live && left != null
+          ? ` · auto-stop in <b>${fmtDur(left)}</b> (${fmtClock(r.deadline)})`
+          : r.finished_iso ? ` · ended ${esc(r.finished_iso.slice(11))} · ${esc(r.stop_reason || "")}` : ""}</div></div>
+      <span>
+        ${live ? `<button class="sec" data-a="ext" title="Push the auto-stop back 15 minutes">+15 min</button>
+                  <button class="danger" data-a="stop">■ Stop</button>` : `<button class="sec" data-a="hide">✕</button>`}
+        <a href="/api/launch-runs/${r.id}/zip"><button class="sec" title="Download every log of this run">⤓ Logs</button></a>
+      </span>
+    </div>`;
+  for (const e of r.entries) {
+    const d = document.createElement("div"); d.className = "run-dev";
+    const plat = e.platform === "ios" ? "iOS" : "Android";
+    const launch = e.profile || (e.args ? "custom" : "no args");
+    d.innerHTML = `
+      <span class="st-badge ${e.state}">${RUN_ICON[e.state] || ""} ${RUN_TEXT[e.state] || e.state}</span>
+      <div class="grow">
+        <div><b>${esc(e.device_name)}</b> <span class="badge">${esc(e.kind_label || e.kind)}</span></div>
+        <div class="ln-badges">
+          <span class="badge proj">${esc(e.project_name)}</span><span class="badge plat">${plat}</span>
+          <span class="badge build" title="${esc(e.commit_short || "")}">${esc(e.version_label || (r.settings.install ? "—" : "installed build"))}</span>
+          <span class="badge" title="${esc(e.args || "")}">▶ ${esc(launch)}</span>
+          ${e.keep_awake_minutes ? `<span class="badge awake">☀ ${e.keep_awake_minutes} min</span>` : ""}
+        </div>
+        ${e.note ? `<div class="meta">${esc(e.note)}</div>` : ""}
+      </div>
+      <span style="display:flex; flex-direction:column; gap:4px; flex:0 0 auto">
+        ${e.device_bytes || (live && e.state === "running" && r.settings.capture_logs)
+          ? `<button class="sec" data-log="device">📜 Log${e.device_bytes ? ` · ${fmtBytes(e.device_bytes)}` : ""}</button>` : ""}
+        ${e.deploy_bytes ? `<button class="sec" data-log="deploy">Deploy log</button>` : ""}
+        ${e.crash_bytes ? `<button class="sec" data-log="crash" style="color:#fca5a5">Crash</button>` : ""}
+      </span>`;
+    d.querySelectorAll("[data-log]").forEach(b => b.onclick = () => lnOpenLog(r, e, b.dataset.log));
+    el.appendChild(d);
+  }
+  const ext = el.querySelector('[data-a="ext"]');
+  if (ext) ext.onclick = async () => { try { await api("POST", `/api/launch-runs/${r.id}/extend`, { minutes: 15 }); lnLoadRuns(); }
+                                       catch(e) { alert("Couldn't extend: " + e.message); } };
+  const stop = el.querySelector('[data-a="stop"]');
+  if (stop) stop.onclick = async () => {
+    if (!confirm(`Stop “${r.name}” now?` + (r.settings.stop_apps ? " The apps are stopped too." : ""))) return;
+    stop.disabled = true;
+    try { await api("POST", `/api/launch-runs/${r.id}/stop`); lnShownRun = r.id; lnLoadRuns(); }
+    catch(e) { alert("Stop failed: " + e.message); stop.disabled = false; }
+  };
+  const hide = el.querySelector('[data-a="hide"]');
+  if (hide) hide.onclick = () => { lnShownRun = ""; lnLoadRuns(); };
+  return el;
+}
+
+// One device's log in a run: live tail while it runs, the saved file after.
+let lnEs = null, lnLines = [], lnPending = [], lnFlushQ = false;
+const LN_MAX_LINES = 2000;
+function lnFlush() {
+  lnFlushQ = false;
+  if (!lnPending.length) return;
+  const pre = $("lnLog");
+  const near = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 60;
+  lnLines.push(...lnPending); lnPending = [];
+  if (lnLines.length > LN_MAX_LINES) lnLines = lnLines.slice(-LN_MAX_LINES);
+  pre.textContent = lnLines.join("\n") + "\n";
+  if (near) pre.scrollTop = pre.scrollHeight;
+}
+function lnOpenLog(r, e, kind) {
+  if (lnEs) lnEs.close();
+  lnLines = []; lnPending = [];
+  const what = { device: "device log", deploy: "deploy log", crash: "crash buffer" }[kind];
+  $("lnLogTitle").textContent = `${e.device_name} · ${what} · ${r.name}`;
+  $("lnLogRaw").href = `/api/launch-runs/${r.id}/logs/${e.idx}/raw?kind=${kind}`;
+  $("lnLog").textContent = "";
+  $("lnLogState").textContent = "connecting…";
+  $("lnLogCard").style.display = "block";
+  $("lnLogCard").scrollIntoView({ behavior: "smooth" });
+  lnEs = new EventSource(`/api/launch-runs/${r.id}/logs/${e.idx}?kind=${kind}`);
+  lnEs.onopen = () => { $("lnLogState").textContent = "following live output (last ~256 KB; “full log” for everything)"; };
+  lnEs.onmessage = m => { lnPending.push(m.data); if (!lnFlushQ) { lnFlushQ = true; requestAnimationFrame(lnFlush); } };
+  lnEs.addEventListener("done", () => { lnFlush(); lnEs.close(); lnEs = null;
+    $("lnLogState").textContent = "end of log" + (lnLines.length ? "" : " (empty)"); });
+  lnEs.onerror = () => {};
+}
+$("lnLogClose").onclick = () => { if (lnEs) lnEs.close(); lnEs = null; $("lnLogCard").style.display = "none"; };
+$("lnRunsRefresh").onclick = lnLoadRuns;
+
+async function lnInit() {
+  await lnLoadPlans();
+  let last = ""; try { last = localStorage.getItem("ubs_ln_plan") || ""; } catch(e) {}
+  lnLoadPlan(LN.plans.find(p => p.id === last) || null);
+  let tab = "builds"; try { tab = localStorage.getItem("ubs_main_tab") || "builds"; } catch(e) {}
+  if (location.hash === "#launch") tab = "launch";
+  if (location.hash.startsWith("#build=")) tab = "builds";
+  switchMain(tab);
+  lnLoadRuns();
+}
+let lnPollN = 0;   // every 3 s on the Launch tab, every 15 s elsewhere (tab badge)
+setInterval(() => { if (lnVisible() || ++lnPollN % 5 === 0) lnLoadRuns(); }, 3000);
+setInterval(() => { if (lnVisible() && $("lnModal").style.display === "none") lnResolve(); }, 15000);
+
 function esc(s){ return (s||"").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-loadLaunchProfiles().then(loadProjects).then(() => { loadDevices(); loadProjectStatus(false); openBuildFromHash(); });
+loadLaunchProfiles().then(loadProjects).then(async () => { await loadDevices(); lnInit(); loadProjectStatus(false); openBuildFromHash(); });
 // ---- host utilisation bar (sticky, top of page) -------------------------- //
 // CPU / memory / disk of the build machine with ~10 min sparklines. The pill
 // sums it up: how much headroom is there for another build or project?
@@ -2305,7 +2912,8 @@ refreshHost();
 setInterval(refreshHost, 3000);
 refreshStatus();
 setInterval(refreshStatus, 4000);  // keep the page live without a reload
-setInterval(() => { if ($("picker").style.display === "none" && $("devPanel").style.display === "none") loadDevices(); }, 15000);
+setInterval(() => { if ($("picker").style.display === "none" && $("devPanel").style.display === "none"
+                         && $("lnModal").style.display === "none") loadDevices(); }, 15000);
 </script>
 </body>
 </html>
