@@ -159,7 +159,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .hostbar.stale { opacity:.55; }
   /* main tabs + Launch tab */
   .maintabs { margin:16px 0 12px; }
-  .maintabs button { padding:10px 12px; }
+  .maintabs button { padding:10px 6px; white-space:nowrap; }
   .maintabs .badge { margin-left:4px; background:#1e3a8a; color:#bfdbfe; }
   .ln-entry { display:flex; gap:10px; align-items:flex-start; padding:10px 4px; border-bottom:1px solid #222733;
               cursor:pointer; border-radius:8px; }
@@ -299,6 +299,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="tabs maintabs" id="mainTabs" role="tablist">
     <button id="mtBuilds" class="active" role="tab">🔨 Builds</button>
     <button id="mtLaunch" role="tab">▶ Launch<span class="badge" id="mtLaunchBadge" style="display:none"></span></button>
+    <button id="mtStorage" role="tab">💾 Storage</button>
   </div>
 
   <div id="paneBuilds">
@@ -366,30 +367,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   <h2>Recent builds</h2>
   <div id="history"></div>
-
-  <div class="logbar" style="margin-top:14px">
-    <h2 style="margin:0">Storage</h2>
-    <span style="display:flex; gap:6px; align-items:center">
-      <select id="logAge" aria-label="Which logs to clear" style="width:auto; padding:5px 8px; font-size:12px">
-        <option value="0">all old logs</option>
-        <option value="7">older than 7 days</option>
-        <option value="30">older than 30 days</option>
-      </select>
-      <button class="sec" id="clearLogs" title="Clear build, server, Unity, crash and simulator logs">Clear logs</button>
-      <button class="sec" id="scanHostDisk">Scan</button>
-    </span>
-  </div>
-  <div id="hdPanel" class="card" style="padding:10px 12px">
-    <div class="meta">Tap “Scan” to see what fills the build machine's disk — Unity editors,
-      Xcode, simulators, caches, logs — which projects need each, and how much room is left.</div>
-  </div>
-  <details class="card" style="padding:8px 12px">
-    <summary style="cursor:pointer; font-size:13px; opacity:.85">Build output by build</summary>
-    <button class="sec" id="loadDisk" style="padding:4px 10px; font-size:12px; margin-top:6px">Measure</button>
-    <div id="diskPanel" class="meta" style="padding-top:6px">
-      Tap “Measure” to see how much each project’s builds use on the output volume.
-    </div>
-  </details>
 
   <div class="logbar" style="margin-top:14px">
     <h2 style="margin:0">All builds</h2>
@@ -473,6 +450,32 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="card" id="lnRecent" style="padding:4px 12px"></div>
   </div><!-- /paneLaunch -->
+
+  <div id="paneStorage" style="display:none">
+  <div class="logbar" style="margin-top:0">
+    <h2 style="margin:0">Storage</h2>
+    <span style="display:flex; gap:6px; align-items:center">
+      <select id="logAge" aria-label="Which logs to clear" style="width:auto; padding:5px 8px; font-size:12px">
+        <option value="0">all old logs</option>
+        <option value="7">older than 7 days</option>
+        <option value="30">older than 30 days</option>
+      </select>
+      <button class="sec" id="clearLogs" title="Clear build, server, Unity, crash and simulator logs">Clear logs</button>
+      <button class="sec" id="scanHostDisk">Scan</button>
+    </span>
+  </div>
+  <div id="hdPanel" class="card" style="padding:10px 12px">
+    <div class="meta">Tap “Scan” to see what fills the build machine's disk — Unity editors,
+      Xcode, simulators, caches, logs — which projects need each, and how much room is left.</div>
+  </div>
+  <details class="card" style="padding:8px 12px">
+    <summary style="cursor:pointer; font-size:13px; opacity:.85">Build output by build</summary>
+    <button class="sec" id="loadDisk" style="padding:4px 10px; font-size:12px; margin-top:6px">Measure</button>
+    <div id="diskPanel" class="meta" style="padding-top:6px">
+      Tap “Measure” to see how much each project’s builds use on the output volume.
+    </div>
+  </details>
+  </div><!-- /paneStorage -->
 
 <div class="modal" id="picker" style="display:none">
   <div class="modal-box">
@@ -2228,11 +2231,10 @@ async function hdAct(id, btn) {
 // From the load bar: jump to the Storage panel, scanning first if there's
 // nothing (or only a pre-restart report) to show.
 function openStorage() {
-  if (!$("mtBuilds").classList.contains("active")) $("mtBuilds").click();
-  const head = $("hdPanel").previousElementSibling, bar = $("hostBar");
-  const y = head.getBoundingClientRect().top + window.scrollY - bar.getBoundingClientRect().height - 12;
+  $("mtStorage").click();      // switchMain scans if there's nothing to show yet
+  const bar = $("hostBar");
+  const y = $("mainTabs").getBoundingClientRect().top + window.scrollY - bar.getBoundingClientRect().height - 12;
   window.scrollTo({top: Math.max(0, y), behavior: "smooth"});
-  if ((!HD || !HD.report || HD.report.stale) && !(HD && HD.state === "scanning")) hdScan(false);
 }
 $("scanHostDisk").onclick = e => hdScan(e.shiftKey);
 $("clearLogs").onclick = async () => {
@@ -2371,6 +2373,16 @@ function commitList(items, more) {
     <span class="hint">· ${esc(c.author)} · ${c.time ? ago(c.time) : ""}</span></li>`).join("")}${
     more > items.length ? `<li class="hint">…and ${more - items.length} more</li>` : ""}</ul>`;
 }
+function deployLogLine(L) {
+  const runLink = (e, text) => `<a href="#run=${L.run_id}${e ? `&dev=${e.idx}` : ""}" title="Open this device log on the Launch tab">${text}</a>`;
+  const devs = L.entries.map(e => `${runLink(e, "📜 " + esc(e.device_name))}${
+    e.device_bytes ? ` <span class="hint">${fmtBytes(e.device_bytes)}</span>` : ""}${
+    L.live && e.state !== "running" ? ` <span class="hint">(${esc(RUN_TEXT[e.state] || e.state)})</span>` : ""}`);
+  const when = L.live ? `<span class="badge run">● logging</span> since ${ago(L.started_at)}`
+                      : `ended ${ago(L.finished_at || L.started_at)}${L.stop_reason ? " · " + esc(L.stop_reason) : ""}`;
+  return `${devs.join(" · ")} <span class="hint">· ${when}${L.origin === "launch" ? " · Launch tab" : ""}</span>`
+       + ` · <a href="/api/launch-runs/${L.run_id}/zip" title="Download every log of this run">⤓</a>`;
+}
 function buildLine(b, okText) {
   if (!b) return `<span class="hint">none in history</span>`;
   const icon = `<span class="${b.state}">${ICON[b.state] || "•"}</span>`;
@@ -2447,7 +2459,9 @@ function summaryBadges(p) {
   if (!PSTATUS[p.id]) return `<span class="badge">loading…</span>`;
   const m = statusModel(p);
   const n = m.alerts.length;
-  return `${m.buildBadge} ${m.freshBadge}${n ? ` <span class="badge warn" title="open the card for details">⚠ ${n}</span>` : ""}`;
+  const L = PSTATUS[p.id].last_log;
+  const logging = L && L.live ? ` <span class="badge run" title="a device log is being saved — open the card for the link">● logging</span>` : "";
+  return `${m.buildBadge} ${m.freshBadge}${logging}${n ? ` <span class="badge warn" title="open the card for details">⚠ ${n}</span>` : ""}`;
 }
 function statusHtml(p) {
   const s = PSTATUS[p.id];
@@ -2459,6 +2473,7 @@ function statusHtml(p) {
   rows.push(["Last build", buildLine(s.last)]);
   if (!s.last || s.last.state !== "success" || (s.last_success && s.last_success.id !== s.last.id))
     rows.push(["Last success", buildLine(s.last_success, "passed")]);
+  if (s.last_log) rows.push(["Last deploy log", deployLogLine(s.last_log)]);
 
   const br = g.branch;
   if (br) rows.push([`origin/${esc(br.name)}`, `${shaHtml(br)} ${br.subject ? `<span class="subj">${esc(br.subject)}</span>` : ""}
@@ -2507,6 +2522,9 @@ function wireStatus(el, p) {
 // ---- deep links: #build=<id> opens that build's log ----------------------- //
 async function openBuildFromHash() {
   if (location.hash === "#launch") { switchMain("launch"); return; }
+  if (location.hash === "#storage") { switchMain("storage"); return; }
+  const rm = location.hash.match(/^#run=([0-9a-f]{12})(?:&dev=(\d+))?/);
+  if (rm) { lnOpenRunLink(rm[1], rm[2] == null ? null : +rm[2]); return; }
   const m = location.hash.match(/^#build=([\w-]+)/);
   if (!m) return;
   switchMain("builds");
@@ -2518,22 +2536,28 @@ async function openBuildFromHash() {
 window.addEventListener("hashchange", openBuildFromHash);
 // Re-tapping the link that's already in the URL doesn't fire hashchange.
 document.addEventListener("click", ev => {
-  const a = ev.target.closest('a[href^="#build="]');
+  const a = ev.target.closest('a[href^="#build="], a[href^="#run="]');
   if (a && a.getAttribute("href") === location.hash) { ev.preventDefault(); openBuildFromHash(); }
 });
 
-// ---- main tabs: Builds | Launch ------------------------------------------- //
+// ---- main tabs: Builds | Launch | Storage --------------------------------- //
+const MAIN_TABS = { builds: ["mtBuilds", "paneBuilds"], launch: ["mtLaunch", "paneLaunch"],
+                    storage: ["mtStorage", "paneStorage"] };
 function switchMain(tab) {
-  const launch = tab === "launch";
-  $("paneBuilds").style.display = launch ? "none" : "block";
-  $("paneLaunch").style.display = launch ? "block" : "none";
-  $("mtBuilds").classList.toggle("active", !launch);
-  $("mtLaunch").classList.toggle("active", launch);
-  try { localStorage.setItem("ubs_main_tab", launch ? "launch" : "builds"); } catch(e) {}
-  if (launch) { lnRenderEntries(); lnResolveSoon(); lnLoadRuns(); }
+  if (!MAIN_TABS[tab]) tab = "builds";
+  for (const [k, [btn, pane]] of Object.entries(MAIN_TABS)) {
+    $(pane).style.display = k === tab ? "block" : "none";
+    $(btn).classList.toggle("active", k === tab);
+  }
+  // Storage is opened on purpose (tab / load bar); a reload goes back to Builds.
+  try { if (tab !== "storage") localStorage.setItem("ubs_main_tab", tab); } catch(e) {}
+  if (tab === "launch") { lnRenderEntries(); lnResolveSoon(); lnLoadRuns(); }
+  if (tab === "storage" && (!HD || !HD.report || HD.report.stale) && !(HD && HD.state === "scanning")) hdScan(false);
 }
-$("mtBuilds").onclick = () => { if (location.hash === "#launch") history.replaceState(null, "", " "); switchMain("builds"); };
+const tabHash = /^#(launch|storage|run=)/;
+$("mtBuilds").onclick = () => { if (tabHash.test(location.hash)) history.replaceState(null, "", " "); switchMain("builds"); };
 $("mtLaunch").onclick = () => { history.replaceState(null, "", "#launch"); switchMain("launch"); };
+$("mtStorage").onclick = () => { history.replaceState(null, "", "#storage"); switchMain("storage"); };
 const lnVisible = () => $("paneLaunch").style.display !== "none";
 
 // ---- Launch tab: the manifest (a plan being edited) ----------------------- //
@@ -2860,7 +2884,7 @@ $("lnAdd").onclick = () => {
 const RUN_ICON = { pending: "…", deploying: "⇣", running: "●", exited: "⏏", stopped: "■", failed: "✕", skipped: "–" };
 const RUN_TEXT = { pending: "waiting", deploying: "deploying", running: "running", exited: "app exited",
                    stopped: "stopped", failed: "failed", skipped: "skipped" };
-let LN_RUNS = { active: [], recent: [] }, lnShownRun = "";
+let LN_RUNS = { active: [], recent: [] }, lnShownRun = "", lnLinkedRun = null;
 async function lnLoadRuns() {
   try { LN_RUNS = await (await fetch("/api/launch-runs")).json(); } catch(e) { return; }
   const n = LN_RUNS.active.length;
@@ -2871,7 +2895,8 @@ async function lnLoadRuns() {
   for (const r of LN_RUNS.active) wrap.appendChild(lnRunCard(r));
   // A finished run picked from the list (or one that just ended) stays open below.
   const shown = lnShownRun && !LN_RUNS.active.some(r => r.id === lnShownRun)
-    ? LN_RUNS.recent.find(r => r.id === lnShownRun) : null;
+    ? (LN_RUNS.recent.find(r => r.id === lnShownRun)
+       || (lnLinkedRun && lnLinkedRun.id === lnShownRun ? lnLinkedRun : null)) : null;
   $("lnRunView").innerHTML = "";
   if (shown) $("lnRunView").appendChild(lnRunCard(shown));
   const rec = $("lnRecent"); rec.innerHTML = "";
@@ -2896,13 +2921,27 @@ async function lnLoadRuns() {
   }
 }
 function lnShowRun(id) { lnShownRun = id; }
+// #run=<id>[&dev=<n>] (the project card's "Last deploy log"): open the run on
+// the Launch tab and that device's log (the first device with one if no n).
+async function lnOpenRunLink(id, idx) {
+  switchMain("launch");
+  let r;
+  try { r = await api("GET", `/api/launch-runs/${id}`); }
+  catch(e) { alert("That run's logs are gone (old runs are pruned): " + e.message); return; }
+  lnLinkedRun = r; lnShownRun = id;
+  await lnLoadRuns();
+  const e = idx != null ? r.entries.find(x => x.idx === idx)
+    : (r.entries.find(x => x.device_bytes) || r.entries[0]);
+  if (e) lnOpenLog(r, e, e.device_bytes || e.state === "running" ? "device" : "deploy");
+}
 function lnRunCard(r) {
   const el = document.createElement("div"); el.className = "card";
   const live = r.state !== "done";
   const left = r.remaining_s;
   el.innerHTML = `
     <div class="run-head">
-      <div style="min-width:0"><b>${esc(r.name)}</b>
+      <div style="min-width:0"><b>${esc(r.name)}</b>${r.build_id
+          ? ` <a href="#build=${encodeURIComponent(r.build_id)}" class="hint" title="Open the build that deployed this">build log</a>` : ""}
         <span class="st-badge ${live ? (r.state === "stopping" ? "stopping" : "running") : ""}">${live ? (r.state === "stopping" ? "stopping…" : "● live") : "finished"}</span>
         <div class="meta">started ${esc(r.started_iso)}${live && left != null
           ? ` · auto-stop in <b>${fmtDur(left)}</b> (${fmtClock(r.deadline)})`
@@ -2991,9 +3030,11 @@ async function lnInit() {
   let last = ""; try { last = localStorage.getItem("ubs_ln_plan") || ""; } catch(e) {}
   lnLoadPlan(LN.plans.find(p => p.id === last) || null);
   let tab = "builds"; try { tab = localStorage.getItem("ubs_main_tab") || "builds"; } catch(e) {}
-  if (location.hash === "#launch") tab = "launch";
+  if (location.hash === "#launch" || location.hash.startsWith("#run=")) tab = "launch";
+  if (location.hash === "#storage") tab = "storage";
   if (location.hash.startsWith("#build=")) tab = "builds";
   switchMain(tab);
+  if (location.hash.startsWith("#run=")) openBuildFromHash();
   lnLoadRuns();
 }
 let lnPollN = 0;   // every 3 s on the Launch tab, every 15 s elsewhere (tab badge)

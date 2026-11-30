@@ -95,6 +95,11 @@ OUTPUT_ROOT = Path(CFG.get("output_root", str(BUILDS_ROOT / "output"))).expandus
 OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
 # Retention: keep at most this many build output dirs per project (0 = keep all).
 KEEP_BUILDS_PER_PROJECT = int(CFG.get("keep_builds_per_project", 10))
+# Deploy logs: after a build / Install puts the app on devices, the server
+# launches it itself (as a Launch-tab run) so each device's log is saved until
+# the app exits or the device disconnects — at most deploy_log_minutes.
+DEPLOY_CAPTURE_LOGS = bool(CFG.get("deploy_capture_logs", True))
+DEPLOY_LOG_MINUTES = max(1, min(12 * 60, int(CFG.get("deploy_log_minutes", 120))))
 
 BUILD_TOKEN = CFG.get("build_token", "")
 GITEA_WEBHOOK_SECRET = CFG.get("gitea_webhook_secret", "").encode()
@@ -230,6 +235,12 @@ class Build:
     # pid of the detached runner (app/runner.py) executing this build. It's a
     # session leader, so it is also the process group to signal on cancel.
     runner_pid: int = 0
+    # Deploy log capture: build.sh installs but doesn't launch (UBS_SKIP_LAUNCH);
+    # after the build the server launches the app as a launch run (log_run)
+    # that saves each device's log. deploy_transports pairs with deployed_to.
+    capture_logs: bool = False
+    deploy_transports: list = field(default_factory=list)
+    log_run: str = ""
 
     def duration(self) -> Optional[float]:
         if self.started_at is None:
@@ -262,6 +273,8 @@ class Build:
         d["commit_short"] = (self.commit_sha or "")[:8]
         d.pop("phases", None)
         d.pop("runner_pid", None)
+        d.pop("deploy_transports", None)
+        d["log_run_url"] = f"#run={self.log_run}" if self.log_run else ""
         d["timing"] = self.timing()
         d["device_names"] = [_device_name(x) for x in (self.deployed_to or self.devices)]
         return d
@@ -637,6 +650,24 @@ async def run_build(build: Build, project: Project) -> None:
         build.build_number = str(bn) if bn else ""
         if floor and bn == floor:
             target_notes.append(f"build number bumped to {bn} so it installs over the device's build")
+    # Deploy log capture: hand the launch to a launch run (after the build) so
+    # each device's log is saved. Not if a target is already held by another
+    # run — that run owns its log; this build then launches the old way.
+    if DEPLOY_CAPTURE_LOGS and build.deploy and transports and project.bundle_id \
+            and build.source != "distribute":
+        # A previous deploy's log run on the same device doesn't count: the new
+        # install ends that app session, and start_deploy_log retires it.
+        busy = LAUNCH_RUNS.busy_devices(exclude_origin="deploy")
+        clash = [f"{_device_name(t)} (in {busy[t]})" for t in build.deployed_to if t in busy]
+        if clash:
+            target_notes.append("device log not captured — already in a launch run: " + ", ".join(clash))
+        else:
+            build.capture_logs = True
+            build.deploy_transports = list(transports)
+            if build.launches is None or platform != "android":
+                build.launches = resolve_launch_plan(build, project, build.deployed_to)
+            target_notes.append(f"device log: after install the server launches the app and saves its "
+                                f"log until it exits or the device disconnects (max {DEPLOY_LOG_MINUTES} min)")
     launch_plan_file = ""
     if platform == "android" and build.deploy and transports:
         build.launches = resolve_launch_plan(build, project, build.deployed_to)
@@ -674,6 +705,8 @@ async def run_build(build: Build, project: Project) -> None:
         # Launch plan (Android): a TSV of "<adb serial>\t<keep-awake min>\t<args>",
         # one line per target. build.sh looks up each serial when it launches the app.
         "UBS_LAUNCH_PLAN": launch_plan_file,
+        # Install only; the server launches afterwards with the log attached.
+        "UBS_SKIP_LAUNCH": "1" if build.capture_logs else "0",
         # Android targets that are Quests (keep-awake = proximity override;
         # other Android = "stay awake while charging"), and targets held awake
         # from the device panel — build.sh leaves their keep-awake alone.
@@ -846,6 +879,11 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
     save_active()
     # The repo status panel compares against the last build; refresh it now.
     schedule_repo_status(build.project_id, force=True)
+    if build.capture_logs and build.state != "cancelled" and project:
+        try:
+            asyncio.get_running_loop().create_task(start_deploy_log(build, project))
+        except RuntimeError:
+            pass
     # Auto-distribute: a successful webhook build of a project that opted in gets
     # queued for TestFlight upload (only if ASC is configured). Never auto-distribute
     # install/distribute runs themselves, or manual/failed builds.
@@ -857,6 +895,81 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
             if nb:
                 nb.artifact = archive
                 save_active()
+
+
+async def start_deploy_log(build: Build, project: Project) -> None:
+    """After a build / Install with log capture: launch the app on every device
+    build.sh installed to, as a launch run (install off, logs on, apps left
+    running) that ends when the app exits or the device disconnects, or after
+    DEPLOY_LOG_MINUTES. If that can't start, launch plainly so the app still
+    comes up the way it did before log capture existed."""
+    try:
+        installed = set((Path(build.output_dir) / "installed.txt").read_text().split())
+    except OSError:
+        installed = set()
+    pairs = [(d, t) for d, t in zip(build.deployed_to, build.deploy_transports) if t in installed]
+    if not pairs:
+        return
+
+    def note(text: str) -> None:
+        try:
+            _append_log(build.log_path, f"=== {text} ===\n")
+        except OSError:
+            pass
+
+    by_target = {e["target"]: e for e in (build.launches or [])}
+    plan = {"name": f"{project.name} · {build.public().get('version_label') or build.id[:8]}"
+                    + (" · install" if build.source == "install" else ""),
+            "entries": [{"device": d, "project_id": project.id, "build": build.id,
+                         "profile": "" if (by_target.get(d) or {}).get("missing") else (by_target.get(d) or {}).get("profile", ""),
+                         "args": (by_target.get(d) or {}).get("args", ""),
+                         "keep_awake_minutes": (by_target.get(d) or {}).get("keep_awake_minutes")}
+                        for d, _t in pairs],
+            "timeout_minutes": DEPLOY_LOG_MINUTES, "install": False, "capture_logs": True,
+            "stop_apps": False, "end_on_disconnect": True}
+    try:
+        await _retire_deploy_logs([d for d, _t in pairs], build.id)
+        try:
+            await DEVICES.scan(max_age=5)
+        except Exception:
+            pass
+        entries = resolve_run_entries(plan, assume_online=dict(pairs))
+        run = LAUNCH_RUNS.start(plan["name"], "", launchruns.clean_settings(plan), entries,
+                                extra={"build_id": build.id, "origin": "deploy"})
+    except Exception as e:
+        note(f"couldn't start device log capture ({e}) — launching without it")
+        for d, t in pairs:
+            if (build.platform or "ios") == "android":
+                await devmod._run([_adb_path(), "-s", t, "shell", "monkey", "-p", project.bundle_id,
+                                   "-c", "android.intent.category.LAUNCHER", "1"], timeout=30)
+            else:
+                await devmod._run(["xcrun", "devicectl", "device", "process", "launch",
+                                   "--device", t, project.bundle_id], timeout=60)
+        return
+    build.log_run = run["id"]
+    save_history()
+    note(f"launched with device log capture — launch run {run['id']} (Launch tab, #run={run['id']})")
+
+
+async def _retire_deploy_logs(dev_ids: list, build_id: str, wait_s: float = 30) -> None:
+    """End earlier deploy-log runs still holding these devices: the new install
+    replaced the app they were following (usually they've already seen it exit)."""
+    want = set(dev_ids)
+    for r in list(LAUNCH_RUNS.active.values()):
+        if r.get("origin") == "deploy" and r.get("state") == "running" and any(
+                e["device"] in want and e["state"] in launchruns.ACTIVE_ENTRY for e in r["entries"]):
+            try:
+                LAUNCH_RUNS.request_stop(r["id"], f"replaced by build {build_id[:8]}")
+            except KeyError:
+                pass
+    deadline = time.time() + wait_s
+    while time.time() < deadline and want & set(LAUNCH_RUNS.busy_devices()):
+        await asyncio.sleep(0.5)
+
+
+def _append_log(path: Path, text: str) -> None:
+    with open(path, "a") as f:
+        f.write(text)
 
 
 _ARTIFACT_PATTERNS = {
@@ -1250,11 +1363,13 @@ def _clean_plan_or_400(body) -> dict:
     return plan
 
 
-def resolve_run_entries(plan: dict) -> list:
+def resolve_run_entries(plan: dict, assume_online: Optional[dict] = None) -> list:
     """What each plan entry launches right now: device (and whether it's
     online), project, the actual build ("" = latest successful), and the
     launch profile's settings copied in, so the run records exactly what ran.
-    Problems don't raise: the entry is "skipped" with a note and the rest run."""
+    Problems don't raise: the entry is "skipped" with a note and the rest run.
+    assume_online: device id -> transport for devices known to be reachable
+    right now (build.sh just installed to them) even if the last scan missed them."""
     install = plan.get("install", True)
     out = []
     for e in plan["entries"]:
@@ -1312,7 +1427,11 @@ def resolve_run_entries(plan: dict) -> list:
         if r["platform"] != "android":
             r["keep_awake_minutes"] = 0          # no host-side keep-awake on iOS
         if not why and d and not d.get("online"):
-            why = f"{d.get('state') or 'offline'}"
+            if assume_online and assume_online.get(e["device"]):
+                r["transport"] = assume_online[e["device"]]
+                r["online"] = True
+            else:
+                why = f"{d.get('state') or 'offline'}"
         if why:
             r["state"] = "skipped"
             r["note"] = why
@@ -2277,12 +2396,17 @@ async def api_projects_status(refresh: bool = False, project_id: str = ""):
     the background — the response never waits on git). ?refresh=1 forces a
     re-check; poll again a few seconds later to see the result."""
     out = {}
+    try:
+        last_logs = await asyncio.to_thread(LAUNCH_RUNS.latest_by_project)
+    except Exception:
+        last_logs = {}
     for p in reg.list():
         if project_id and p.id != project_id:
             continue
         if not p.ready:
             continue
         d = build_summary(p)
+        d["last_log"] = last_logs.get(p.id)
         d["checking"] = schedule_repo_status(p.id, force=refresh)
         d["git"] = REPO_STATUS.get(p.id)
         d["branch"] = p.branch

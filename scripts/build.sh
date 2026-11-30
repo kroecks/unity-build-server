@@ -33,6 +33,9 @@
 #   UBS_QUEST_SERIALS    Android: the targets that are Quests (keep-awake differs)
 #   UBS_HELD_AWAKE       Android: targets held awake from the device panel; their
 #                        keep-awake is left to the server
+#   UBS_SKIP_LAUNCH      "1" = install only, don't start the app: the server
+#                        launches it right after the build so the device log is
+#                        captured (see installed.txt, written by install_summary)
 
 set -euo pipefail
 
@@ -64,6 +67,9 @@ INSTALLED=(); INSTALL_FAILED=()
 install_summary() {
   # 0 if every target got the build.
   log "Install summary: ${#INSTALLED[@]} ok, ${#INSTALL_FAILED[@]} failed"
+  # The server reads this to know which devices to launch + capture logs on
+  # (UBS_SKIP_LAUNCH=1: it launches the app itself so the log is saved).
+  { [[ ${#INSTALLED[@]} -gt 0 ]] && printf '%s\n' "${INSTALLED[@]}"; } > "$OUTPUT_DIR/installed.txt" 2>/dev/null || true
   [[ ${#INSTALLED[@]} -gt 0 ]] && printf '    ok:     %s\n' "${INSTALLED[@]}"
   [[ ${#INSTALL_FAILED[@]} -gt 0 ]] && printf '    FAILED: %s\n' "${INSTALL_FAILED[@]}"
   [[ ${#INSTALL_FAILED[@]} -eq 0 ]]
@@ -830,7 +836,9 @@ if [[ "$PLATFORM" == "android" ]]; then
     else
       for serial in "${DEVICES[@]}"; do
         if install_apk_to_device "$PLAYER_OUT" "$serial"; then
-          INSTALLED+=("$serial"); log "Installed on $serial. Launching…"; launch_android_app "$serial"
+          INSTALLED+=("$serial")
+          if [[ "${UBS_SKIP_LAUNCH:-0}" == "1" ]]; then log "Installed on $serial (the server launches it and saves its log)."
+          else log "Installed on $serial. Launching…"; launch_android_app "$serial"; fi
         else
           INSTALL_FAILED+=("$serial")
         fi
@@ -954,8 +962,13 @@ if [[ "$DEPLOY" == "1" && ${#AVAIL[@]} -gt 0 ]]; then
         || log "  (signing refresh for $udid failed — trying the install anyway)"
     fi
     if install_app_to_device "$APP_PATH" "$udid"; then
-      INSTALLED+=("$udid"); log "Installed on $udid. Launching…"
-      xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
+      INSTALLED+=("$udid")
+      if [[ "${UBS_SKIP_LAUNCH:-0}" == "1" ]]; then
+        log "Installed on $udid (the server launches it and saves its console log)."
+      else
+        log "Installed on $udid. Launching…"
+        xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
+      fi
     else
       INSTALL_FAILED+=("$udid")
     fi

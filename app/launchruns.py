@@ -67,6 +67,9 @@ FINAL_RUN = ("done",)
 TICK_S = 2.0
 EXIT_POLL_S = 10.0
 TAIL_RESTARTS_MAX = 20
+# end_on_disconnect: how long an Android device may stay unreachable before
+# its entry ends as "device disconnected" (adb over WiFi blips are shorter).
+DISCONNECT_GRACE_S = 90.0
 
 
 class PlanError(ValueError):
@@ -130,6 +133,9 @@ def clean_settings(x: dict) -> dict:
         "stop_apps": bool(x.get("stop_apps", True)),
         "capture_logs": bool(x.get("capture_logs", True)),
         "install": bool(x.get("install", True)),
+        # End a device's entry once it's gone (unplugged / off the network),
+        # instead of waiting for it to come back. Deploy-log runs set this.
+        "end_on_disconnect": bool(x.get("end_on_disconnect", False)),
     }
 
 
@@ -371,7 +377,8 @@ class LaunchRuns:
         d["remaining_s"] = (max(0, round(run["deadline"] - now))
                             if run.get("state") != "done" and run.get("deadline") else None)
         for e in d["entries"]:
-            for k in ("deploy_pid", "tail_pid", "exit_misses", "tail_restarts", "next_exit_poll"):
+            for k in ("deploy_pid", "tail_pid", "exit_misses", "tail_restarts", "next_exit_poll",
+                      "unreachable_since"):
                 e.pop(k, None)
             for kind in ("deploy", "device", "crash"):
                 e[f"{kind}_bytes"] = _size(self.log_path(run["id"], e["idx"], kind))
@@ -392,18 +399,54 @@ class LaunchRuns:
         return {"active": [self.public(r) for r in active],
                 "recent": [self.public(r) for r in recent[:limit]]}
 
-    def busy_devices(self) -> dict:
+    def latest_by_project(self) -> dict:
+        """project id -> the newest run that put that project on a device
+        (deploy-log runs after a build, and Launch-tab runs), for the project
+        cards' "Last deploy log" link. Entries that were skipped don't count."""
+        runs = list(self.active.values())
+        try:
+            for p in self.dir.iterdir():
+                if p.is_dir() and p.name not in self.active:
+                    r = self._load(p.name)
+                    if r:
+                        runs.append(r)
+        except OSError:
+            pass
+        runs.sort(key=lambda r: -(r.get("started_at") or 0))
+        out: dict = {}
+        for r in runs:
+            for pid in {e.get("project_id") for e in r.get("entries", [])} - set(out):
+                ents = [e for e in r["entries"] if e.get("project_id") == pid
+                        and e.get("state") != "skipped"]
+                if not ents:
+                    continue
+                out[pid] = {
+                    "run_id": r["id"], "name": r.get("name") or "", "build_id": r.get("build_id") or "",
+                    "origin": r.get("origin") or "launch", "live": r.get("state") != "done",
+                    "started_at": r.get("started_at"), "finished_at": r.get("finished_at"),
+                    "stop_reason": r.get("stop_reason") or "",
+                    "entries": [{"idx": e["idx"], "device_name": e.get("device_name") or e.get("device"),
+                                 "state": e.get("state"), "note": e.get("note") or "",
+                                 "device_bytes": _size(self.log_path(r["id"], e["idx"], "device"))}
+                                for e in ents],
+                }
+        return out
+
+    def busy_devices(self, exclude_origin: str = "") -> dict:
         """device id -> run name, for devices in an active run that's still
         holding them (deploying or running)."""
         out = {}
         for r in self.active.values():
+            if exclude_origin and r.get("origin") == exclude_origin:
+                continue
             for e in r["entries"]:
                 if e["state"] in ACTIVE_ENTRY:
                     out[e["device"]] = r.get("name") or r["id"]
         return out
 
     # ---- start ------------------------------------------------------------ #
-    def start(self, name: str, plan_id: str, settings: dict, entries: list) -> dict:
+    def start(self, name: str, plan_id: str, settings: dict, entries: list,
+              extra: Optional[dict] = None) -> dict:
         """entries are resolved by the server (device / project / build looked
         up, launch profile settings copied in). Entries already in a final
         state ("skipped") are recorded but not deployed."""
@@ -421,7 +464,7 @@ class LaunchRuns:
                "state": "running", "started_at": now,
                "deadline": now + settings["timeout_minutes"] * 60,
                "finished_at": None, "stop_reason": "", "settings": settings,
-               "entries": []}
+               "entries": [], **(extra or {})}
         for i, e in enumerate(entries):
             run["entries"].append({**e, "idx": i, "deploy_pid": 0, "tail_pid": 0,
                                    "launched_at": None, "ended_at": None, "deploy_rc": None,
@@ -464,11 +507,11 @@ class LaunchRuns:
         self._tasks[run["id"]] = t
 
     # ---- control ---------------------------------------------------------- #
-    def request_stop(self, run_id: str) -> dict:
+    def request_stop(self, run_id: str, reason: str = "stopped") -> dict:
         run = self.active.get(run_id)
         if not run:
             raise KeyError(run_id)
-        run["stop_requested"] = "stopped"
+        run["stop_requested"] = reason or "stopped"
         self._save(run)
         ev = self._wake.get(run_id)
         if ev:
@@ -778,9 +821,11 @@ class LaunchRuns:
                                              "pidof", e.get("bundle_id") or "-"], timeout=8)
                 if rc == 0 and out.strip():
                     e["exit_misses"] = 0
+                    e.pop("unreachable_since", None)
                     if e.get("note", "").startswith("device unreachable"):
                         e["note"] = "running" + (" · logging" if capture else "")
                 elif rc == 1 and not out.strip():
+                    e.pop("unreachable_since", None)
                     e["exit_misses"] = e.get("exit_misses", 0) + 1
                     if e["exit_misses"] >= 2:
                         await self._dump_crash(run, e)
@@ -788,7 +833,16 @@ class LaunchRuns:
                         self._end_entry(run, e, "exited", "app exited (no process on the device)")
                         continue
                 else:
-                    e["note"] = "device unreachable — still waiting"
+                    since = e.setdefault("unreachable_since", _now())
+                    if (run["settings"].get("end_on_disconnect")
+                            and _now() - since >= DISCONNECT_GRACE_S):
+                        await self._stop_tail(run, e)
+                        _append(dev_log, f"\n=== device disconnected at {time.ctime()} — log ended ===\n")
+                        self._end_entry(run, e, "exited", "device disconnected")
+                        continue
+                    e["note"] = ("device unreachable — ending if it doesn't come back"
+                                 if run["settings"].get("end_on_disconnect")
+                                 else "device unreachable — still waiting")
             # Restart a log tail that died (adb over WiFi drops) while the app runs.
             if capture and not self._tail_alive(run, e):
                 if e.get("tail_restarts", 0) < TAIL_RESTARTS_MAX:
@@ -952,7 +1006,8 @@ class LaunchRuns:
                  for e in run.get("entries", [])}
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in sorted(d.iterdir()):
-                if not f.is_file() or f.name.endswith((".tmp", ".exit.json", ".phases.jsonl")):
+                if not f.is_file() or f.name.endswith((".tmp", ".exit.json", ".phases.jsonl")) \
+                        or f.name == "installed.txt":
                     continue
                 arc = f.name
                 m = re.match(r"dev(\d+)-(.*)", f.name)

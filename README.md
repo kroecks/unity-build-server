@@ -46,11 +46,33 @@ saved by the service in `config/projects.json` — still no script editing.
 - **Install** on a finished build opens a device picker and re-pushes the
   artifact to the devices you tick, without rebuilding.
 
+### Deploy logs (on by default)
+
+Whenever a build or Install puts the app on devices, its log is saved. build.sh
+installs but doesn't launch (`UBS_SKIP_LAUNCH=1`) and writes the devices it
+installed to into `installed.txt`; right after the build the server launches the
+app on those devices as a Launch-tab run (install off, logs on, apps left running,
+the target's launch profile / args applied — on iOS too). The run ends when
+the app exits, when the device disconnects (Android: unreachable for 90 s; iOS:
+the console closes), or after `deploy_log_minutes` (default 120; **+15 min** /
+**■ Stop** on the Launch tab work as usual). The next deploy to the same device
+retires the previous deploy's run. The build's log notes the run id, and the
+run links back to its build.
+
+If a target is already in a Launch-tab run, that build launches the old way
+without a saved log (the log says so). `"deploy_capture_logs": false` turns the
+whole thing off.
+
 ## Project status (on each card)
 
 Each project card shows, at a glance:
 - **Last build** and **last success** — tap either to open its log (links are
   `#build=<id>`, so they can be bookmarked/shared); ⤓ downloads the artifact.
+- **Last deploy log** — the device log of the newest time this project was put
+  on a device (a build/Install deploy, or a Launch-tab run): one 📜 link per
+  device (`#run=<id>&dev=<n>`, opens it on the Launch tab), its size, and
+  whether it's still **● logging** (also shown on the collapsed card). ⤓
+  downloads every log of that run.
 - **origin/<branch>** tip, and for auto-sync projects (`merge_from`) whether the
   parent's tip is already in the branch's history (**in sync**) or how many of
   its commits aren't merged yet.
@@ -234,7 +256,8 @@ API: `GET /api/host`.
 
 ## Storage: what fills the disk, and getting it back
 
-The **Storage** section answers what's using the mini's own disk (where macOS,
+The **💾 Storage** tab (next to Builds and Launch; also reached from the load
+bar's details → *Breakdown & cleanup*) answers what's using the mini's own disk (where macOS,
 Unity, Xcode and caches live — clones and builds can sit on the USB drive) and
 how much room is left. Tap **Scan**; it measures in the background (the first
 scan walks Xcode and each editor, a minute or so; later scans reuse those sizes
