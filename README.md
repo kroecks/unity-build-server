@@ -100,6 +100,8 @@ scanned live (polled every 15 s, ↻ Scan to force):
 | Quest | `adb devices -l` + `adb mdns services` (manufacturer "Oculus") | `ro.serialno` |
 | Android | same, any other maker | `ro.serialno` |
 | iPhone / iPad | `xcrun devicectl list devices` | hardware UDID |
+| iOS Simulator | the server's simulator set (`simctl --set`) | `sim:<UDID>` |
+| Android Emulator | AVDs in `android_avd_home` | `avd:<name>` |
 
 Ids are stable across USB/WiFi and port changes, so a headset keeps its
 nickname (✎) and stays a project's default target when it's offline. Known
@@ -145,6 +147,180 @@ API: `GET /api/devices[?refresh=1]`, `GET /api/projects/{id}/devices`,
 `POST /build/{id}/install/{build}` take an optional `{"devices": [ids]}`; log
 endpoints take `?device=<id>`.
 
+## Groups: projects of one repo
+
+Every project belongs to the **group** of its repo. The ios / android / quest
+projects of one repo form one group; a second repo gets a second group.
+Groups are created automatically, on upgrade and when you onboard a project
+from a new repo.
+
+**What a group does**
+- **The group picker** (above the Builds / Launch tabs) narrows the page to
+  one group: project cards, the builds list (and its project filter), launch
+  plans and runs. "All groups" shows everything. The queue, Storage and the
+  host bar stay machine-wide.
+- **⚙ Group** holds settings its projects share:
+  - Team ID, bundle ID, pre-build steps, auto-merge branch;
+  - CCD project / environment / bucket, keystore;
+  - default launch profile and the behaviour toggles.
+
+  A project shows each shared field as **from group** (locked, the group's
+  value). Untick it to set that field for this project only. What differs
+  between branches stays per project: branch, platform, device kinds and
+  targets, scripting defines, Addressables profile and remote build path.
+  **Fill from a project…** copies a project's values into the group form.
+- **The group's devices** are badged **★ group** and listed first in the
+  Devices list and every picker. Nothing is hidden. A group's default
+  targets count as its devices too.
+- **+ Branch** adds another branch of the repo as a project. It inherits the
+  group's settings and can start from an existing project ("Start from"
+  copies that project's own values of the other shareable settings).
+
+**Folders for a new branch**
+- **Its own clone** is the default. It gets its own Library, so switching
+  between branches stays fast.
+- **Share an existing project's folder** builds in the same clone and saves a
+  whole clone + Library. It's offered only for projects with the same build
+  target (Android and Quest are both Android). iOS ⇄ Android sharing would
+  re-import the whole Library on every switch, so it's refused.
+  - The branch's Unity version is read from the repo first. A mismatch
+    asks before sharing, since it would upgrade the Library on every switch.
+  - Expect changed settings and symbols to re-import / recompile after each
+    switch.
+  - Give each project its own Addressables output path.
+
+Shared folders show **⇄ shared folder** on the card. A project removed with
+"delete files" keeps the folder while another project still builds in it. The
+background repo-status fetch waits while *any* project of the folder builds.
+
+Groups live in `groups.json` next to `projects.json` (`groups_path` to
+override). Each project stores its own values too, so taking a field off
+"from group" brings back an editable copy. API: `GET /api/groups`,
+`PATCH /api/groups/{id}` `{name, settings, devices}`,
+`POST /api/groups/{id}/projects` `{name, branch, platform, base, share_with, force}`,
+`PATCH /api/projects/{id}` takes `inherit: [setting names]`,
+`GET /api/builds?group_id=`.
+
+## Simulators and emulators
+
+The server can create **iOS Simulators** and **Android Emulators**, boot them
+headless, and shut them down again. They're devices like any other: a
+project targets them, and so do Build to…, Install and Launch plans. That
+means one build can go to several of them at once, each with its own launch
+args.
+
+**Creating them**: **Devices → + Sim / Emu**. Pick iOS (an installed iOS
+runtime × device type) or Android (an installed system image × hardware
+profile), a name, and how many. Several get numbered names ("iPhone 16 2",
+"Pixel_7_2"). Then tick **iOS Simulator** / **Android Emulator** in a
+project's **Device kinds** to target them.
+
+**Where they live** (off the internal disk, apart from Apple's runtimes):
+- iOS: a private CoreSimulator device set, `ios_sim_device_set`. The default
+  is `ubs-simulators/` next to `output_root` (the USB drive). Xcode's own
+  simulators and Simulator.app's list don't see it, and the Storage panel's
+  "Xcode's simulator devices" cleanup doesn't touch it. The simulator
+  *runtimes* (~8 GB each) always live on the internal disk; that's Apple's
+  layout.
+- Android: a standalone SDK with the emulator and system images
+  (`android_emulator_sdk`, default `android-sdk/` next to `output_root`). The
+  AVDs are in `android_avd_home` (default `<sdk>/avd`). Run
+  **`./dev/setup-android-emulator.sh`** once: it downloads the SDK
+  command-line tools, the emulator and one ARM64 system image, and creates a
+  first AVD. It uses the OpenJDK inside Unity's Android module, so there's no
+  Java to install. The server keeps using its own `adb`.
+
+**iOS needs a Simulator build.** The Simulator SDK is a different build from
+the device one: Unity's `PlayerSettings.iOS.sdkVersion`, then `xcodebuild
+-sdk iphonesimulator`. It's unsigned, so no Team ID is needed. A build is a
+Simulator build when **every** target is a simulator: Build to… simulators,
+or a project whose default targets are all simulators. Simulator and device
+targets can't be mixed in one iOS build: the picker drops the other kind
+when you tick one, and the API refuses a mix. Simulator builds show a
+**Simulator** badge, install only on simulators, and can't be distributed.
+The app goes to `<output>/simulator/<App>.app`. The simulator architecture
+is `ios_simulator_arch` (`arm64` by default, the native one on Apple
+silicon; `x86_64` / `universal` if a plugin needs it). Older Unity versions
+without that setting use their own default. Some plugins ship a framework built only for real iPhones. Unity's WebRTC
+package is one: Unity doesn't support it on the Simulator. These used to
+fail the link step ("building for 'iOS-simulator', but linking in dylib …
+built for 'iOS'"). A Simulator build now relabels such frameworks as
+Simulator binaries before linking (`vtool`, then an ad-hoc signature):
+- Only that build's copy of the Xcode project is changed.
+- Each framework it relabels is logged.
+- Apple silicon Simulators run the same arm64 code as a phone, so this
+  usually works. Features that need real hardware (camera, hardware video
+  encoding) can still fail at runtime in the Simulator.
+- Static libraries (`.a`) built only for devices aren't relabelled.
+- Turn it off with `"ios_sim_patch_frameworks": false`.
+
+**Android emulators take the normal APK** (it must include `arm64-v8a`).
+Quest builds start but have no headset runtime.
+
+**Lifecycle**
+- Shut-down simulators and emulators still count as available for targeting:
+  a run boots them first.
+- Each one holds roughly 1.5–3 GB of memory, so booting is capped:
+  - at most `virtual_max_running` at once (default 2);
+  - `virtual_slots_during_build` (default 1) while a Unity build runs;
+  - none while free memory is under `virtual_min_free_gb` (default 2.5).
+
+  A run entry that can't boot yet shows **waiting to boot: 2/2 running** and
+  starts as soon as a slot frees. The Launch tab's preview flags entries
+  beyond the cap.
+- When an entry ends (the app exits, or Stop), the simulator or emulator the
+  run booted is **shut down right away**. That frees its slot for the next
+  entry. Run setting: *Shut down the simulators / emulators it booted*. One
+  that was already running before the run (booted by hand) is left on.
+- In the device panel: **Boot** (refused when every slot is taken),
+  **Shut down**, **📷 Screen** (a screenshot, since they run headless),
+  **Erase** (factory reset), **Delete** (also removes it from project
+  targets and plans).
+- One booted by hand shuts down after `virtual_idle_minutes` (default 30)
+  with nothing running on it. `0` keeps it on.
+
+**📺 Screens** (Launch tab, above Runs) has a tile for every running
+simulator / emulator. Each tile shows:
+- its screen, refreshed every 2 / 4 / 10 s;
+- the run it's in;
+- its launch profile or args.
+
+It's for side-by-side checks, e.g. whether two clients of a multiplayer test
+reach the same match. Devices of one run sit together. It only refreshes
+while the Launch tab is showing; **Pause** stops it, and the choice is
+remembered.
+
+Tap a tile (or its 📜 Log) for the **run view**, one window per device:
+- left: the live screen;
+- middle: the run, project, build, launch args, start time and the controls:
+  ↻ Relaunch (fresh start, same build and args, no reinstall),
+  ■ Stop this device (the rest of the run keeps going), +15 min,
+  ■ Stop run, ⏻ Shut down, and Install / device… for the old device panel;
+- right: the live log tail, with show / hide filters and a full download.
+
+The view follows the device: after a relaunch it switches to the new run.
+`POST /api/launch-runs/{run}/entries/{idx}/stop` is the per-device stop.
+
+**Deploying**
+- iOS Simulators: `simctl install`, then `simctl launch
+  --terminate-running-process --console-pty <bundle> <args…>`. The console
+  (`Debug.Log`) is the device log, and the run sees the app exit when it
+  closes.
+- Android emulators: build.sh's adb path with the `emulator-55xx` serial, so
+  you get the same installer, launch args (`am start -e unity`) and logcat.
+- After a **build** to simulators or emulators, the server boots them,
+  installs the build and launches it as a deploy run (Launch tab), next to
+  the real devices' log capture.
+- An **Install** that targets only simulators or emulators skips build.sh.
+
+API: `GET /api/virtual` (what can be created, boot slots),
+`POST /api/virtual` `{platform: ios, name, device_type, runtime, count}` or
+`{platform: android, name, image, profile, count}`,
+`POST /api/devices/{id}/virtual` `{action: boot | shutdown | erase}`,
+`DELETE /api/virtual/{id}`, `GET /api/devices/{id}/screenshot` (PNG). Ids are
+`sim:<UDID>` and `avd:<name>`. `POST /build/{id}` takes `{"simulator": true}`
+to make a Simulator build without picking a simulator.
+
 ## Launch tab: launch plans and runs
 
 The **▶ Launch** tab (next to **🔨 Builds**) starts apps on one device or on a
@@ -176,6 +352,13 @@ whole set of them at once, and keeps their logs.
   - Android: `adb logcat` with the Unity + crash tags. The crash buffer is
     saved when the app exits or the run ends.
   - iOS: the app's console (`--console`).
+
+  The log viewer follows the live output (the last ~2000 lines). **⤓**
+  downloads the whole file. **Show** / **hide** filters (`a|b`,
+  case-insensitive) search the *whole* file on the server, so an early line
+  buried under spam still turns up. Results are numbered with their line
+  number; **✕ Live** goes back to following the log. The hide filter is
+  remembered. API: `…/logs/{n}/raw?download=1`, `…/raw?show=a|b&hide=c|d`.
 
   A run card shows each device's state (deploying / running / app exited /
   failed / stopped), a live **📜 Log** view, the deploy log, **+15 min**,
@@ -270,8 +453,18 @@ until the folder changes — shift-click Scan to force a full re-measure).
   Unused ones can be uninstalled from here: editors via `unity uninstall`,
   modules by removing the folder and unticking it in the editor's
   `modules.json` (so the next build that needs it reinstalls it), simulator
-  runtimes via `xcrun simctl runtime delete` (builds go to real devices, so
-  simulators are never needed). The active Xcode can't be deleted.
+  runtimes via `xcrun simctl runtime delete`. The active Xcode can't be deleted.
+  - A runtime is **needed** when one of the server's simulators uses it. The
+    newest iOS runtime is also kept while there's an iOS project, so
+    Simulator builds always have one to run on.
+  - An older download of the same iOS version (left behind by Xcode updates)
+    is flagged as a leftover.
+  - Android system images in the emulator SDK are listed with the AVDs that
+    use them.
+  - **🧹 Remove unused** (on Build tools and Caches) removes everything in
+    the group that nothing uses and that comes back on demand. Each item
+    and its size is listed for confirmation first. Items marked careful
+    (another Xcode, hand-made archives) are left for one-by-one removal.
 - **Caches** — DerivedData, Gradle, Unity package cache, Homebrew, iOS
   DeviceSupport symbol folders (matched to the OS of your known iPhones/iPads),
   manual Xcode archives (flagged: they hold dSYMs for shipped builds).
@@ -338,6 +531,17 @@ endpoint handles all four of your projects.
 | `browse_root`         | sandbox root for the "Browse the Mac" picker        |
 | `build_token`         | shared secret the phone UI sends                    |
 | `gitea_webhook_secret`| HMAC secret matching the Gitea webhooks             |
+| `ios_sim_device_set`  | server's simulators (default `ubs-simulators/` next to `output_root`) |
+| `android_emulator_sdk`| SDK with emulator + system images (default `android-sdk/` next to `output_root`) |
+| `android_avd_home`    | AVDs (default `<sdk>/avd`)                          |
+| `android_emulator_args` | extra emulator flags (default `["-gpu", "auto"]`; try `host` or `swiftshader_indirect`) |
+| `ios_simulator_arch`  | `arm64` (default) / `x86_64` / `universal`          |
+| `ios_sim_patch_frameworks` | relabel device-only plugin frameworks in Simulator builds (default true) |
+| `virtual_max_running` | simulators + emulators booted at once (default 2)   |
+| `virtual_slots_during_build` | …while a Unity build runs (default 1)        |
+| `virtual_min_free_gb` | don't boot another below this much free memory (2.5) |
+| `virtual_idle_minutes`| shut down hand-booted ones idle this long (30; 0 = never) |
+| `java_home`           | JDK for avdmanager (default: Unity's bundled OpenJDK) |
 
 ## Design decisions / drawbacks
 
@@ -369,6 +573,8 @@ app/runner.py        detached build runner (lets builds outlive the server)
 app/hoststats.py     CPU / memory / disk sampler for the load bar
 app/launchruns.py    launch plans + runs (Launch tab): deploy, launch, log tails, auto-stop
 app/hostdisk.py      storage breakdown, who-needs-what, cleanup, capacity
+app/virtual.py       iOS Simulators / Android Emulators: create, boot (capped), shut down, idle reaper
+dev/setup-android-emulator.sh   one-time Android emulator SDK + first AVD (on the USB drive)
 scripts/build.sh     the build pipeline (all inputs via env from the server)
 config/config.example.json
 config/com.local.unitybuild.plist

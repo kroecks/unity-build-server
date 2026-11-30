@@ -21,6 +21,13 @@ A LAUNCH RUN executes a plan (saved or not) once:
   4. the run ends when its timeout passes, when Stop is tapped, or when every
      app has exited. Ending stops the log tails and (by default) the apps.
 
+Simulators and emulators (app/virtual.py) take part like any device: before
+its deploy the entry boots it (waiting for a free slot when the cap is reached),
+and when the run ends the ones it booted are shut down again (setting
+shutdown_virtual). iOS Simulators skip build.sh: the app is installed and
+launched with `simctl` (console via `simctl launch --console-pty`). Android
+emulators go through build.sh's adb path like any Android device.
+
 Everything a run produced stays in <log_dir>/runs/<run id>/ — run.json, each
 device's deploy log, device log and (Android) crash buffer — and downloads as
 one zip. Old runs are pruned (keep_launch_runs).
@@ -50,6 +57,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import devices as devmod
+from .devices import VIRTUAL_KINDS
 
 TIMEOUT_MAX_MIN = 12 * 60
 TIMEOUT_DEFAULT_MIN = 30
@@ -104,7 +112,11 @@ def clean_entry(x) -> dict:
                            run starts; else a specific build id
       profile              shared launch profile name ("" = custom / plain)
       args                 custom args (used when profile is "")
-      keep_awake_minutes   None = the profile's; else an override (Android)"""
+      keep_awake_minutes   None = the profile's; else an override (Android)
+      install              None = the run's setting; True/False overrides it for
+                           this entry (a build's deploy run installs onto
+                           simulators / emulators but not onto the real devices
+                           build.sh already installed to)"""
     if not isinstance(x, dict):
         raise PlanError("each plan entry must be an object")
     dev = str(x.get("device") or "").strip()
@@ -123,6 +135,8 @@ def clean_entry(x) -> dict:
          "keep_awake_minutes": None}
     if x.get("keep_awake_minutes") is not None and x.get("keep_awake_minutes") != "":
         e["keep_awake_minutes"] = _int(x["keep_awake_minutes"], 0, 0, 240, "keep_awake_minutes")
+    if isinstance(x.get("install"), bool):
+        e["install"] = x["install"]
     return e
 
 
@@ -136,6 +150,8 @@ def clean_settings(x: dict) -> dict:
         # End a device's entry once it's gone (unplugged / off the network),
         # instead of waiting for it to come back. Deploy-log runs set this.
         "end_on_disconnect": bool(x.get("end_on_disconnect", False)),
+        # Shut down the simulators / emulators this run booted when it ends.
+        "shutdown_virtual": bool(x.get("shutdown_virtual", True)),
     }
 
 
@@ -247,6 +263,10 @@ class Ctx:
     transport: Callable[[str], str]         # device id -> current adb serial / UDID ("" = unknown)
     build_script: str                       # scripts/build.sh (snapshotted per run)
     runner: str                             # app/runner.py
+    virtual = None                          # app/virtual.VirtualDevices (or None)
+    # (run, entry, text): progress of an entry worth reporting elsewhere (the
+    # build log of a deploy run). Optional.
+    on_progress = None
     log_max_bytes: int = 100 * 1024 * 1024
     keep_runs: int = 30
     parallel: int = 4
@@ -328,6 +348,15 @@ def ios_app_name(artifact: str) -> str:
     return best
 
 
+def _find_sim_app(artifact: str) -> str:
+    """The Simulator .app of a build (its output dir's simulator/*.app)."""
+    p = Path(artifact)
+    root = p if p.is_dir() else p.parent
+    for cand in sorted(root.glob("simulator/*.app")) + sorted(root.glob("**/*-iphonesimulator/*.app")):
+        return str(cand)
+    return ""
+
+
 class LaunchRuns:
     def __init__(self, runs_dir: Path, ctx: Ctx):
         self.dir = Path(runs_dir)
@@ -378,7 +407,7 @@ class LaunchRuns:
                             if run.get("state") != "done" and run.get("deadline") else None)
         for e in d["entries"]:
             for k in ("deploy_pid", "tail_pid", "exit_misses", "tail_restarts", "next_exit_poll",
-                      "unreachable_since"):
+                      "unreachable_since", "booted_by_run"):
                 e.pop(k, None)
             for kind in ("deploy", "device", "crash"):
                 e[f"{kind}_bytes"] = _size(self.log_path(run["id"], e["idx"], kind))
@@ -599,6 +628,9 @@ class LaunchRuns:
                     await self._finish(run, reason, deploys)
                     return
                 await self._monitor(run)
+                # A simulator / emulator whose entry is over frees its boot
+                # slot now, so entries still waiting for one can start.
+                await self._shutdown_virtual(run, only_ended=True)
                 if not any(e["state"] in ACTIVE_ENTRY for e in run["entries"]):
                     ran = any(e.get("launched_at") for e in run["entries"])
                     await self._finish(run, "all apps exited" if ran else "nothing launched", deploys)
@@ -617,6 +649,15 @@ class LaunchRuns:
                 pass
 
     # ---- deploy + launch one device ----------------------------------------- #
+    @staticmethod
+    def _installs(run: dict, e: dict) -> bool:
+        v = e.get("install")
+        return run["settings"]["install"] if v is None else bool(v)
+
+    def _sim_set(self) -> str:
+        v = self.ctx.virtual
+        return str(v.cfg.sim_set) if v else ""
+
     def _env(self, run: dict, e: dict, transport: str, plan_file: str) -> dict:
         env = os.environ.copy()
         android = e["platform"] == "android"
@@ -632,7 +673,7 @@ class LaunchRuns:
             "UBS_OUTPUT_DIR": str(self.run_dir(run["id"])),
             "UBS_INSTALL_ONLY": "1",
             "UBS_INSTALL_ARTIFACT": e.get("artifact") or "",
-            "UBS_SKIP_INSTALL": "0" if run["settings"]["install"] else "1",
+            "UBS_SKIP_INSTALL": "0" if self._installs(run, e) else "1",
             # iOS: the server launches (console + args). Android: build.sh does
             # (wake, keep-awake, args via am start) — the tail is already running.
             "UBS_SKIP_LAUNCH": "0" if android else "1",
@@ -668,13 +709,20 @@ class LaunchRuns:
         if e["state"] == "deploying" and e.get("deploy_pid"):
             # Reattached after a restart: just wait for the runner we started before.
             rc = await self._wait_runner(run, e, exit_path, None)
+        elif e.get("kind") in VIRTUAL_KINDS and not await self._boot_virtual(run, e):
+            return
+        elif e.get("kind") == "ios-sim":
+            async with self._sem:
+                if run.get("stop_requested") or e["state"] != "pending":
+                    return
+                rc = await self._deploy_sim(run, e)
         else:
             async with self._sem:
                 if run.get("stop_requested") or e["state"] != "pending":
                     return
                 transport = self._transport(e)
                 e["state"] = "deploying"
-                e["note"] = "installing" if run["settings"]["install"] else "launching"
+                e["note"] = "installing" if self._installs(run, e) else "launching"
                 self._save(run)
                 with open(dlog, "w") as f:
                     f.write(f"=== launch run {rid} · {e['device_name']} · {e['project_name']}"
@@ -720,9 +768,9 @@ class LaunchRuns:
             await self._stop_tail(run, e)
             self._end_entry(run, e, "failed", f"{why} — see the deploy log")
             return
-        # Launched (Android, by build.sh) / launch now (iOS).
+        # Launched (Android, by build.sh) / launch now (iOS device / Simulator).
         if e["platform"] == "ios":
-            ok = await self._launch_ios(run, e)
+            ok = await (self._launch_sim(run, e) if e.get("kind") == "ios-sim" else self._launch_ios(run, e))
             if not ok:
                 return
         e["state"] = "running"
@@ -731,6 +779,105 @@ class LaunchRuns:
         e["next_exit_poll"] = _now() + 15         # give the app time to start
         _append(dlog, f"\n=== launched at {time.ctime()} ===\n")
         self._save(run)
+        self._progress(run, e, "installed and launched" if self._installs(run, e) else "launched")
+
+    async def _boot_virtual(self, run: dict, e: dict) -> bool:
+        """Boot the entry's simulator / emulator (waiting for a free slot).
+        False = the entry ended (failed or stopped)."""
+        v = self.ctx.virtual
+        if not v:
+            self._end_entry(run, e, "failed", "simulators / emulators aren't set up on this server")
+            return False
+        rid, idx = run["id"], e["idx"]
+        dlog = self.log_path(rid, idx, "deploy")
+
+        def note(text: str) -> None:
+            if e.get("note") != text:
+                e["note"] = text
+                _append(dlog, f"[{time.strftime('%H:%M:%S')}] {text}\n")
+                self._save(run)
+                self._progress(run, e, text)
+        try:
+            transport, booted = await v.boot(e["device"], f"run:{rid}", wait=True, note=note,
+                                             should_stop=lambda: bool(run.get("stop_requested")))
+        except Exception as ex:          # VirtualError, or the run was torn down
+            if run.get("stop_requested"):
+                self._end_entry(run, e, "stopped", f"not launched ({run['stop_requested']})")
+            else:
+                _append(dlog, f"\n=== couldn't boot: {ex} ===\n")
+                self._end_entry(run, e, "failed", f"couldn't boot: {ex}"[:200])
+            return False
+        # Booted by this run, or taken over from an earlier run that booted
+        # it: either way this run shuts it down at the end.
+        e["booted_by_run"] = booted or v.owner(e["device"]) == f"run:{rid}"
+        e["transport"] = transport
+        _append(dlog, f"[{time.strftime('%H:%M:%S')}] {'booted' if booted else 'already running'}"
+                      f" → {transport}\n")
+        self._progress(run, e, f"{'booted' if booted else 'already running'} → {transport}")
+        self._save(run)
+        return True
+
+    async def _deploy_sim(self, run: dict, e: dict) -> Optional[int]:
+        """iOS Simulator install (no build.sh: simctl does it in seconds)."""
+        rid, idx = run["id"], e["idx"]
+        dlog = self.log_path(rid, idx, "deploy")
+        udid = e.get("transport") or e["device"].split(":", 1)[-1]
+        e["state"] = "deploying"
+        e["note"] = "installing" if self._installs(run, e) else "launching"
+        self._save(run)
+        if not self._installs(run, e):
+            return 0
+        app = e.get("artifact") or ""
+        if app and not app.endswith(".app"):
+            app = _find_sim_app(app)
+        if not app or not Path(app).is_dir():
+            _append(dlog, f"\n=== no Simulator .app in {e.get('artifact') or '(no artifact)'} — "
+                          "build the project for the Simulator ===\n")
+            return 1
+        cmd = ["xcrun", "simctl", "--set", self._sim_set(), "install", udid, app]
+        _append(dlog, f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
+        rc, out = await devmod._run(cmd, timeout=600)
+        _append(dlog, out)
+        if rc != 0 and e.get("bundle_id") and "MismatchedApplicationIdentifier" in out:
+            await devmod._run(["xcrun", "simctl", "--set", self._sim_set(), "uninstall", udid,
+                               e["bundle_id"]], timeout=60)
+            rc, out = await devmod._run(cmd, timeout=600)
+            _append(dlog, out)
+        return rc
+
+    async def _launch_sim(self, run: dict, e: dict) -> bool:
+        rid, idx = run["id"], e["idx"]
+        udid = e.get("transport") or e["device"].split(":", 1)[-1]
+        if not e.get("bundle_id"):
+            self._end_entry(run, e, "failed", "project has no bundle id to launch")
+            return False
+        try:
+            args = shlex.split(e.get("args") or "")
+        except ValueError:
+            args = (e.get("args") or "").split()
+        base = ["xcrun", "simctl", "--set", self._sim_set(), "launch", "--terminate-running-process"]
+        if run["settings"]["capture_logs"]:
+            # --console-pty: the app's stdout/stderr (Debug.Log) until it exits.
+            cmd = base + ["--console-pty", udid, e["bundle_id"], *args]
+            dev_log = self.log_path(rid, idx, "device")
+            _append(dev_log, f"=== {e['device_name']} · {e['bundle_id']} · console from {time.ctime()} ===\n"
+                             f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
+            try:
+                with open(dev_log, "ab") as lf:
+                    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                                         start_new_session=True, close_fds=True)
+            except Exception as ex:
+                self._end_entry(run, e, "failed", f"launch failed: {ex!r}"[:200])
+                return False
+            e["tail_pid"] = p.pid
+            self._procs[(rid, idx, "tail")] = p
+            return True
+        rc, out = await devmod._run(base + [udid, e["bundle_id"], *args], timeout=60)
+        _append(self.log_path(rid, idx, "deploy"), f"\n$ simctl launch\n{out}\n")
+        if rc != 0:
+            self._end_entry(run, e, "failed", "launch failed — see the deploy log")
+            return False
+        return True
 
     async def _wait_runner(self, run, e, exit_path: Path, proc) -> Optional[int]:
         while True:
@@ -837,11 +984,20 @@ class LaunchRuns:
                 pass
         e["tail_pid"] = 0
 
+    def _progress(self, run: dict, e: dict, text: str) -> None:
+        cb = self.ctx.on_progress
+        if cb:
+            try:
+                cb(run, e, text)
+            except Exception:
+                pass
+
     def _end_entry(self, run: dict, e: dict, state: str, note: str) -> None:
         e["state"] = state
         e["note"] = note
         e["ended_at"] = e.get("ended_at") or _now()
         self._save(run)
+        self._progress(run, e, f"{state}: {note}")
 
     # ---- while running ----------------------------------------------------- #
     async def _monitor(self, run: dict) -> None:
@@ -920,6 +1076,10 @@ class LaunchRuns:
             rc, out = await devmod._run([self.ctx.adb(), "-s", t, "shell", "am", "force-stop",
                                          e["bundle_id"]], timeout=15)
             return "app stopped" if rc == 0 else f"couldn't stop the app ({out.strip()[:80]})"
+        if e.get("kind") == "ios-sim":
+            rc, out = await devmod._run(["xcrun", "simctl", "--set", self._sim_set(), "terminate",
+                                         t, e["bundle_id"]], timeout=30)
+            return "app stopped" if rc == 0 else "app not running"
         # iOS: find the app's process by its .app bundle name and terminate it.
         app = e.get("app_name") or ""
         if not app:
@@ -972,6 +1132,7 @@ class LaunchRuns:
                 await self._stop_tail(run, e)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._shutdown_virtual(run)
         run["state"] = "done"
         run["finished_at"] = _now()
         run.pop("stop_requested", None)
@@ -991,6 +1152,33 @@ class LaunchRuns:
                 note = f"couldn't stop the app: {ex!r}"[:120]
         await self._stop_tail(run, e, grace=1 if e["platform"] == "android" else 0)
         self._end_entry(run, e, "stopped", ", ".join(b for b in (reason, note) if b))
+
+    async def _shutdown_virtual(self, run: dict, only_ended: bool = False) -> None:
+        """Shut down the simulators / emulators this run booted, unless another
+        active run has taken one over since. only_ended: just the ones whose
+        entry is already over (the run goes on)."""
+        v = self.ctx.virtual
+        if not v or not run["settings"].get("shutdown_virtual", True):
+            return
+        if only_ended and not any(e.get("booted_by_run") and e["state"] not in ACTIVE_ENTRY
+                                  and e["state"] != "releasing" for e in run["entries"]):
+            return
+        others = {d for rid, r in self.active.items() if rid != run["id"]
+                  for e in r["entries"] if e["state"] in ACTIVE_ENTRY for d in [e["device"]]}
+        for e in run["entries"]:
+            if not e.get("booted_by_run") or e["device"] in others:
+                continue
+            if only_ended and (e["state"] in ACTIVE_ENTRY or e["state"] == "releasing"):
+                continue
+            if v.owner(e["device"]) not in ("", f"run:{run['id']}"):
+                continue                          # booted by hand since, or another run owns it
+            try:
+                await v.shutdown(e["device"])
+                e["note"] = (e.get("note") or "") + " · shut down"
+            except Exception as ex:
+                e["note"] = (e.get("note") or "") + f" · couldn't shut down: {ex}"[:120]
+            e["booted_by_run"] = False
+        self._save(run)
 
     def prune(self) -> None:
         keep = int(self.ctx.keep_runs or 0)
@@ -1030,7 +1218,8 @@ class LaunchRuns:
                         e["note"] = "deploy interrupted (server restarted and its process was gone)"
                         e["ended_at"] = _now()
                 elif e["state"] == "running" and e.get("tail_pid"):
-                    needle = "devicectl" if e["platform"] == "ios" else "logcat"
+                    needle = ("simctl" if e.get("kind") == "ios-sim" else
+                              "devicectl" if e["platform"] == "ios" else "logcat")
                     if not _pid_alive(e["tail_pid"], needle):
                         e["tail_pid"] = 0
                         if e["platform"] == "ios" and run["settings"]["capture_logs"]:

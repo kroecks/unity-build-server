@@ -22,6 +22,13 @@ kind is what project targeting filters on:
   "quest"   Meta Quest headsets (Android under the hood, but a separate target)
   "android" every other Android device
   "iphone" / "ipad"
+  "ios-sim"      an iOS Simulator the server manages (app/virtual.py)
+  "android-emu"  an Android Emulator (AVD) the server manages
+
+Virtual devices (simulators / emulators) come from app/virtual.py via the
+`virtual` provider; emulator transports (emulator-5554) are skipped by the adb
+scan here, since their stable id is the AVD name, not ro.serialno (which every
+emulator reports the same).
 """
 
 from __future__ import annotations
@@ -39,10 +46,12 @@ from pathlib import Path
 from typing import Callable, Optional
 
 PLATFORM_KINDS = {
-    "ios": ["iphone", "ipad"],
-    "android": ["quest", "android"],
+    "ios": ["iphone", "ipad", "ios-sim"],
+    "android": ["quest", "android", "android-emu"],
 }
-KIND_LABEL = {"quest": "Quest", "android": "Android", "iphone": "iPhone", "ipad": "iPad"}
+KIND_LABEL = {"quest": "Quest", "android": "Android", "iphone": "iPhone", "ipad": "iPad",
+              "ios-sim": "iOS Simulator", "android-emu": "Android Emulator"}
+VIRTUAL_KINDS = ("ios-sim", "android-emu")
 
 # Fallback hints when the manufacturer can't be read yet (e.g. unauthorized).
 # Quest codenames from `adb devices -l`: hollywood (2), seacliff (Pro), eureka (3).
@@ -84,12 +93,29 @@ def classify_android(maker: str, *hints: str) -> str:
     return "quest" if any(h and _QUEST_HINT.search(h) for h in hints) else "android"
 
 
+def _is_simulated(d: dict) -> bool:
+    """devicectl entries that are simulators, not hardware (checked loosely:
+    the key names have moved between Xcode versions)."""
+    hw = d.get("hardwareProperties") or {}
+    cp = d.get("connectionProperties") or {}
+    dp = d.get("deviceProperties") or {}
+    for v in (hw.get("reality"), hw.get("deviceReality"), dp.get("reality")):
+        if str(v or "").lower() == "simulated":
+            return True
+    for v in (d.get("visibilityClass"), dp.get("visibilityClass"), hw.get("visibilityClass")):
+        if str(v or "").lower() == "simulators":
+            return True
+    return str(cp.get("transportType") or "").lower() == "samemachine"
+
+
 class DeviceStore:
     """Known devices (id -> record) on disk + the latest live scan in memory."""
 
-    def __init__(self, path: Path, adb_path: Callable[[], str]):
+    def __init__(self, path: Path, adb_path: Callable[[], str],
+                 virtual: Optional[Callable] = None):
         self.path = Path(path)
         self._adb = adb_path
+        self._virtual = virtual              # async () -> [device dicts] (app/virtual.py)
         self._lock = threading.Lock()
         self._scan_lock = asyncio.Lock()
         self._last_scan = 0.0
@@ -171,9 +197,10 @@ class DeviceStore:
         async with self._scan_lock:
             if time.time() - self._last_scan >= max_age:
                 errors: list[str] = []
-                a, i = await asyncio.gather(self._scan_android(errors),
-                                            self._scan_ios(errors))
-                found = a + i
+                a, i, v = await asyncio.gather(self._scan_android(errors),
+                                               self._scan_ios(errors),
+                                               self._scan_virtual(errors))
+                found = a + i + v
                 self._apply(found)
                 self.last_errors = errors
                 self._last_scan = time.time()
@@ -190,7 +217,8 @@ class DeviceStore:
                 # Don't let a half-known (unauthorized) scan downgrade a known kind.
                 if f.get("kind") and not (f.get("state") != "device" and rec.get("kind")):
                     rec["kind"] = f["kind"]
-                for k in ("model", "udid", "wifi_address", "os_version", "os_build"):
+                for k in ("model", "udid", "wifi_address", "os_version", "os_build",
+                          "virtual", "avd", "runtime", "image"):
                     if f.get(k):
                         rec[k] = f[k]
                 # Default nickname: the device's own name ("Kyle's iPad") if it
@@ -200,8 +228,8 @@ class DeviceStore:
                 if f.get("online"):
                     rec["last_seen"] = now
                 data[f["id"]] = rec
-                live[f["id"]] = {k: f[k] for k in ("online", "state", "transport", "connection")
-                                 if k in f}
+                live[f["id"]] = {k: f[k] for k in ("online", "state", "transport", "connection",
+                                                   "booted") if k in f}
             self._write(data)
         self._live = live
 
@@ -226,6 +254,7 @@ class DeviceStore:
         if rc != 0:
             errors.append(f"adb devices failed: {out.strip()[:200]}")
         attached = self._parse_adb_devices(out)
+        attached = {t: i for t, i in attached.items() if not t.startswith("emulator-")}
 
         # 2. Reconnect WiFi devices that aren't attached: fresh mDNS addresses
         #    first, then each known device's last address (legacy tcpip:5555).
@@ -247,7 +276,8 @@ class DeviceStore:
         if todo:
             await asyncio.gather(*[_run([adb, "connect", a], timeout=4) for a in todo])
             rc, out = await _run([adb, "devices", "-l"], timeout=10)
-            attached = self._parse_adb_devices(out)
+            attached = {t: i for t, i in self._parse_adb_devices(out).items()
+                        if not t.startswith("emulator-")}
 
         # 3. Identify each ready transport (real serial + maker) in parallel.
         async def ident(t: str, info: dict) -> dict:
@@ -310,6 +340,15 @@ class DeviceStore:
             res[parts[0]] = info
         return res
 
+    async def _scan_virtual(self, errors: list[str]) -> list[dict]:
+        if not self._virtual:
+            return []
+        try:
+            return await self._virtual()
+        except Exception as e:
+            errors.append(f"simulator/emulator scan failed: {e!r}"[:200])
+            return []
+
     async def _scan_ios(self, errors: list[str]) -> list[dict]:
         if not shutil.which("xcrun"):
             return []
@@ -329,6 +368,7 @@ class DeviceStore:
             errors.append(f"devicectl failed: {out.strip()[:200]}")
             return []
         res = []
+        simulated = set()
         for d in (data.get("result") or {}).get("devices") or []:
             hw = d.get("hardwareProperties") or {}
             cp = d.get("connectionProperties") or {}
@@ -336,6 +376,12 @@ class DeviceStore:
             dtype = (hw.get("deviceType") or "").lower()
             if dtype not in ("iphone", "ipad"):
                 continue                    # watches, TVs, Vision Pro: not targets
+            if _is_simulated(d):
+                # Newer Xcode lists its simulators here too ("Device Reality:
+                # simulated", transport sameMachine). They can't take device
+                # builds; the server's own simulators come from app/virtual.py.
+                simulated.add(hw.get("udid") or d.get("identifier") or "")
+                continue
             udid = hw.get("udid") or d.get("identifier") or ""
             if not udid:
                 continue
@@ -358,4 +404,22 @@ class DeviceStore:
                 "os_version": dp.get("osVersionNumber", ""),
                 "os_build": dp.get("osBuildUpdate", ""),
             })
+        self._drop_simulated(simulated - {""}, errors)
         return res
+
+    def _drop_simulated(self, ids: set, errors: list) -> None:
+        """Forget simulators an older scan recorded as real iPhones / iPads."""
+        if not ids:
+            return
+        with self._lock:
+            data = self._read()
+            gone = [i for i in ids if i in data and data[i].get("platform") == "ios"
+                    and not data[i].get("virtual")]
+            for i in gone:
+                del data[i]
+            if gone:
+                self._write(data)
+        for i in gone:
+            self._live.pop(i, None)
+            errors.append(f"{i} was an Xcode simulator listed as a device — removed from "
+                                    "the device list; re-pick deploy targets that used it")

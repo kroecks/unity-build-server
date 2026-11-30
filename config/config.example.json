@@ -42,6 +42,16 @@
   "deploy_log_minutes": 120,
   "launch_parallel_deploys": 4,
 
+  "_comment_virtual": "Simulators / emulators (optional; see README). Paths default to ubs-simulators/ and android-sdk/ next to output_root (run dev/setup-android-emulator.sh for Android). Each booted one holds 1.5-3 GB of RAM: at most virtual_max_running run at once (virtual_slots_during_build while a Unity build runs), and none boot below virtual_min_free_gb of free memory. Hand-booted ones shut down after virtual_idle_minutes idle (0 = never).",
+  "ios_sim_device_set": "/Volumes/BuildUSB/ubs-simulators",
+  "android_emulator_sdk": "/Volumes/BuildUSB/android-sdk",
+  "ios_simulator_arch": "arm64",
+  "android_emulator_args": ["-gpu", "auto"],
+  "virtual_max_running": 2,
+  "virtual_slots_during_build": 1,
+  "virtual_min_free_gb": 2.5,
+  "virtual_idle_minutes": 30,
+
   "_comment_adb": "Optional. Default: adb on PATH (brew install android-platform-tools), else the adb bundled with a Hub editor's Android module.",
   "adb_path": "/opt/homebrew/bin/adb"
 }

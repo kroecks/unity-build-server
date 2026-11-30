@@ -12,8 +12,21 @@ using UnityEngine;
 
 public static class BuildScript
 {
+    /// <summary>
+    /// iOS player build → Xcode project. UBS_IOS_SDK=simulator builds for the
+    /// iOS Simulator SDK instead of devices (set by the server when every
+    /// target is a simulator); anything else is a device build. Set
+    /// explicitly every time, so one kind of build never leaks into the next.
+    ///   UBS_IOS_SIM_ARCH   simulator architecture: arm64 (Apple silicon,
+    ///                      default), x86_64, or universal — Unity versions
+    ///                      without the setting keep their own default.
+    /// </summary>
     public static void PerformiOSBuild()
     {
+        bool sim = Env("UBS_IOS_SDK") == "simulator";
+        PlayerSettings.iOS.sdkVersion = sim ? iOSSdkVersion.SimulatorSDK : iOSSdkVersion.DeviceSDK;
+        if (sim) SetSimulatorArch(Env("UBS_IOS_SIM_ARCH"));
+        Debug.Log($"[BuildScript] iOS build for the {(sim ? "Simulator" : "device")} SDK");
         string outPath = GetArg("-customBuildPath") ?? "xcode-out";
         var opts = new BuildPlayerOptions {
             scenes = EnabledScenes(), locationPathName = outPath,
@@ -112,6 +125,33 @@ public static class BuildScript
         PlayerSettings.Android.keyaliasName = alias;
         PlayerSettings.Android.keyaliasPass = keyPass;
         Debug.Log($"[BuildScript] Signing with keystore {Path.GetFileName(ks)}, alias '{alias}'.");
+    }
+
+    // PlayerSettings.iOS.simulatorSdkArchitecture exists only in newer Unity
+    // versions, so it's set by reflection: a missing property is just skipped.
+    private static void SetSimulatorArch(string arch)
+    {
+        var want = (arch ?? "").Trim().ToLowerInvariant();
+        if (want == "") want = "arm64";
+        var prop = typeof(PlayerSettings.iOS).GetProperty("simulatorSdkArchitecture",
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+        if (prop == null || !prop.CanWrite || !prop.PropertyType.IsEnum)
+        {
+            Debug.Log("[BuildScript] This Unity version has no simulator architecture setting; using its default.");
+            return;
+        }
+        foreach (var name in Enum.GetNames(prop.PropertyType))
+        {
+            var n = name.ToLowerInvariant().Replace("_", "");
+            if (n == want.Replace("_", "") || (want == "universal" && n == "universal"))
+            {
+                prop.SetValue(null, Enum.Parse(prop.PropertyType, name));
+                Debug.Log($"[BuildScript] Simulator architecture: {name}");
+                return;
+            }
+        }
+        Debug.LogWarning($"[BuildScript] Unknown simulator architecture '{arch}' "
+            + $"(have: {string.Join(", ", Enum.GetNames(prop.PropertyType))}); using the project's setting.");
     }
 
     private static string[] EnabledScenes()

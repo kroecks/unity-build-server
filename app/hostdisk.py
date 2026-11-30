@@ -87,6 +87,9 @@ class Context:
     launch_dir: Optional[Path] = None      # Launch tab runs: <log_dir>/runs/<run id>/
     launch_active: Callable[[], set] = lambda: set()
     launch_delete: Callable[[str], bool] = lambda rid: False
+    # Simulators / emulators the server manages (virtual.VirtualDevices.usage):
+    # which runtimes / system images they use, and where they're stored.
+    virtual_usage: Callable[[], dict] = lambda: {}
 
 
 CTX: Optional[Context] = None
@@ -377,34 +380,136 @@ def _discover_xcode(projects: list, items: list) -> None:
                                 path=str(app))
         items.append(it)
     if shutil.which("xcrun"):
-        _discover_sim_runtimes(items)
+        _discover_sim_runtimes(projects, items)
 
 
-def _discover_sim_runtimes(items: list) -> None:
+def _vkey(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))
+
+
+def _discover_sim_runtimes(projects: list, items: list) -> None:
+    """Simulator runtimes, marked needed when the server's simulators use them.
+    One runtime per iOS version is what CoreSimulator actually uses (the one
+    `simctl list runtimes` reports); older downloads of the same version are
+    leftovers. The newest iOS runtime is kept while there's an iOS project, so
+    Simulator builds always have one to run on, simulators made or not."""
     rc, out, _ = _run(["xcrun", "simctl", "runtime", "list", "-j"], timeout=60)
     try:
         data = json.loads(out) if rc == 0 else {}
     except Exception:
         data = {}
+    rc, out, _ = _run(["xcrun", "simctl", "list", "runtimes", "-j"], timeout=60)
+    # Every usable runtime build, with the models it supports. Two builds of
+    # one iOS version can both be in use: Apple ships device-specific builds
+    # for new hardware (e.g. one that runs only the newest model).
+    active: dict = {}                               # (identifier, build) -> [model names]
+    listed = False
+    try:
+        for r in (json.loads(out) if rc == 0 else {}).get("runtimes") or []:
+            listed = True
+            if r.get("isAvailable", True):
+                active[(r.get("identifier", ""), r.get("buildversion", ""))] = [
+                    x.get("name") or x.get("identifier", "") for x in r.get("supportedDeviceTypes") or []]
+    except Exception:
+        pass
+    try:
+        usage = CTX.virtual_usage() or {}
+    except Exception:
+        usage = {}
+    in_use = usage.get("runtimes") or {}
+    ios_projects = [p for p in projects if p.get("platform", "ios") == "ios"]
+    # Kept for Simulator builds: of the newest iOS version, the build that runs
+    # the most iPhone models (the general one, not a device-specific build).
+    ios_builds = [(k, v) for k, v in active.items() if ".SimRuntime.iOS-" in k[0]]
+    keep_key = max(ios_builds, key=lambda kv: (_vkey(kv[0][0].rsplit(".", 1)[-1]),
+                                               sum(1 for n in kv[1] if "iPhone" in n)), default=(None, []))[0]
     for uuid, r in sorted(data.items(), key=lambda kv: (kv[1].get("platformIdentifier", ""),
-                                                          kv[1].get("version", ""))):
+                                                          _vkey(kv[1].get("version", "")))):
         plat = SIM_PLATFORMS.get(r.get("platformIdentifier", ""), "Simulator")
+        ident = r.get("runtimeIdentifier") or ""
+        build = r.get("build") or ""
         last = r.get("lastUsedAt") or ""
+        # Usable = simctl lists this build (unknown: assume usable rather
+        # than call something in use a leftover).
+        models = active.get((ident, build))
+        is_active = (not listed) or not ident or not build or models is not None
+        users = []
+        if is_active:
+            users = [{"id": n, "name": n, "why": "server simulator"} for n in in_use.get(ident, [])]
+            if not users and keep_key == (ident, build) and ios_projects:
+                users = [{"id": "sim-builds", "name": "Simulator builds",
+                          "why": "newest general iOS runtime (kept so Simulator builds can run)"}]
+        runs = ""
+        if models is not None:
+            phones = [n for n in models if "iPhone" in n]
+            runs = (f" Runs {len(models)} model(s)" + (f": {', '.join(models[:3])}" if len(models) <= 3 else "")
+                    + ("" if phones or not models else " (no iPhones)") + ".")
+        if users:
+            detail = runs.strip()
+        elif not is_active:
+            detail = (f"{plat} {r.get('version', '')} build {build} isn't usable by Xcode (not in "
+                      f"`simctl list runtimes`).")
+        else:
+            detail = ("No simulator of the server's uses it." + runs
+                      + (f" Last used {last[:10]}." if last else ""))
         it = _item(f"simrt:{uuid}", "toolchains", "sim_runtime",
-                   f"{plat} {r.get('version', '')} Simulator runtime",
+                   f"{plat} {r.get('version', '')} Simulator runtime" + (f" ({build})" if build else ""),
                    r.get("path") or r.get("runtimeBundlePath") or "",
-                   bytes=r.get("sizeBytes"), status="unused",
-                   detail="Builds install to real devices; simulators aren't used."
-                          + (f" Last used {last[:10]}." if last else ""))
+                   bytes=r.get("sizeBytes"), status="required" if users else "unused",
+                   used_by=users, detail=detail)
         if r.get("deletable", True):
             it["action"] = _act("simctl_runtime_delete", "Delete", "regenerates",
-                                "Re-download it from Xcode → Settings → Platforms if you "
+                                "Re-download it from Xcode → Settings → Components if you "
                                 "ever need it.", uuid=uuid)
         items.append(it)
 
 
+def _discover_virtual(items: list) -> None:
+    """The server's own simulators and the Android emulator SDK (normally on
+    the USB drive), with the system images no emulator uses."""
+    try:
+        u = CTX.virtual_usage() or {}
+    except Exception:
+        return
+    sset = Path(u.get("sim_set") or "")
+    if u.get("sim_set") and sset.is_dir():
+        items.append(_item("virtual:sims", "toolchains", "virtual", "Server's iOS Simulators", sset,
+                           status="required" if u.get("sims") else "info",
+                           used_by=[{"id": "sims", "name": f"{u.get('sims')} simulator(s)", "why": ""}]
+                           if u.get("sims") else [],
+                           detail="Simulator devices and their data (manage them in Devices: "
+                                  "erase or delete each one)."))
+    sdk = Path(u.get("sdk") or "")
+    if not u.get("sdk") or not sdk.is_dir():
+        return
+    imgs = u.get("images") or {}
+    it = _item("virtual:sdk", "toolchains", "app", "Android emulator SDK", sdk,
+               status="required" if u.get("avds") else "info",
+               used_by=[{"id": "avds", "name": f"{u.get('avds')} emulator(s)", "why": ""}] if u.get("avds") else [],
+               detail="Emulator, system images and AVDs (dev/setup-android-emulator.sh).")
+    base = sdk / "system-images"
+    try:
+        dirs = sorted(base.glob("*/*/*"))
+    except OSError:
+        dirs = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        rel = "system-images/" + "/".join(d.relative_to(base).parts)
+        users = [{"id": n, "name": n, "why": "emulator"} for n in imgs.get(rel, [])]
+        child = _item(f"sysimg:{rel}", "toolchains", "system_image",
+                      "System image " + " · ".join(d.relative_to(base).parts), d,
+                      used_by=users, status="required" if users else "unused",
+                      detail="" if users else "No emulator uses it.")
+        child["action"] = _act("rmtree", "Delete", "regenerates",
+                               "Re-install with sdkmanager (dev/setup-android-emulator.sh) if needed.",
+                               path=str(d))
+        it["children"].append(child)
+    items.append(it)
+
+
 def _discover_device_support(devices: list, items: list) -> None:
-    ios = [d for d in devices if d.get("platform") == "ios"]
+    ios = [d for d in devices if d.get("platform") == "ios" and not d.get("virtual")]
     for base, osname in ((HOME / "Library/Developer/Xcode/iOS DeviceSupport", "iOS"),
                          (HOME / "Library/Developer/Xcode/watchOS DeviceSupport", "watchOS"),
                          (HOME / "Library/Developer/Xcode/tvOS DeviceSupport", "tvOS")):
@@ -474,8 +579,9 @@ def _discover_caches(items: list) -> None:
         items.append(it)
     sims = L / "Developer/CoreSimulator/Devices"
     if sims.is_dir() and shutil.which("xcrun"):
-        it = _item("cache:simdevices", "caches", "cache", "Simulator devices", sims,
-                   status="unused", detail="Simulated iPhones' data. Builds don't use simulators.")
+        it = _item("cache:simdevices", "caches", "cache", "Xcode's simulator devices", sims,
+                   status="unused", detail="Simulators made by Xcode (its default set). The server's "
+                   "own simulators are kept separately and aren't touched by this.")
         it["action"] = _act("simctl_delete", "Delete all", "regenerates",
                             "Deletes every simulator device and its data; Xcode recreates "
                             "the defaults when needed.", needs_idle=True)
@@ -653,6 +759,7 @@ def _scan(force: bool) -> None:
     _discover_unity(projects, items)
     _discover_xcode(projects, items)
     _discover_other_tools(items)
+    _discover_virtual(items)
     _discover_device_support(devices, items)
     _discover_caches(items)
     _discover_logs(items)

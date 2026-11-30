@@ -26,6 +26,9 @@ Endpoints
   GET  /logs/{build_id}       SSE live log (resumes via Last-Event-ID)
   GET  /api/host              CPU / memory / disk of the build machine
   GET  /logs/{build_id}/raw   full log text
+  GET  /api/groups            groups (one per repo), inheritable settings
+  PATCH /api/groups/{id}      group name / shared settings / device list
+  POST /api/groups/{id}/projects   add a branch to a group (own clone or shared folder)
   GET/POST/PUT/DELETE /api/launch-plans[/{id}]   saved launch plans (Launch tab)
   POST /api/launch-plans/resolve      what a plan would launch right now
   POST /api/launch-plans/{id}/run     run a saved plan
@@ -39,6 +42,11 @@ Endpoints
   POST /api/hostdisk/scan     re-measure (?force=1 re-walks big installs too)
   POST /api/hostdisk/clean    reclaim items by id (token)
   POST /api/hostdisk/clear-logs   clear every log item (token)
+  GET  /api/virtual           simulators / emulators: what can be created, slots
+  POST /api/virtual           create iOS Simulators / Android Emulators (token)
+  POST /api/devices/{id}/virtual   {action: boot | shutdown | erase} (token)
+  DELETE /api/virtual/{id}    delete a simulator / emulator and its data (token)
+  GET  /api/devices/{id}/screenshot   PNG of a booted simulator / emulator
 
 Security unchanged from before: bind to the LAN IP, token on /build, HMAC on
 the webhook, no request input is ever passed through a shell string.
@@ -65,7 +73,8 @@ from fastapi import FastAPI, Request, HTTPException, Header, Query
 from fastapi.responses import (HTMLResponse, JSONResponse, StreamingResponse,
                                PlainTextResponse, FileResponse)
 
-from .registry import Registry, Project, RegistryWriteError, LaunchProfiles, clean_profile
+from .registry import (Registry, Project, RegistryWriteError, LaunchProfiles, clean_profile,
+                       GroupStore, INHERITABLE, INHERITABLE_KEYS, norm_repo_url, repo_display_name)
 from . import onboarding
 from . import devices as devmod
 from . import devicepower
@@ -73,6 +82,7 @@ from . import repostatus
 from . import hoststats
 from . import launchruns
 from . import hostdisk
+from . import virtual as virtmod
 from .ui import INDEX_HTML
 
 # --------------------------------------------------------------------------- #
@@ -168,13 +178,55 @@ def _adb_path() -> str:
             return str(hits[0])
     return "adb"   # let it fail with a clear "command not found"
 
-reg = Registry(REGISTRY_PATH)
+def _java_home() -> str:
+    """JDK for avdmanager: config java_home, else the OpenJDK bundled with a
+    Hub editor's Android module (no separate Java install needed)."""
+    if CFG.get("java_home"):
+        return str(Path(CFG["java_home"]).expanduser())
+    for root in (Path("/Applications/Unity/Hub/Editor"), Path.home() / "Applications/Unity/Hub/Editor"):
+        hits = sorted(root.glob("*/PlaybackEngines/AndroidPlayer/OpenJDK"), reverse=True)
+        for h in hits:
+            if (h / "bin" / "java").exists():
+                return str(h)
+    return os.environ.get("JAVA_HOME", "")
+
+
+# Simulators / emulators (app/virtual.py). Their data lives next to the build
+# output (the USB drive), not on the internal disk.
+_SDK_CFG = CFG.get("android_emulator_sdk")
+if _SDK_CFG:
+    EMU_SDK: Optional[Path] = Path(_SDK_CFG).expanduser()
+elif (OUTPUT_ROOT.parent / "android-sdk").is_dir():
+    EMU_SDK = OUTPUT_ROOT.parent / "android-sdk"     # dev/setup-android-emulator.sh's default
+else:
+    EMU_SDK = None
+EMU_AVD_HOME = (Path(CFG["android_avd_home"]).expanduser() if CFG.get("android_avd_home")
+                else (EMU_SDK / "avd" if EMU_SDK else None))
+SIM_DEVICE_SET = Path(CFG.get("ios_sim_device_set") or (OUTPUT_ROOT.parent / "ubs-simulators")).expanduser()
+
+# Groups (one per repo): shared settings + device list — see registry.GroupStore.
+GROUPS = GroupStore(Path(CFG.get("groups_path", str(REGISTRY_PATH.parent / "groups.json"))).expanduser())
+reg = Registry(REGISTRY_PATH, groups=GROUPS)
 # Shared launch-profile library (named argument sets every project can use).
 LAUNCH_PROFILES = LaunchProfiles(Path(CFG.get(
     "launch_profiles_path", str(REGISTRY_PATH.parent / "launch_profiles.json"))).expanduser())
 # Device inventory (phones / tablets / headsets) — see app/devices.py.
 DEVICES_PATH = Path(CFG.get("devices_path", str(REGISTRY_PATH.parent / "devices.json"))).expanduser()
-DEVICES = devmod.DeviceStore(DEVICES_PATH, _adb_path)
+VIRTUAL = virtmod.VirtualDevices(virtmod.Config(
+    sim_set=SIM_DEVICE_SET, sdk=EMU_SDK, avd_home=EMU_AVD_HOME,
+    state_path=DEVICES_PATH.parent / "virtual_state.json",
+    adb=_adb_path,
+    build_running=lambda: bool(CURRENT and CURRENT.state == "running"),
+    busy=lambda: set(LAUNCH_RUNS.busy_devices()),
+    max_running=int(CFG.get("virtual_max_running", 2)),
+    slots_during_build=int(CFG.get("virtual_slots_during_build", 1)),
+    min_free_bytes=int(float(CFG.get("virtual_min_free_gb", 2.5)) * virtmod.GB),
+    idle_minutes=int(CFG.get("virtual_idle_minutes", 30)),
+    boot_timeout_s=int(CFG.get("virtual_boot_timeout_s", 300)),
+    emulator_args=[str(a) for a in CFG.get("android_emulator_args", ["-gpu", "auto"])],
+    java_home=_java_home,
+))
+DEVICES = devmod.DeviceStore(DEVICES_PATH, _adb_path, virtual=VIRTUAL.list)
 # Timed "stay awake" holds from the device panel (Android / Quest).
 POWER = devicepower.PowerHolds(Path(CFG.get("device_power_path", str(DEVICES_PATH.parent / "device_power.json"))).expanduser(),
                                _adb_path, DEVICES)
@@ -241,6 +293,15 @@ class Build:
     capture_logs: bool = False
     deploy_transports: list = field(default_factory=list)
     log_run: str = ""
+    # iOS: built with the Simulator SDK (runs only on simulators; device builds
+    # never do). Decided at enqueue from the targets — see sim_build_for().
+    sim: bool = False
+    # Simulators / emulators among the targets: not handed to build.sh; after
+    # a successful build the server boots them, installs and launches (a
+    # deploy run, like the device log capture).
+    virtual_targets: list = field(default_factory=list)
+    # Install runs: the build whose artifact is being installed.
+    from_build: str = ""
 
     def duration(self) -> Optional[float]:
         if self.started_at is None:
@@ -503,6 +564,40 @@ def _device_name(dev_id: str) -> str:
     return (d.get("name") or dev_id) if d else dev_id
 
 
+def _kind_of(dev_id: str) -> str:
+    return (DEVICES.get(dev_id) or {}).get("kind", "")
+
+
+def is_virtual(dev_id: str) -> bool:
+    return _kind_of(dev_id) in devmod.VIRTUAL_KINDS
+
+
+def sim_build_for(p: Project, ids: list) -> bool:
+    """iOS builds are for the Simulator or for devices, never both: a build is a
+    Simulator build when every target it deploys to is a simulator."""
+    if (p.platform or "ios") != "ios" or not ids:
+        return False
+    return all(_kind_of(x) == "ios-sim" for x in ids)
+
+
+def check_sim_mix(p: Project, ids: list, sim: Optional[bool] = None) -> None:
+    """400 when an iOS run mixes simulators and real devices, or targets the
+    wrong kind for an existing build (sim = that build's sim flag)."""
+    if (p.platform or "ios") != "ios" or not ids:
+        return
+    sims = [x for x in ids if _kind_of(x) == "ios-sim"]
+    if sim is None:
+        if sims and len(sims) != len(ids):
+            raise HTTPException(status_code=400, detail=(
+                "An iOS build runs either on simulators or on real devices (different SDKs) — "
+                "pick only simulators or only devices, and build twice for both."))
+    elif sim and len(sims) != len(ids):
+        raise HTTPException(status_code=400, detail="This is a Simulator build — it only installs on simulators.")
+    elif not sim and sims:
+        raise HTTPException(status_code=400, detail=(
+            "This is a device build — simulators need a Simulator build (Build to… a simulator)."))
+
+
 def allowed_kinds(p: Project) -> list[str]:
     """Device kinds this project may deploy to. A Quest project with
     target_kinds ["quest"] never installs onto an Android phone, and vice versa."""
@@ -560,6 +655,8 @@ async def resolve_deploy_targets(build: "Build", project: Project) -> tuple[list
                         "or set default targets in the project's settings"]
     await DEVICES.scan(max_age=0)        # fresh: reconnects WiFi headsets too
     ok_ids, transports = [], []
+    build.virtual_targets = []
+    ios = (project.platform or "ios") == "ios"
     for x in ids:
         d = DEVICES.get(x)
         if d is None:
@@ -574,6 +671,17 @@ async def resolve_deploy_targets(build: "Build", project: Project) -> tuple[list
         label = f"{d.get('name')} ({d.get('kind_label')})"
         if not is_compatible(project, d):
             notes.append(f"{label}: not a target for this project, skipped")
+        elif ios and (d.get("kind") == "ios-sim") != bool(build.sim):
+            notes.append(f"{label}: skipped — this is a {'Simulator' if build.sim else 'device'} build")
+        elif d.get("kind") in devmod.VIRTUAL_KINDS:
+            if not d.get("online"):
+                notes.append(f"{label}: {d.get('state')} — skipped")
+            elif build.source == "distribute":
+                pass
+            else:
+                build.virtual_targets.append(x)
+                notes.append(f"{label}: {'running' if d.get('booted') else 'shut down'} — booted if "
+                             f"needed, installed and launched after the build")
         elif not d.get("online"):
             notes.append(f"{label}: {d.get('state') or 'offline'} — skipped (Install it later)")
         else:
@@ -638,6 +746,7 @@ async def run_build(build: Build, project: Project) -> None:
     # whatever versionCode the targets already have installed.
     target_notes: list[str] = []
     transports: list[str] = []
+    user_launches = build.launches          # picked in the UI (None = project defaults)
     if build.deploy and build.source != "distribute":
         build.deployed_to, transports, target_notes = await resolve_deploy_targets(build, project)
     if is_real_build:
@@ -674,12 +783,28 @@ async def run_build(build: Build, project: Project) -> None:
         save_active()
         target_notes.extend(launch_plan_notes(build.launches))
         launch_plan_file = write_launch_plan(out_dir, build.launches, build.deployed_to, transports)
+    if build.virtual_targets:
+        # Launch settings for the simulators / emulators too (the deploy run
+        # applies them); the real devices' entries stay as resolved above.
+        mine = build.launches or []
+        build.launches = user_launches
+        extra = resolve_launch_plan(build, project, build.virtual_targets)
+        build.launches = [e for e in mine if e["target"] not in build.virtual_targets] + extra
+        target_notes.extend(launch_plan_notes(extra))
+    if build.sim:
+        target_notes.append("iOS Simulator build (Simulator SDK, unsigned) — runs on simulators only")
     # Per-project parameters passed via env, never shell interpolation.
     env.update({
         "UBS_BUILD_ID": build.id,
         "UBS_PROJECT_DIR": project.local_path,
         "UBS_BRANCH": project.branch,
-        "UBS_DEPLOY": "1" if build.deploy else "0",
+        # Simulators / emulators are deployed by the server after the build,
+        # so build.sh only "deploys" when it has real devices (or none at all,
+        # which keeps its old "no device online" message).
+        "UBS_DEPLOY": "1" if build.deploy and (transports or not build.virtual_targets) else "0",
+        "UBS_IOS_SDK": "simulator" if build.sim else "device",
+        "UBS_IOS_SIM_ARCH": str(CFG.get("ios_simulator_arch", "arm64")),
+        "UBS_SIM_PATCH_FRAMEWORKS": "1" if CFG.get("ios_sim_patch_frameworks", True) else "0",
         # Platform-derived: build.sh passes UBS_BUILD_TARGET to every Unity
         # launch (pre-build steps included) and branches its post-Unity stage on
         # UBS_PLATFORM. CIBuild.SetScriptingDefines also reads UBS_PLATFORM.
@@ -760,6 +885,13 @@ async def run_build(build: Build, project: Project) -> None:
         stale.unlink(missing_ok=True)
     if build.state == "cancelled":       # cancelled while devices were scanned
         finalize_build(build, project, None)
+        return
+    if build.source == "install" and not transports and build.virtual_targets:
+        # Only simulators / emulators: nothing for build.sh to do — the deploy
+        # run after this boots, installs and launches.
+        _append_log(build.log_path, "=== install: simulators / emulators only — the server "
+                                    "boots, installs and launches them (see the Launch tab) ===\n")
+        finalize_build(build, project, 0)
         return
     proc = None
     try:
@@ -849,7 +981,8 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
         f.unlink(missing_ok=True)
     platform = build.platform if build.platform in PLATFORMS else "ios"
     # Find the artifact the build produced (ipa > archive > app on iOS; apk > aab on Android).
-    build.artifact = _find_artifact(Path(build.output_dir), platform) if build.output_dir else ""
+    build.artifact = (_find_artifact(Path(build.output_dir), "ios-sim" if build.sim and platform == "ios"
+                                     else platform) if build.output_dir else "")
     # Read back version/commit the build script recorded (build-info.json in the
     # output dir). Best-effort: absence just leaves the fields blank.
     if build.output_dir:
@@ -879,7 +1012,8 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
     save_active()
     # The repo status panel compares against the last build; refresh it now.
     schedule_repo_status(build.project_id, force=True)
-    if build.capture_logs and build.state != "cancelled" and project:
+    if project and build.state != "cancelled" and (
+            build.capture_logs or (build.virtual_targets and build.state == "success")):
         try:
             asyncio.get_running_loop().create_task(start_deploy_log(build, project))
         except RuntimeError:
@@ -888,7 +1022,7 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
     # queued for TestFlight upload (only if ASC is configured). Never auto-distribute
     # install/distribute runs themselves, or manual/failed builds.
     if (project and build.state == "success" and build.source == "gitea" and platform == "ios"
-            and project.auto_distribute and ASC_KEY_ID and ASC_ISSUER_ID and ASC_KEY_PATH):
+            and not build.sim and project.auto_distribute and ASC_KEY_ID and ASC_ISSUER_ID and ASC_KEY_PATH):
         archive = _find_archive(build)
         if archive:
             nb = enqueue(project, "distribute", False)
@@ -907,8 +1041,12 @@ async def start_deploy_log(build: Build, project: Project) -> None:
         installed = set((Path(build.output_dir) / "installed.txt").read_text().split())
     except OSError:
         installed = set()
-    pairs = [(d, t) for d, t in zip(build.deployed_to, build.deploy_transports) if t in installed]
-    if not pairs:
+    pairs = [(d, t) for d, t in zip(build.deployed_to, build.deploy_transports) if t in installed] \
+        if build.capture_logs else []
+    # Simulators / emulators: boot, install the build and launch (the run's
+    # entries install; the real devices' don't — build.sh already did).
+    virt = list(build.virtual_targets) if build.state == "success" else []
+    if not pairs and not virt:
         return
 
     def note(text: str) -> None:
@@ -920,15 +1058,17 @@ async def start_deploy_log(build: Build, project: Project) -> None:
     by_target = {e["target"]: e for e in (build.launches or [])}
     plan = {"name": f"{project.name} · {build.public().get('version_label') or build.id[:8]}"
                     + (" · install" if build.source == "install" else ""),
-            "entries": [{"device": d, "project_id": project.id, "build": build.id,
+            "entries": [{"device": d, "project_id": project.id,
+                         "build": (build.from_build or build.id) if d in virt else build.id,
+                         "install": d in virt,
                          "profile": "" if (by_target.get(d) or {}).get("missing") else (by_target.get(d) or {}).get("profile", ""),
                          "args": (by_target.get(d) or {}).get("args", ""),
                          "keep_awake_minutes": (by_target.get(d) or {}).get("keep_awake_minutes")}
-                        for d, _t in pairs],
+                        for d in [d for d, _t in pairs] + virt],
             "timeout_minutes": DEPLOY_LOG_MINUTES, "install": False, "capture_logs": True,
             "stop_apps": False, "end_on_disconnect": True}
     try:
-        await _retire_deploy_logs([d for d, _t in pairs], build.id)
+        await _retire_deploy_logs([d for d, _t in pairs] + virt, build.id)
         try:
             await DEVICES.scan(max_age=5)
         except Exception:
@@ -937,7 +1077,8 @@ async def start_deploy_log(build: Build, project: Project) -> None:
         run = LAUNCH_RUNS.start(plan["name"], "", launchruns.clean_settings(plan), entries,
                                 extra={"build_id": build.id, "origin": "deploy"})
     except Exception as e:
-        note(f"couldn't start device log capture ({e}) — launching without it")
+        note(f"couldn't start device log capture ({e}) — launching without it"
+             + (" (simulators / emulators not deployed — use Install)" if virt else ""))
         for d, t in pairs:
             if (build.platform or "ios") == "android":
                 await devmod._run([_adb_path(), "-s", t, "shell", "monkey", "-p", project.bundle_id,
@@ -978,6 +1119,8 @@ _ARTIFACT_PATTERNS = {
     # android/ subdir so stray .apk files elsewhere (e.g. inside an embedded SDK
     # cache) can't be mistaken for the build output.
     "android": ("android/*.apk", "android/*.aab"),
+    # build.sh copies the Simulator .app here (DerivedData is deleted after).
+    "ios-sim": ("simulator/*.app",),
 }
 
 
@@ -1104,6 +1247,11 @@ def _require_ready(proj: Project) -> None:
 
 @app.on_event("startup")
 async def _startup() -> None:
+    try:
+        for note in GROUPS.migrate(reg):
+            print(f"[groups] {note}", flush=True)
+    except Exception as e:
+        print(f"[groups] migration skipped: {e!r}", flush=True)
     load_history()
     load_active()      # queue + the build that was running before the restart
     try:
@@ -1114,6 +1262,7 @@ async def _startup() -> None:
     asyncio.create_task(worker_loop())
     asyncio.create_task(hoststats.sampler(_build_pid))
     asyncio.create_task(POWER.run())
+    asyncio.create_task(VIRTUAL.run())      # shuts down idle simulators / emulators
     for note in LAUNCH_RUNS.recover():      # launch runs active before the restart
         print(f"[launch] {note}", flush=True)
     # A clone that was mid-download when the server stopped picks up where it
@@ -1124,7 +1273,7 @@ async def _startup() -> None:
 
 
 def enqueue(project: Project, source: str, deploy: bool, coalesce: bool = False,
-            devices: Optional[list] = None):
+            devices: Optional[list] = None, sim: Optional[bool] = None):
     """Add a build to the queue. With coalesce=True (webhook pushes), if this
     project already has a build WAITING in the queue, don't add another — the
     pending build will fetch the latest origin state when it runs, so a second
@@ -1136,9 +1285,12 @@ def enqueue(project: Project, source: str, deploy: bool, coalesce: bool = False,
         for q in QUEUE:
             if q.project_id == project.id:
                 return None   # already a pending build for this project
+    if sim is None:      # from the targets: all simulators -> a Simulator build
+        sim = sim_build_for(project, list(devices or []) or default_device_ids(project)) \
+            if deploy and source not in ("install", "distribute") else False
     b = Build(id=uuid.uuid4().hex[:12], project_id=project.id,
               project_name=project.name, source=source, deploy=deploy,
-              platform=project.platform or "ios", devices=list(devices or []))
+              platform=project.platform or "ios", devices=list(devices or []), sim=bool(sim))
     QUEUE.append(b); _wakeup.set()
     save_active()
     return b
@@ -1303,6 +1455,8 @@ LAUNCH_PLANS = launchruns.PlanStore(Path(CFG.get(
 
 
 def _live_transport(dev_id: str) -> str:
+    if dev_id.startswith((virtmod.SIM_PREFIX, virtmod.AVD_PREFIX)):
+        return VIRTUAL.transport(dev_id)
     d = DEVICES.get(dev_id) or {}
     return (d.get("transport") or d.get("udid") or "") if d.get("online") else ""
 
@@ -1316,18 +1470,39 @@ _lctx.runner = str(RUNNER)
 _lctx.log_max_bytes = int(float(CFG.get("launch_log_max_mb", 100)) * 1024 * 1024)
 _lctx.keep_runs = int(CFG.get("keep_launch_runs", 30))
 _lctx.parallel = int(CFG.get("launch_parallel_deploys", 4))
+_lctx.virtual = VIRTUAL
+
+
+def _deploy_progress(run: dict, e: dict, text: str) -> None:
+    """A build's deploy run reports each device's progress into the build's
+    log, so "success" there isn't the last word on the simulators / emulators."""
+    bid = run.get("build_id")
+    if not bid or run.get("origin") != "deploy":
+        return
+    b = find_build(bid)
+    if b:
+        try:
+            _append_log(b.log_path, f"=== [{time.strftime('%H:%M:%S')}] {e.get('device_name') or e['device']}: {text} ===\n")
+        except OSError:
+            pass
+
+
+_lctx.on_progress = _deploy_progress
 LAUNCH_RUNS = launchruns.LaunchRuns(LOG_DIR / "runs", _lctx)
 
 
-def _is_installable(b: Build, platform: str) -> bool:
+def _is_installable(b: Build, platform: str, sim: Optional[bool] = None) -> bool:
+    """sim (iOS): True = must be a Simulator build, False = a device build,
+    None = either."""
     return (b.state == "success" and _is_real_build(b) and bool(b.artifact)
             and Path(b.artifact).exists()
-            and not (platform == "android" and b.artifact.endswith(".aab")))
+            and not (platform == "android" and b.artifact.endswith(".aab"))
+            and (sim is None or platform != "ios" or bool(b.sim) == sim))
 
 
-def latest_installable_build(p: Project) -> Optional[Build]:
+def latest_installable_build(p: Project, sim: bool = False) -> Optional[Build]:
     plat = p.platform or "ios"
-    return next((b for b in HISTORY if b.project_id == p.id and _is_installable(b, plat)), None)
+    return next((b for b in HISTORY if b.project_id == p.id and _is_installable(b, plat, sim)), None)
 
 
 def _plan_entry_problem(e: dict) -> str:
@@ -1370,11 +1545,12 @@ def resolve_run_entries(plan: dict, assume_online: Optional[dict] = None) -> lis
     Problems don't raise: the entry is "skipped" with a note and the rest run.
     assume_online: device id -> transport for devices known to be reachable
     right now (build.sh just installed to them) even if the last scan missed them."""
-    install = plan.get("install", True)
     out = []
     for e in plan["entries"]:
+        install = plan.get("install", True) if e.get("install") is None else bool(e["install"])
         d = DEVICES.get(e["device"]) or {}
         p = reg.get(e["project_id"])
+        want_sim = d.get("kind") == "ios-sim"
         r = {"device": e["device"], "device_name": d.get("name") or e["device"],
              "kind": d.get("kind", ""), "kind_label": d.get("kind_label", ""),
              "platform": d.get("platform") or (p.platform if p else ""),
@@ -1384,7 +1560,7 @@ def resolve_run_entries(plan: dict, assume_online: Optional[dict] = None) -> lis
              "project_dir": p.local_path if p else "", "bundle_id": p.bundle_id if p else "",
              "uninstall_on_conflict": bool(p and p.uninstall_on_conflict),
              "build": e["build"], "build_id": "", "version_label": "", "commit_short": "",
-             "artifact": "", "app_name": "",
+             "artifact": "", "app_name": "", "install": e.get("install"),
              "profile": e["profile"], "args": e["args"], "keep_awake_minutes": 0,
              "state": "pending", "note": ""}
         why = ""
@@ -1404,16 +1580,20 @@ def resolve_run_entries(plan: dict, assume_online: Optional[dict] = None) -> lis
                     b = None
                     if install:
                         why = f"build {e['build']} no longer exists"
+                elif install and (p.platform or "ios") == "ios" and bool(b.sim) != want_sim:
+                    why = ("that's a Simulator build — real devices need a device build" if b.sim else
+                           "that's a device build — simulators need a Simulator build")
                 elif install and not _is_installable(b, p.platform or "ios"):
                     why = "that build has no installable artifact any more"
             else:
-                b = latest_installable_build(p)
+                b = latest_installable_build(p, sim=want_sim)
                 if not b and install:
-                    why = "no successful build to install — build the project first"
+                    why = ("no Simulator build to install — Build to… a simulator first" if want_sim
+                           else "no successful build to install — build the project first")
         if b:
             r.update(build_id=b.id, version_label=b.public().get("version_label", ""),
                      commit_short=(b.commit_sha or "")[:8], artifact=b.artifact)
-            if r["platform"] == "ios":
+            if r["platform"] == "ios" and not want_sim:
                 r["app_name"] = launchruns.ios_app_name(b.artifact)
         lp = LAUNCH_PROFILES.get(e["profile"]) if e["profile"] else None
         if lp:
@@ -1493,6 +1673,12 @@ async def api_launch_plan_resolve(request: Request):
     await DEVICES.scan(max_age=5)
     busy = LAUNCH_RUNS.busy_devices()
     entries = resolve_run_entries(plan)
+    # More simulators / emulators than boot slots: the rest wait for a free one.
+    lim = VIRTUAL.limit()
+    virt = [r for r in entries if r["kind"] in devmod.VIRTUAL_KINDS and r["state"] == "pending"]
+    for r in virt[lim:]:
+        r["note"] = (r.get("note") + " · " if r.get("note") else "") + \
+            f"boots when one of the {lim} simulator/emulator slots frees up"
     for r in entries:
         r.pop("project_dir", None); r.pop("artifact", None)
         if r["device"] in busy and r["state"] == "pending":
@@ -1578,6 +1764,21 @@ async def api_launch_run_stop(run_id: str, x_build_token: str = Header(default="
         raise HTTPException(status_code=409, detail="that run has already finished")
 
 
+@app.post("/api/launch-runs/{run_id}/entries/{idx}/stop")
+async def api_launch_run_entry_stop(run_id: str, idx: int, x_build_token: str = Header(default="")):
+    """Stop one device of a run (its app, its log); the others keep going. If
+    it's the run's last live device, the run ends."""
+    _check_token(x_build_token)
+    run = _run_or_404(run_id)
+    e = next((x for x in run["entries"] if x["idx"] == idx), None)
+    if not e:
+        raise HTTPException(status_code=404, detail="no such device in this run")
+    if e["state"] not in launchruns.ACTIVE_ENTRY:
+        raise HTTPException(status_code=409, detail=f"already {e['state']}")
+    notes = await LAUNCH_RUNS.release_devices([e["device"]], "stopped from the run view")
+    return {"stopped": True, "notes": notes, "run": LAUNCH_RUNS.public(LAUNCH_RUNS.get(run_id) or run)}
+
+
 @app.post("/api/launch-runs/{run_id}/extend")
 async def api_launch_run_extend(run_id: str, request: Request, x_build_token: str = Header(default="")):
     """Push the auto-stop back: {"minutes": N} (default 15)."""
@@ -1613,11 +1814,51 @@ def _run_log(run_id: str, idx: int, kind: str) -> tuple[dict, Path]:
         raise HTTPException(status_code=400, detail="kind must be device, deploy or crash")
 
 
+LOG_FILTER_MAX_LINES = 5000
+
+
+def _filter_log(path: Path, show: list, hide: list, limit: int) -> str:
+    """Lines of the WHOLE file containing any of `show` (all lines if none)
+    and none of `hide` (case-insensitive), numbered, newest last; the last
+    `limit` matches if there are more."""
+    from collections import deque as _dq
+    hits, total, matched = _dq(maxlen=limit), 0, 0
+    with open(path, "rb") as f:
+        for n, raw in enumerate(f, 1):
+            total = n
+            line = raw.decode(errors="replace").rstrip("\n")
+            low = line.lower()
+            if show and not any(t in low for t in show):
+                continue
+            if hide and any(t in low for t in hide):
+                continue
+            matched += 1
+            hits.append(f"{n:>7}  {line}")
+    head = (f"# {matched} of {total} lines match"
+            + (f" (showing the last {limit})" if matched > limit else "")
+            + (f" · show: {' | '.join(show)}" if show else "") + (f" · hide: {' | '.join(hide)}" if hide else "")
+            + "\n")
+    return head + "\n".join(hits) + ("\n" if hits else "")
+
+
 @app.get("/api/launch-runs/{run_id}/logs/{idx}/raw", response_class=PlainTextResponse)
-async def api_launch_run_log_raw(run_id: str, idx: int, kind: str = "device"):
-    _run, path = _run_log(run_id, idx, kind)
+async def api_launch_run_log_raw(run_id: str, idx: int, kind: str = "device", download: bool = False,
+                                 show: str = "", hide: str = ""):
+    """A run's device / deploy / crash log as text.
+      download=1          the whole file as an attachment
+      show=a|b, hide=c|d  only lines of the whole file containing a or b and
+                          neither c nor d (case-insensitive), numbered
+      otherwise           the last 5 MB"""
+    run, path = _run_log(run_id, idx, kind)
     if not path.exists():
         return ""
+    if download:
+        ent = next((e for e in run["entries"] if e["idx"] == idx), {})
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{run.get('name') or 'run'}-{ent.get('device_name') or idx}-{kind}").strip("-")
+        return FileResponse(str(path), media_type="text/plain; charset=utf-8", filename=f"{safe[:80]}.log")
+    terms = lambda v: [t.strip().lower() for t in (v or "").split("|") if t.strip()][:20]
+    if show.strip() or hide.strip():
+        return await asyncio.to_thread(_filter_log, path, terms(show), terms(hide), LOG_FILTER_MAX_LINES)
     with open(path, "rb") as f:          # the tail end of a big log, like the build viewer
         size = path.stat().st_size
         if size > 5_000_000:
@@ -1705,8 +1946,10 @@ async def index() -> str:
 @app.get("/api/projects")
 async def api_projects():
     out = []
-    for p in reg.list():
+    projs = reg.list()
+    for p in projs:
         d = p.public()
+        d["shares_folder_with"] = [o.name for o in projs if o.id != p.id and _same_dir(o.local_path, p.local_path)]
         if not p.ready:
             d["onboard_running"] = p.id in ONBOARD_TASKS
             d["onboard_progress"] = onboarding.read_progress(_onboard_log(p.id))
@@ -1750,6 +1993,7 @@ async def api_clone(request: Request, x_build_token: str = Header(default="")):
         id=Registry.new_id(), name=name, repo_url=repo_url, branch=branch,
         local_path=str(dest), platform=platform,
         onboard_state="cloning", onboard_started_at=time.time()))
+    proj = _assign_group(proj.id, body.get("group_id") or "", body.get("base") or "")
     task = _start_onboarding(proj.id)
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=CLONE_FAST_FAIL_S)
@@ -1823,6 +2067,7 @@ async def api_adopt(request: Request, x_build_token: str = Header(default="")):
         raise HTTPException(status_code=400, detail=str(e))
     if platform != proj.platform:
         proj = reg.update(proj.id, platform=platform)
+    proj = _assign_group(proj.id)
     return proj.public()
 
 
@@ -1838,8 +2083,17 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
                "platform", "android_build_aab", "keystore_path", "keystore_alias",
                "target_kinds", "deploy_devices",
                "bump_version_from_devices", "uninstall_on_conflict",
-               "default_launch_profile", "default_launches"}
+               "default_launch_profile", "default_launches", "inherit", "group"}
     fields = {k: v for k, v in body.items() if k in allowed}
+    if "inherit" in fields:
+        inh = fields["inherit"]
+        if not isinstance(inh, list) or any(k not in INHERITABLE_KEYS for k in inh):
+            raise HTTPException(status_code=400, detail="inherit must list inheritable setting names")
+        fields["inherit"] = [k for k in INHERITABLE_KEYS if k in inh]
+    if "group" in fields:
+        fields["group"] = str(fields["group"] or "")
+        if fields["group"] and not GROUPS.get(fields["group"]):
+            raise HTTPException(status_code=400, detail="no such group")
     if "platform" in fields:
         fields["platform"] = _check_platform(fields["platform"])
     names = {x["name"] for x in LAUNCH_PROFILES.all()}
@@ -1877,6 +2131,158 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
     return proj.public()
 
 
+# --------------------------------------------------------------------------- #
+# Groups (one per repo): shared settings, device list, new branches
+# --------------------------------------------------------------------------- #
+
+
+def _assign_group(project_id: str, group_id: str = "", base_id: str = "") -> Project:
+    """Put a new project in its repo's group (made if it's the repo's first),
+    inheriting every setting the group has. base_id: a sibling whose own
+    values of the other inheritable settings are copied, so a new branch
+    starts out configured like it."""
+    raw = reg.get_raw(project_id) or {}
+    g = GROUPS.get(group_id) if group_id else None
+    if not g and norm_repo_url(raw.get("repo_url", "")):
+        g = GROUPS.by_repo(raw["repo_url"]) or GROUPS.add(repo_display_name(raw["repo_url"]),
+                                                          raw["repo_url"])
+    if not g:
+        return reg.get(project_id)
+    upd = {"group": g["id"], "inherit": [k for k in INHERITABLE_KEYS if k in (g.get("settings") or {})]}
+    base = reg.get(base_id) if base_id else None
+    if base:
+        for k in INHERITABLE_KEYS:
+            if k not in upd["inherit"]:
+                upd[k] = getattr(base, k)
+    return reg.update(project_id, **upd)
+
+
+def _group_public(g: dict) -> dict:
+    members = [p for p in reg.list() if p.group == g["id"]]
+    return {**g, "projects": [p.id for p in members]}
+
+
+@app.get("/api/groups")
+async def api_groups():
+    """Groups with their projects, plus which settings a project can inherit
+    ({key, label, type, platform})."""
+    return {"groups": [_group_public(g) for g in GROUPS.all()],
+            "inheritable": [{"key": k, "label": l, "type": t, "platform": pl} for k, l, t, pl in INHERITABLE]}
+
+
+@app.patch("/api/groups/{group_id}")
+async def api_group_edit(group_id: str, request: Request, x_build_token: str = Header(default="")):
+    """{"name", "settings": {inheritable key: value}, "devices": [ids]}. A
+    setting newly added to the group is inherited by the group's projects that
+    don't set it themselves (add_inherit: true, the default)."""
+    _check_token(x_build_token)
+    g = GROUPS.get(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="no such group")
+    body = await _json_body(request)
+    fields = {}
+    if "name" in body:
+        fields["name"] = body["name"]
+    if "settings" in body:
+        st = body["settings"]
+        if not isinstance(st, dict):
+            raise HTTPException(status_code=400, detail="settings must be an object")
+        lp = str(st.get("default_launch_profile") or "")
+        if lp and not LAUNCH_PROFILES.get(lp):
+            raise HTTPException(status_code=400, detail=f"no launch profile named {lp!r}")
+        fields["settings"] = st
+    if "devices" in body:
+        devs = body["devices"]
+        if not isinstance(devs, list) or any(not DEVICES.get(str(x)) for x in devs):
+            raise HTTPException(status_code=400, detail="devices must be known device ids")
+        fields["devices"] = devs
+    before = set((g.get("settings") or {}))
+    g = GROUPS.update(group_id, **fields)
+    added = [k for k in INHERITABLE_KEYS if k in (g.get("settings") or {}) and k not in before]
+    if added and body.get("add_inherit", True):
+        for p in reg.list_raw():
+            if p.get("group") == group_id:
+                inh = list(p.get("inherit") or [])
+                # Projects whose own value is empty / the same start inheriting it.
+                for k in added:
+                    own = p.get(k)
+                    if k not in inh and (own in ("", None, [], False) or
+                                         json.dumps(own, sort_keys=True) ==
+                                         json.dumps(g["settings"][k], sort_keys=True)):
+                        inh.append(k)
+                reg.update(p["id"], inherit=[k for k in INHERITABLE_KEYS if k in inh])
+    return _group_public(g)
+
+
+async def _branch_unity_version(folder: str, branch: str) -> tuple:
+    """(unity version on origin/<branch>, error) — fetched into the folder."""
+    rc, out = await devmod._run(["git", "-C", folder, "fetch", "--quiet", "origin",
+                                 f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], timeout=300)
+    if rc != 0:
+        return "", f"couldn't fetch {branch}: {out.strip()[-200:]}"
+    rc, out = await devmod._run(["git", "-C", folder, "show",
+                                 f"origin/{branch}:ProjectSettings/ProjectVersion.txt"], timeout=30)
+    m = re.search(r"m_EditorVersion:\s*(\S+)", out) if rc == 0 else None
+    return (m.group(1) if m else ""), ("" if m else f"no ProjectVersion.txt on {branch}")
+
+
+@app.post("/api/groups/{group_id}/projects")
+async def api_group_add_branch(group_id: str, request: Request, x_build_token: str = Header(default="")):
+    """Add a branch to a group as a new project:
+      {"name", "branch", "platform", "base": project id to copy settings from,
+       "share_with": project id whose folder (clone + Library) to build in, or "",
+       "force": build in a shared folder despite a Unity version mismatch}
+    Without share_with it gets its own clone (the usual onboarding). Sharing
+    is only offered between projects with the same Unity build target (iOS vs
+    Android — Quest is Android) — anything else re-imports the whole Library
+    on every switch."""
+    _check_token(x_build_token)
+    g = GROUPS.get(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="no such group")
+    body = await _json_body(request)
+    name = str(body.get("name") or "").strip()
+    branch = str(body.get("branch") or "").strip()
+    platform = _check_platform(body.get("platform") or "ios")
+    if not name or not branch:
+        raise HTTPException(status_code=400, detail="name and branch required")
+    if any(p.name.lower() == name.lower() for p in reg.list()):
+        raise HTTPException(status_code=400, detail=f"there's already a project named {name!r}")
+    base = str(body.get("base") or "")
+    share = str(body.get("share_with") or "")
+    if not share:
+        # Own clone: the normal onboarding, in this group.
+        req = {"name": name, "repo_url": g["repo_url"], "branch": branch, "platform": platform,
+               "group_id": group_id, "base": base}
+        class _R:                                   # api_clone reads request.json()
+            async def json(self_inner):
+                return req
+        return await api_clone(_R(), x_build_token)
+    sp = reg.get(share)
+    if not sp or sp.group != group_id or not sp.ready:
+        raise HTTPException(status_code=400, detail="share_with must be a ready project of this group")
+    if (sp.platform or "ios") != platform:
+        raise HTTPException(status_code=400, detail=(
+            f"{sp.name} builds for {'iOS' if sp.platform == 'ios' else 'Android'}; sharing its folder with a "
+            f"{'iOS' if platform == 'ios' else 'Android'} branch re-imports the whole Library on every switch. "
+            "Give it its own clone instead."))
+    if folder_busy(sp):
+        raise HTTPException(status_code=409, detail=f"{sp.name} is building — try again when it's done")
+    ver, err = await _branch_unity_version(sp.local_path, branch)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    if sp.unity_version and ver != sp.unity_version and not body.get("force"):
+        raise HTTPException(status_code=409, detail=(
+            f"{branch} is on Unity {ver} but {sp.name} is on {sp.unity_version}: sharing the folder would "
+            "upgrade / downgrade the whole Library on every switch. Send force to do it anyway."))
+    proj = reg.add(Project(id=Registry.new_id(), name=name, repo_url=sp.repo_url, branch=branch,
+                           local_path=sp.local_path, platform=platform, unity_version=ver,
+                           build_script_installed=True))
+    proj = _assign_group(proj.id, group_id, base or sp.id)
+    schedule_repo_status(proj.id, force=True)
+    return proj.public()
+
+
 @app.get("/api/launch-profiles")
 async def api_launch_profiles():
     """The shared launch-profile library."""
@@ -1904,6 +2310,10 @@ async def api_set_launch_profiles(request: Request, x_build_token: str = Header(
             upd["default_launches"] = {k: v for k, v in dl.items() if not v or v in names}
         if upd:
             reg.update(p.id, **upd)
+    for g in GROUPS.all():
+        st = g.get("settings") or {}
+        if st.get("default_launch_profile") and st["default_launch_profile"] not in names:
+            GROUPS.update(g["id"], settings={**st, "default_launch_profile": ""})
     return {"profiles": profiles}
 
 
@@ -1964,15 +2374,21 @@ async def api_delete(project_id: str, delete_files: bool = Query(default=False),
             await task
         except (asyncio.CancelledError, Exception):
             pass
+    kept = ""
     if delete_files and proj.local_path:
-        # Only delete clones we made under builds_root — never an adopted path elsewhere.
-        _remove_clone_dir(Path(proj.local_path))
+        sharers = folder_sharers(proj)
+        if sharers:
+            # A shared clone stays while another project builds in it.
+            kept = "files kept — " + ", ".join(o.name for o in sharers) + (" still uses" if len(sharers) == 1 else " still use") + " this folder"
+        else:
+            # Only delete clones we made under builds_root — never an adopted path elsewhere.
+            _remove_clone_dir(Path(proj.local_path))
     reg.remove(project_id)
     try:
         _onboard_log(project_id).unlink()
     except OSError:
         pass
-    return {"removed": True}
+    return {"removed": True, "note": kept}
 
 
 # --------------------------------------------------------------------------- #
@@ -1987,7 +2403,8 @@ async def api_devices(refresh: bool = Query(default=False)):
     devs = await DEVICES.scan(max_age=0 if refresh else 5)
     devs = [{**d, "hold": POWER.info(d["id"])} for d in devs]
     return {"devices": devs, "errors": DEVICES.last_errors,
-            "kinds": devmod.KIND_LABEL, "platform_kinds": devmod.PLATFORM_KINDS}
+            "kinds": devmod.KIND_LABEL, "platform_kinds": devmod.PLATFORM_KINDS,
+            "virtual": VIRTUAL.capacity()}
 
 
 @app.get("/api/projects/{project_id}/devices")
@@ -2024,6 +2441,7 @@ async def api_device_forget(dev_id: str, x_build_token: str = Header(default="")
         raise HTTPException(status_code=404, detail="no such device")
     POWER.forget(dev_id)
     LAUNCH_PLANS.drop_device(dev_id)
+    GROUPS.drop_device(dev_id)
     for p in reg.list():
         if dev_id in (p.deploy_devices or []):
             reg.update(p.id, deploy_devices=[x for x in p.deploy_devices if x != dev_id])
@@ -2052,6 +2470,8 @@ async def api_device_power_action(dev_id: str, request: Request, x_build_token: 
     d = DEVICES.get(dev_id)
     if not d:
         raise HTTPException(status_code=404, detail="no such device")
+    if d.get("kind") in devmod.VIRTUAL_KINDS:
+        raise HTTPException(status_code=400, detail="simulators / emulators: use Boot / Shut down")
     if d.get("platform") != "android":
         raise HTTPException(status_code=400, detail="iOS devices can't be woken or held awake "
                             "from the Mac — set Auto-Lock to Never on the device instead")
@@ -2109,6 +2529,141 @@ async def api_device_pair(request: Request, x_build_token: str = Header(default=
     ok = rc == 0 and "Successfully paired" in out
     devs = await DEVICES.scan(max_age=0) if ok else DEVICES.list()
     return {"ok": ok, "output": out.strip(), "devices": devs}
+
+
+# --------------------------------------------------------------------------- #
+# Simulators / emulators (app/virtual.py)
+# --------------------------------------------------------------------------- #
+
+
+def _virtual_or_404(dev_id: str) -> dict:
+    d = DEVICES.get(dev_id)
+    if not d or d.get("kind") not in devmod.VIRTUAL_KINDS:
+        raise HTTPException(status_code=404, detail="no such simulator / emulator")
+    return d
+
+
+@app.get("/api/virtual")
+async def api_virtual():
+    """What can be created (iOS device types x runtimes, Android system images
+    x hardware profiles), where they're stored, and the boot slots."""
+    opts = await asyncio.to_thread(VIRTUAL.options)
+    await VIRTUAL.list()
+    return {"options": opts, "capacity": VIRTUAL.capacity(),
+            "idle_minutes": VIRTUAL.cfg.idle_minutes}
+
+
+@app.post("/api/virtual")
+async def api_virtual_create(request: Request, x_build_token: str = Header(default="")):
+    """{"platform": "ios", "name", "device_type", "runtime", "count"} or
+    {"platform": "android", "name", "image", "profile", "count"}. count > 1
+    makes numbered copies ("iPhone 16 2", "Pixel_7_2")."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    plat = body.get("platform")
+    name = str(body.get("name") or "").strip()
+    try:
+        count = max(1, min(8, int(body.get("count") or 1)))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="count must be 1 to 8")
+    made, errors = [], []
+    for i in range(count):
+        n = name if i == 0 else (f"{name} {i + 1}" if plat == "ios" else f"{name}_{i + 1}")
+        try:
+            if plat == "ios":
+                made.append(await VIRTUAL.create_sim(n, str(body.get("device_type") or ""),
+                                                     str(body.get("runtime") or "")))
+            elif plat == "android":
+                made.append(await VIRTUAL.create_avd(n, str(body.get("image") or ""),
+                                                     str(body.get("profile") or "")))
+            else:
+                raise virtmod.VirtualError("platform must be ios or android")
+        except virtmod.VirtualError as e:
+            errors.append(f"{n}: {e}")
+            break
+    await DEVICES.scan(max_age=0)
+    if errors and not made:
+        raise HTTPException(status_code=400, detail=errors[0])
+    return {"created": made, "errors": errors, "devices": DEVICES.list()}
+
+
+@app.post("/api/devices/{dev_id}/virtual")
+async def api_virtual_action(dev_id: str, request: Request, x_build_token: str = Header(default="")):
+    """{"action": "boot" | "shutdown" | "erase", "force": false}. Boot from here
+    doesn't wait for a slot: it fails if the cap is reached. Shut down / erase
+    refuse while a launch run uses the device, unless force."""
+    _check_token(x_build_token)
+    _virtual_or_404(dev_id)
+    body = await _json_body(request)
+    action = body.get("action")
+    busy = LAUNCH_RUNS.busy_devices()
+    if action in ("shutdown", "erase") and dev_id in busy:
+        if not body.get("force"):
+            raise HTTPException(status_code=409, detail=f"in use by launch run “{busy[dev_id]}”")
+        # force: end that run's hold on it first (app stopped, log closed).
+        await LAUNCH_RUNS.release_devices([dev_id], f"{action} from the device panel")
+    try:
+        if action == "boot":
+            await VIRTUAL.boot(dev_id, "manual", wait=False)
+            msg = "booted"
+        elif action == "shutdown":
+            msg = await VIRTUAL.shutdown(dev_id)
+        elif action == "erase":
+            msg = await VIRTUAL.erase(dev_id)
+        else:
+            raise HTTPException(status_code=400, detail="action must be boot, shutdown or erase")
+    except virtmod.VirtualError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    await DEVICES.scan(max_age=0)
+    return {"message": msg, "device": DEVICES.get(dev_id), "capacity": VIRTUAL.capacity()}
+
+
+@app.delete("/api/virtual/{dev_id}")
+async def api_virtual_delete(dev_id: str, x_build_token: str = Header(default="")):
+    """Delete a simulator / emulator and its data, and forget it everywhere."""
+    _check_token(x_build_token)
+    _virtual_or_404(dev_id)
+    busy = LAUNCH_RUNS.busy_devices()
+    if dev_id in busy:
+        raise HTTPException(status_code=409, detail=f"in use by launch run “{busy[dev_id]}” — stop it first")
+    try:
+        await VIRTUAL.delete(dev_id)
+    except virtmod.VirtualError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    DEVICES.forget(dev_id)
+    LAUNCH_PLANS.drop_device(dev_id)
+    GROUPS.drop_device(dev_id)
+    for p in reg.list():
+        changes = {}
+        if dev_id in (p.deploy_devices or []):
+            changes["deploy_devices"] = [x for x in p.deploy_devices if x != dev_id]
+        if dev_id in (p.default_launches or {}):
+            changes["default_launches"] = {k: v for k, v in p.default_launches.items() if k != dev_id}
+        if changes:
+            reg.update(p.id, **changes)
+    return {"removed": True}
+
+
+@app.get("/api/devices/{dev_id}/screenshot")
+async def api_virtual_screenshot(dev_id: str, display: str = ""):
+    """PNG of a booted simulator / emulator's screen (they run headless).
+    Multi-display simulators: display= picks the screen; the response headers
+    X-Displays (JSON [[id, label], …]) and X-Display say which exist / was shot."""
+    _virtual_or_404(dev_id)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(suffix=".png", prefix="ubs-shot-")
+    os.close(fd)
+    try:
+        shot = await VIRTUAL.screenshot(dev_id, Path(tmp), display)
+        data = Path(tmp).read_bytes()
+    except virtmod.VirtualError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    from fastapi import Response
+    return Response(content=data, media_type="image/png",
+                    headers={"Cache-Control": "no-store", "X-Display": shot or "",
+                             "X-Displays": json.dumps(VIRTUAL.displays(dev_id))})
 
 
 async def _log_target(proj: Project, device: str) -> str:
@@ -2183,7 +2738,12 @@ async def trigger_build(project_id: str, request: Request, x_build_token: str = 
     # Optional body {"devices": [...]} — "Build to…" in the UI. Omitted = defaults.
     body = await _json_body(request)
     devs = validate_device_ids(proj, body.get("devices"))
-    b = enqueue(proj, "phone", do_deploy, devices=devs)
+    check_sim_mix(proj, devs)
+    # {"simulator": true} builds for the Simulator without picking one.
+    sim = True if body.get("simulator") is True and (proj.platform or "ios") == "ios" else None
+    if sim and devs and not sim_build_for(proj, devs):
+        raise HTTPException(status_code=400, detail="a Simulator build can only deploy to simulators")
+    b = enqueue(proj, "phone", do_deploy, devices=devs, sim=sim)
     apply_launch_choice(b, body)   # Build to… may pick launch args; else the default
     save_active()
     return JSONResponse(b.public())
@@ -2358,6 +2918,31 @@ def build_summary(p: Project) -> dict:
             "last_hook": LAST_HOOKS.get(p.id)}
 
 
+def _same_dir(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+    except OSError:
+        return False
+
+
+def folder_sharers(p: Project) -> list:
+    """Other projects that build in the same folder (a shared clone)."""
+    return [o for o in reg.list() if o.id != p.id and _same_dir(o.local_path, p.local_path)]
+
+
+def folder_busy(p: Project) -> bool:
+    """A build is running in this project's folder (its own, or a project
+    sharing the clone)."""
+    if not CURRENT or CURRENT.state != "running":
+        return False
+    if CURRENT.project_id == p.id:
+        return True
+    cur = reg.get(CURRENT.project_id)
+    return bool(cur and _same_dir(cur.local_path, p.local_path))
+
+
 async def _refresh_repo_status(p: Project) -> None:
     built = ""
     attempted = ""
@@ -2368,7 +2953,7 @@ async def _refresh_repo_status(p: Project) -> None:
             if b.state == "success":
                 built = b.commit_sha
                 break
-    busy = bool(CURRENT and CURRENT.project_id == p.id)
+    busy = folder_busy(p)       # a shared clone is busy while ANY of its projects builds
     async with _repo_status_sem:
         try:
             REPO_STATUS[p.id] = await repostatus.compute(
@@ -2567,6 +3152,7 @@ hostdisk.CTX = hostdisk.Context(
     launch_dir=LOG_DIR / "runs",
     launch_active=lambda: set(LAUNCH_RUNS.active),
     launch_delete=_launch_delete_quiet,
+    virtual_usage=VIRTUAL.usage,
 )
 hostdisk.load_persisted()
 
@@ -3388,9 +3974,11 @@ async def install_artifact(project_id: str, build_id: str, request: Request,
     devs = validate_device_ids(proj, body.get("devices"))
     if not devs and not default_device_ids(proj):
         raise HTTPException(status_code=400, detail="pick at least one device")
+    check_sim_mix(proj, devs, sim=bool(b.sim))
     # Enqueue a lightweight install-only build; the script sees UBS_INSTALL_ONLY.
-    nb = enqueue(proj, "install", True, devices=devs)
+    nb = enqueue(proj, "install", True, devices=devs, sim=bool(b.sim))
     nb.artifact = b.artifact
+    nb.from_build = b.id
     apply_launch_choice(nb, body)
     save_active()
     return JSONResponse(nb.public())
@@ -3411,6 +3999,9 @@ async def distribute_build(project_id: str, build_id: str, x_build_token: str = 
     if not (ASC_KEY_ID and ASC_ISSUER_ID and ASC_KEY_PATH):
         raise HTTPException(status_code=400, detail="App Store Connect key not configured "
                             "(set asc_key_id / asc_issuer_id / asc_key_path in config.json)")
+    if b.sim:
+        raise HTTPException(status_code=400, detail="Simulator builds can't go to TestFlight — "
+                            "distribute a device build")
     archive = _find_archive(b)
     if not archive:
         raise HTTPException(status_code=404, detail="no .xcarchive for this build to distribute")
@@ -3440,14 +4031,18 @@ def _delete_one_build(b: "Build") -> bool:
 
 
 @app.get("/api/builds")
-async def list_builds(offset: int = 0, limit: int = 20, project_id: str = "", state: str = ""):
+async def list_builds(offset: int = 0, limit: int = 20, project_id: str = "", state: str = "",
+                      group_id: str = ""):
     """Paginated full build history (newest first). The UI pages through this;
     /status still carries just the few most-recent for the live top view.
     state=success → only successful; state=failed → failed, cancelled or
     interrupted; any other value → that exact state."""
     bad = {"failed", "cancelled", "interrupted"}
+    in_group = {p.id for p in reg.list() if p.group == group_id} if group_id else None
     def keep(b: Build) -> bool:
         if project_id and b.project_id != project_id:
+            return False
+        if in_group is not None and b.project_id not in in_group:
             return False
         if state == "failed":
             return b.state in bad

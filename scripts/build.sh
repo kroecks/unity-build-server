@@ -36,6 +36,13 @@
 #   UBS_SKIP_LAUNCH      "1" = install only, don't start the app: the server
 #                        launches it right after the build so the device log is
 #                        captured (see installed.txt, written by install_summary)
+#   UBS_IOS_SDK          iOS: "simulator" = build for the iOS Simulator (unsigned
+#                        .app copied to $UBS_OUTPUT_DIR/simulator/; no install —
+#                        the server boots, installs and launches simulators
+#                        itself). Anything else = a device build.
+#   UBS_IOS_SIM_ARCH     simulator architecture for Unity (arm64 | x86_64 | universal)
+#   UBS_SIM_PATCH_FRAMEWORKS  "0" = don't relabel device-only plugin frameworks
+#                        for the Simulator (default on; see patch_device_frameworks_for_sim)
 
 set -euo pipefail
 
@@ -314,6 +321,67 @@ launch_android_app() {
     || log "  (launch failed — start it from the device; on Quest: Library → Unknown Sources)"
 }
 
+# What the device itself reports about being ready for development, plus the
+# usual fixes. Used when CoreDevice refuses a capability (install / launch).
+ios_device_diagnosis() {
+  local udid="$1" tmp sdk
+  tmp="$(mktemp "${TMPDIR:-/tmp}/devinfo.XXXXXX")"
+  xcrun devicectl device info details --device "$udid" --json-output "$tmp" >/dev/null 2>&1 || true
+  sdk="$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "?")"
+  python3 -I - "$tmp" "$sdk" <<'PY' || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    data = {}
+want = ("reality", "visibilityClass", "developerModeStatus", "ddiServicesAvailable", "osVersionNumber", "osBuildUpdate",
+        "pairingState", "tunnelState", "transportType", "bootState", "name", "marketingName")
+found = {}
+def walk(x):
+    if isinstance(x, dict):
+        for k, v in x.items():
+            if k in want and not isinstance(v, (dict, list)) and k not in found:
+                found[k] = v
+            walk(v)
+    elif isinstance(x, list):
+        for v in x:
+            walk(v)
+walk(data.get("result", data))
+print("  Device reports:" if found else "  (devicectl gave no device details — it may not be reachable at all)", file=sys.stderr)
+for k in want:
+    if k in found:
+        print(f"    {k}: {found[k]}", file=sys.stderr)
+print(f"    (this Mac's Xcode iOS SDK: {sys.argv[2]})", file=sys.stderr)
+if str(found.get("reality", "")).lower() == "simulated" or str(found.get("visibilityClass", "")).lower() == "simulators" \
+        or str(found.get("transportType", "")).lower() == "samemachine":
+    print("  → This is an Xcode SIMULATOR (devicectl lists them too), not a phone. Device builds can't "
+          "install on it: pick the real phone, or use a server simulator with a Simulator build.",
+          file=sys.stderr)
+    sys.exit(0)
+dm = str(found.get("developerModeStatus", "")).lower()
+if dm and dm != "enabled":
+    print("  → Developer Mode is OFF: on the phone, Settings → Privacy & Security → Developer Mode → On "
+          "(it restarts), then confirm after the restart.", file=sys.stderr)
+if found.get("ddiServicesAvailable") is False:
+    print("  → Developer services (the developer disk image) aren't mounted. Usually fixed by connecting "
+          "the phone over USB once, unlocked, with Xcode → Window → Devices and Simulators open until it "
+          "finishes \"Preparing\". Common after an iOS update.", file=sys.stderr)
+try:
+    dev = tuple(int(x) for x in str(found.get("osVersionNumber", "")).split(".")[:2])
+    mac = tuple(int(x) for x in sys.argv[2].split(".")[:2])
+    if dev and mac and dev > mac:
+        print(f"  → The phone runs iOS {found['osVersionNumber']}, newer than this Xcode supports "
+              f"(SDK {sys.argv[2]}). Update Xcode on the Mac.", file=sys.stderr)
+except ValueError:
+    pass
+if str(found.get("transportType", "")).lower() not in ("", "wired"):
+    print("  → It's connected over the network only. If the above looks fine, plug it in over USB once "
+          "and retry — some services only come up after a wired connection.", file=sys.stderr)
+PY
+  rm -f "$tmp"
+  echo "  Then tap Install on this build again — no rebuild needed." >&2
+}
+
 # Install a .app to the device, classifying failures so we retry only the
 # transient ones. Returns 0 on success, 1 on give-up.
 install_app_to_device() {
@@ -354,6 +422,15 @@ install_app_to_device() {
       xcrun devicectl device uninstall app --device "$udid" "$UBS_BUNDLE_ID" 2>&1 | sed 's/^/    /' || true
       uninstalled=1; attempt=$((attempt - 1))
       continue
+    fi
+    # CoreDevice says the device can't install apps at all right now
+    # ("capability Install Application is not supported", CoreDeviceError
+    # 1001). Not transient: the device isn't ready for development from this
+    # Mac. Show what the device reports instead of retrying.
+    if printf '%s' "$out" | grep -qiE "capability .* is not supported|CoreDeviceError error 1001|com\.apple\.coredevice\.feature\.installapp"; then
+      log "INSTALL FAILED: $udid isn't ready for app installs from this Mac (not a lock/sleep problem)."
+      ios_device_diagnosis "$udid"
+      return 1
     fi
     if printf '%s' "$out" | grep -qiE "This application's application-identifier entitlement|does not match|provisioning profile"; then
       log "INSTALL FAILED: signing/provisioning mismatch — rebuild required."
@@ -936,6 +1013,87 @@ SIGN_SETTINGS=(
 # install with "DuplicateIdentifier: parent bundle has the same identifier as
 # sub-bundle". Unity already sets the correct per-target bundle ids in the
 # project, so we leave them alone and only drive signing.
+
+# --- 4s. iOS Simulator build: no signing, no device ----------------------- #
+# The Simulator runs unsigned apps, so no Team ID or provisioning is needed.
+# The .app is copied out of DerivedData (then deleted: it's several GB) to
+# $OUTPUT_DIR/simulator/, where the server finds it; the server installs it on
+# simulators with `simctl install` after the build.
+# Some plugins ship frameworks built for iPhones only (Unity's WebRTC package
+# doesn't support the Simulator at all), which fails the link with "building
+# for 'iOS-simulator', but linking in dylib ... built for 'iOS'". On Apple
+# silicon the Simulator runs the same arm64 code as a phone, so such a
+# framework is relabelled as a Simulator binary (vtool) and ad-hoc re-signed.
+# Only this build's copy of the Xcode project is touched; device builds never
+# see it. Code that needs real hardware (camera, hardware video encoders) may
+# still fail at runtime in the Simulator. UBS_SIM_PATCH_FRAMEWORKS=0 turns it off.
+patch_device_frameworks_for_sim() {
+  local root="$1" fw name bin info archs minos sdk n=0 src tmp
+  sdk="$(xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null || echo "")"
+  while IFS= read -r -d '' fw; do
+    name="$(basename "$fw" .framework)"
+    bin="$fw/$name"
+    [[ -f "$bin" ]] || continue
+    info="$(xcrun vtool -show-build "$bin" 2>/dev/null || true)"
+    # Already has a Simulator build, or isn't an iOS device binary: leave it.
+    if grep -qiE "platform +IOSSIMULATOR|LC_VERSION_MIN_.*SIMULATOR" <<<"$info"; then continue; fi
+    if ! grep -qiE "platform +IOS([[:space:]]|$)|LC_VERSION_MIN_IPHONEOS" <<<"$info"; then continue; fi
+    archs="$(lipo -archs "$bin" 2>/dev/null || true)"
+    if [[ " $archs " != *" arm64 "* ]]; then
+      log "  $name.framework: device-only and no arm64 slice ($archs) — can't patch it for the Simulator"
+      continue
+    fi
+    minos="$(awk '/minos/ {print $2; exit}' <<<"$info")"
+    minos="${minos:-15.0}"
+    src="$bin"; tmp="$bin.ubs-sim"
+    if [[ "$archs" != "arm64" ]]; then
+      lipo -thin arm64 "$bin" -output "$tmp.thin" && src="$tmp.thin"
+    fi
+    if xcrun vtool -arch arm64 -set-build-version iossim "$minos" "${sdk:-$minos}" -replace \
+         -output "$tmp" "$src" >/dev/null 2>&1; then
+      mv -f "$tmp" "$bin"
+      codesign -f -s - "$bin" >/dev/null 2>&1 || true
+      log "  Patched $name.framework for the Simulator (device arm64 → iOS Simulator, minOS $minos)"
+      n=$((n + 1))
+    else
+      log "  $name.framework: vtool couldn't relabel it — the link will likely fail on it"
+    fi
+    rm -f "$tmp" "$tmp.thin"
+  done < <(/usr/bin/find "$root/Frameworks" "$root/Libraries" -type d -name '*.framework' \
+             -not -path '*.xcframework/*' -print0 2>/dev/null)
+  [[ $n -gt 0 ]] && echo "  ($n device-only framework(s) patched; they may not work fully in the Simulator)" >&2
+  return 0
+}
+
+if [[ "${UBS_IOS_SDK:-device}" == "simulator" ]]; then
+  DERIVED_DATA="$XCODE_BUILD_DIR/DerivedData"
+  mkdir -p "$DERIVED_DATA"
+  if [[ "${UBS_SIM_PATCH_FRAMEWORKS:-1}" == "1" ]]; then
+    log "Checking plugin frameworks for Simulator support"
+    patch_device_frameworks_for_sim "$XCODE_BUILD_DIR"
+  fi
+  log "Building for the iOS Simulator (unsigned)"
+  xcodebuild "${SCHEME_FLAG[@]}" -scheme Unity-iPhone -configuration Release \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath "$DERIVED_DATA" \
+    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+  SIM_APP="$(/usr/bin/find "$DERIVED_DATA/Build/Products" -maxdepth 2 -type d \
+               -path '*-iphonesimulator/*.app' 2>/dev/null | head -n1)"
+  if [[ -z "$SIM_APP" || ! -d "$SIM_APP" ]]; then
+    log "ERROR: xcodebuild succeeded but no Simulator .app is in $DERIVED_DATA/Build/Products"
+    exit 1
+  fi
+  rm -rf "$OUTPUT_DIR/simulator"; mkdir -p "$OUTPUT_DIR/simulator"
+  ditto "$SIM_APP" "$OUTPUT_DIR/simulator/$(basename "$SIM_APP")"
+  rm -rf "$DERIVED_DATA"
+  ARCHS_BUILT="$(lipo -archs "$OUTPUT_DIR/simulator/$(basename "$SIM_APP")/Frameworks/UnityFramework.framework/UnityFramework" 2>/dev/null || true)"
+  log "Simulator app: $OUTPUT_DIR/simulator/$(basename "$SIM_APP")${ARCHS_BUILT:+ ($ARCHS_BUILT)}"
+  if [[ ${#DEVICES[@]} -gt 0 ]]; then
+    echo "  (Simulator build: real devices can't run it — skipped ${DEVICES[*]})" >&2
+  fi
+  log "DONE"
+  exit 0
+fi
 
 if [[ -z "${UBS_DEVELOPMENT_TEAM:-}" ]]; then
   log "ERROR: no Apple Team ID set for this project — signing will fail."

@@ -137,6 +137,11 @@ class Project:
     onboard_state: str = ""
     onboard_error: str = ""
     onboard_started_at: float = 0.0
+    # Group (one per repo, see GroupStore) and which settings come from it:
+    # every field named in `inherit` takes the group's value (the project's
+    # own value is kept underneath, unused, until the field is overridden).
+    group: str = ""
+    inherit: list = field(default_factory=list)
 
     @property
     def ready(self) -> bool:
@@ -171,6 +176,190 @@ class Project:
         for keys added in later versions (so old projects.json files still load)."""
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in rec.items() if k in known})
+
+
+# --------------------------------------------------------------------------- #
+# Groups: projects of one repo (ios / android / quest branches …) share
+# settings and a device list. A project field listed in its `inherit` takes the
+# group's value; INHERITABLE are the fields that can. Branch, platform, device
+# kinds / targets, scripting defines and Addressables profile / path stay per
+# project — they're what differs between branches.
+# --------------------------------------------------------------------------- #
+
+INHERITABLE = [
+    # key, label, type (text | bool | steps | profile), platform ("" = all)
+    ("development_team", "Apple Team ID", "text", "ios"),
+    ("bundle_id", "Bundle ID / package name", "text", ""),
+    ("pre_build_steps", "Pre-build steps", "steps", ""),
+    ("merge_from", "Auto-merge from", "text", ""),
+    ("ccd_project_id", "CCD project id", "text", ""),
+    ("ccd_environment", "CCD environment", "text", ""),
+    ("ccd_bucket", "CCD bucket", "text", ""),
+    ("keystore_path", "Keystore path", "text", "android"),
+    ("keystore_alias", "Key alias", "text", "android"),
+    ("android_build_aab", "Build AAB instead of APK", "bool", "android"),
+    ("bump_version_from_devices", "Bump build number past the devices' versionCode", "bool", "android"),
+    ("uninstall_on_conflict", "Uninstall & reinstall on conflict (wipes app data)", "bool", "android"),
+    ("default_launch_profile", "Default launch profile", "profile", ""),
+    ("webhook_deploys", "Deploy to default targets on git push", "bool", ""),
+    ("reclaim_disk", "Uninstall other Unity versions to save space", "bool", ""),
+    ("clean_ignored", "git clean -fdx (nukes Library/)", "bool", ""),
+    ("auto_distribute", "Auto-upload webhook builds to TestFlight", "bool", "ios"),
+]
+INHERITABLE_KEYS = [k for k, *_ in INHERITABLE]
+
+
+def norm_repo_url(u: str) -> str:
+    return (u or "").strip().rstrip("/").removesuffix(".git").lower()
+
+
+def repo_display_name(u: str) -> str:
+    base = norm_repo_url(u).rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    return base or "Ungrouped"
+
+
+def clean_group_settings(x: dict) -> dict:
+    """Only inheritable keys, with the right types."""
+    out = {}
+    for k, _label, typ, _plat in INHERITABLE:
+        if k not in (x or {}):
+            continue
+        v = x[k]
+        if typ == "bool":
+            out[k] = bool(v)
+        elif typ == "steps":
+            out[k] = Project.from_record({"id": "", "name": "", "repo_url": "",
+                                          "pre_build_steps": v or []}).pre_build_steps
+        else:
+            out[k] = str(v or "").strip()
+    return out
+
+
+class GroupStore:
+    """groups.json next to projects.json: id -> {id, name, repo_url, settings,
+    devices}. settings holds INHERITABLE values; devices is the group's device
+    list (shown with a badge and sorted first; nothing is hidden)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _read(self) -> dict:
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        try:
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            raise RegistryWriteError(f"couldn't save groups to {self.path}: {e}") from e
+
+    def all(self) -> list:
+        return sorted(self._read().values(), key=lambda g: (g.get("name") or "").lower())
+
+    def get(self, gid: str) -> Optional[dict]:
+        return self._read().get(gid) if gid else None
+
+    def by_repo(self, repo_url: str) -> Optional[dict]:
+        n = norm_repo_url(repo_url)
+        if not n:
+            return None
+        return next((g for g in self._read().values() if norm_repo_url(g.get("repo_url", "")) == n), None)
+
+    def add(self, name: str, repo_url: str, settings: Optional[dict] = None,
+            devices: Optional[list] = None) -> dict:
+        with self._lock:
+            data = self._read()
+            g = {"id": uuid.uuid4().hex[:12], "name": name.strip()[:60] or repo_display_name(repo_url),
+                 "repo_url": repo_url.strip(), "settings": clean_group_settings(settings or {}),
+                 "devices": list(devices or [])}
+            data[g["id"]] = g
+            self._write(data)
+        return g
+
+    def update(self, gid: str, **fields) -> Optional[dict]:
+        with self._lock:
+            data = self._read()
+            if gid not in data:
+                return None
+            g = data[gid]
+            if "name" in fields:
+                g["name"] = str(fields["name"] or "").strip()[:60] or g["name"]
+            if "settings" in fields:
+                g["settings"] = clean_group_settings(fields["settings"])
+            if "devices" in fields:
+                g["devices"] = [str(x) for x in fields["devices"] or []]
+            self._write(data)
+            return g
+
+    def remove(self, gid: str) -> bool:
+        with self._lock:
+            data = self._read()
+            if gid not in data:
+                return False
+            del data[gid]
+            self._write(data)
+        return True
+
+    def drop_device(self, dev_id: str) -> None:
+        with self._lock:
+            data = self._read()
+            changed = False
+            for g in data.values():
+                if dev_id in g.get("devices", []):
+                    g["devices"] = [x for x in g["devices"] if x != dev_id]
+                    changed = True
+            if changed:
+                self._write(data)
+
+    def migrate(self, registry: "Registry") -> list:
+        """Give every project a group: the group of its repo, made on first
+        sight. A group made here takes the settings that are the same in all
+        its projects, and those projects inherit them (so nothing changes for
+        the builds, and the duplicates now live in one place). Devices: the
+        union of the projects' default targets. Returns notes for the log."""
+        notes = []
+        projects = registry.list_raw()
+        todo: dict = {}
+        for p in projects:
+            if p.get("group") and self.get(p["group"]):
+                continue
+            if not norm_repo_url(p.get("repo_url", "")):
+                continue                      # adopted without a remote: stays ungrouped
+            todo.setdefault(norm_repo_url(p["repo_url"]), []).append(p)
+        for n, members in todo.items():
+            g = self.by_repo(members[0]["repo_url"])
+            created = g is None
+            if created:
+                common = {}
+                for k in INHERITABLE_KEYS:
+                    vals = [json.dumps(m.get(k), sort_keys=True) for m in members if k in m]
+                    if len(vals) == len(members) and len(set(vals)) == 1:
+                        v = members[0].get(k)
+                        if v not in ("", None, []):
+                            common[k] = v
+                devs = []
+                for m in members:
+                    for d in m.get("deploy_devices") or []:
+                        if d not in devs:
+                            devs.append(d)
+                g = self.add(repo_display_name(members[0]["repo_url"]), members[0]["repo_url"],
+                             common, devs)
+                notes.append(f"group '{g['name']}' made for {len(members)} project(s) of "
+                             f"{members[0]['repo_url']}; shared: {', '.join(sorted(g['settings'])) or 'nothing yet'}")
+            for m in members:
+                inh = [k for k in INHERITABLE_KEYS if k in g["settings"]
+                       and json.dumps(m.get(k), sort_keys=True) == json.dumps(g["settings"][k], sort_keys=True)]
+                registry.update(m["id"], group=g["id"], inherit=inh)
+        return notes
 
 
 def clean_profile(x: dict) -> dict:
@@ -285,8 +474,14 @@ class LaunchProfiles:
 
 
 class Registry:
-    def __init__(self, path: Path):
+    """Projects. get / list / list_by_repo / update return the EFFECTIVE
+    project: fields the project inherits are filled in from its group, so
+    builds and everything else read one set of values. list_raw / get_raw
+    give the stored records (what the project itself holds)."""
+
+    def __init__(self, path: Path, groups: Optional[GroupStore] = None):
         self.path = Path(path)
+        self.groups = groups
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
@@ -321,12 +516,26 @@ class Registry:
                 ) from e
             raise RegistryWriteError(f"Could not save registry: {e}") from e
 
+    def _effective(self, rec: dict) -> Project:
+        g = self.groups.get(rec.get("group", "")) if (self.groups and rec.get("group")) else None
+        if g:
+            st = g.get("settings") or {}
+            rec = {**rec, **{k: st[k] for k in rec.get("inherit") or [] if k in st}}
+        return Project.from_record(rec)
+
     def list(self) -> list[Project]:
-        return [Project.from_record(r) for r in self._read().values()]
+        return [self._effective(r) for r in self._read().values()]
 
     def get(self, project_id: str) -> Optional[Project]:
         r = self._read().get(project_id)
-        return Project.from_record(r) if r else None
+        return self._effective(r) if r else None
+
+    def list_raw(self) -> list:
+        return [dict(r) for r in self._read().values()]
+
+    def get_raw(self, project_id: str) -> Optional[dict]:
+        r = self._read().get(project_id)
+        return dict(r) if r else None
 
     @staticmethod
     def _norm_url(u: str) -> str:
@@ -342,7 +551,7 @@ class Registry:
     def list_by_repo(self, repo_url: str) -> "list[Project]":
         """Every project whose repo URL matches (ios + android on the same repo)."""
         target = self._norm_url(repo_url)
-        return [Project.from_record(r) for r in self._read().values()
+        return [self._effective(r) for r in self._read().values()
                 if self._norm_url(r.get("repo_url", "")) == target]
 
     def add(self, project: Project) -> Project:
@@ -359,7 +568,7 @@ class Registry:
                 return None
             data[project_id].update(fields)
             self._write(data)
-            return Project.from_record(data[project_id])
+            return self._effective(data[project_id])
 
     def claim_build_number(self, project_id: str, at_least: int = 0) -> int:
         """Atomically return this project's next build number and increment the

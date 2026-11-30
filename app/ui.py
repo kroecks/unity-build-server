@@ -29,6 +29,29 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .row > * { flex:1; min-width:120px; }
   .toggle { display:flex; align-items:center; gap:8px; margin-top:10px; }
   .toggle input { width:auto; }
+  .inh { display:flex; align-items:center; gap:6px; margin:6px 0 2px; font-size:12px; opacity:.8; font-weight:400; }
+  .inh input { width:auto; margin:0; }
+  .inherited { opacity:.55; }
+  .gset-row { border-top:1px solid #222733; padding:6px 0; }
+  .scr-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px; margin:6px 0; }
+  .scr-tile { background:#151922; border:1px solid #2a3040; border-radius:10px; padding:6px; cursor:pointer;
+              display:flex; flex-direction:column; gap:4px; min-width:0; }
+  .scr-tile img { width:100%; aspect-ratio:9/16; object-fit:contain; background:#000; border-radius:6px; }
+  .scr-tile .scr-name { font-weight:600; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .scr-tile .scr-sub { font-size:11px; opacity:.7; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .scr-tile.stale img { opacity:.45; }
+  .rv-box { max-width:1400px !important; width:96vw; max-height:92vh; display:flex; flex-direction:column; }
+  .rv-grid { display:grid; grid-template-columns:minmax(180px, 26%) minmax(240px, 30%) 1fr; gap:14px; min-height:0; flex:1; }
+  .rv-grid > div { min-width:0; min-height:0; }
+  .rv-img { width:100%; max-height:74vh; object-fit:contain; background:#000; border-radius:10px; }
+  .rv-kv { display:grid; grid-template-columns:auto 1fr; gap:3px 10px; font-size:13px; margin-top:6px; }
+  .rv-kv b { opacity:.65; font-weight:500; }
+  .rv-kv span { overflow-wrap:anywhere; }
+  .rv-ctl { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  .rv-ctl button { flex:1 1 45%; padding:9px 10px; font-size:14px; }
+  #rvLog { height:64vh; max-height:64vh; overflow:auto; margin:6px 0 0; font-size:11.5px; white-space:pre-wrap; word-break:break-all; }
+  @media (max-width:900px){ .rv-grid { grid-template-columns:1fr; } #rvLog { height:40vh; } .rv-img { max-height:50vh; } }
+  .gset-row .inh { opacity:1; font-size:14px; }
   button { border:0; border-radius:10px; padding:12px 16px; font-size:15px;
            font-weight:600; background:#3b82f6; color:#fff; cursor:pointer; }
   button.sec { background:#2a2f3a; }
@@ -255,6 +278,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <h2 style="margin:0"><button class="sec collapser" id="devToggle" aria-expanded="false" aria-controls="devSection">
       <span class="caret">▸</span> Devices <span class="hint" id="devSummary"></span></button></h2>
     <span>
+      <button class="sec" id="toggleAddVirt" title="Create iOS Simulators / Android Emulators the server boots for runs">+ Sim / Emu</button>
       <button class="sec" id="toggleAddDev" title="Pair / connect a device over WiFi">+ WiFi device</button>
       <button class="sec" id="scanDevices">↻ Scan</button>
     </span>
@@ -281,6 +305,32 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="meta" id="devOut" style="white-space:pre-wrap"></div>
   </div>
+  <div class="card" id="addVirtPanel" style="display:none">
+    <b>Add a simulator / emulator</b>
+    <div class="meta" style="margin-top:6px">They run headless on the Mac. Runs (Launch tab, Build to…, Install)
+      boot them when needed and shut them down at the end; only a few run at once, since each holds 1.5–3 GB of memory.
+      iOS Simulators need a <b>Simulator build</b> (Build to… a simulator makes one); emulators take the normal APK
+      (ARM64).</div>
+    <div class="row" style="margin-top:6px">
+      <div><label for="avPlat">Kind</label>
+        <select id="avPlat"><option value="ios">iOS Simulator</option><option value="android">Android Emulator</option></select></div>
+      <div><label for="avCount">How many</label>
+        <input id="avCount" type="number" min="1" max="8" value="1"></div>
+    </div>
+    <div id="avIos">
+      <label for="avRuntime">iOS version</label><select id="avRuntime"></select>
+      <label for="avType">Device</label><select id="avType"></select>
+    </div>
+    <div id="avAnd" style="display:none">
+      <label for="avImage">System image</label><select id="avImage"></select>
+      <label for="avProfile">Hardware</label><select id="avProfile"></select>
+    </div>
+    <label for="avName">Name <small class="hint">(several get numbered)</small></label>
+    <input id="avName" type="text" autocomplete="off" data-auto="1">
+    <div class="meta" id="avWhere"></div>
+    <div class="btn-row"><button id="avCreate">Create</button></div>
+    <div class="meta" id="avOut" style="white-space:pre-wrap"></div>
+  </div>
 
   <div class="logbar" style="margin-top:4px">
     <h2 style="margin:0"><button class="sec collapser" id="lpToggle" aria-expanded="false" aria-controls="lpSection">
@@ -295,6 +345,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="btn-row"><button id="lpSave">Save profiles</button></div>
     </div>
   </div>
+
+  <div class="logbar" id="groupBar" style="margin-top:8px; gap:8px; flex-wrap:wrap">
+    <select id="groupSel" aria-label="Group" style="flex:1; min-width:180px"></select>
+    <span style="display:flex; gap:6px">
+      <button class="sec" id="groupSettingsBtn" title="Settings every project of this group shares, and its devices">⚙ Group</button>
+      <button class="sec" id="groupBranchBtn" title="Add another branch of this repo as a project">+ Branch</button>
+    </span>
+  </div>
+  <div class="card" id="groupPanel" style="display:none"></div>
+  <div class="card" id="branchPanel" style="display:none"></div>
 
   <div class="tabs maintabs" id="mainTabs" role="tablist">
     <button id="mtBuilds" class="active" role="tab">🔨 Builds</button>
@@ -421,6 +481,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <label class="toggle"><input type="checkbox" id="lnInstall" checked> Install the build first <small class="hint">(replaces whatever is on the device — a newer version or a different signing key is uninstalled first, which wipes the app's data; untick: launch what's already on each device)</small></label>
         <label class="toggle"><input type="checkbox" id="lnCapture" checked> Capture each device's log <small class="hint">(logcat / iOS console, saved with the run)</small></label>
         <label class="toggle"><input type="checkbox" id="lnStopApps" checked> Stop the apps when the run ends</label>
+        <label class="toggle"><input type="checkbox" id="lnShutVirt" checked> Shut down the simulators / emulators it booted <small class="hint">(frees their memory; ones already running before the run are left on)</small></label>
       </details>
       <div class="btn-row">
         <button class="sec" id="lnSave">Save</button>
@@ -430,6 +491,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button class="full" id="lnGo">▶ Launch</button>
       <div class="meta" id="lnErr" style="color:#fca5a5; white-space:pre-wrap"></div>
     </div>
+
+    <div class="logbar" style="margin-top:14px" id="scrHead">
+      <h2 style="margin:0">📺 Screens <span class="hint" id="scrSummary"></span></h2>
+      <span style="display:flex; gap:6px; align-items:center">
+        <select id="scrEvery" aria-label="Refresh every" style="width:auto; padding:6px 8px">
+          <option value="2000">every 2 s</option><option value="4000" selected>every 4 s</option>
+          <option value="10000">every 10 s</option></select>
+        <button class="sec" id="scrToggle">Pause</button>
+      </span>
+    </div>
+    <div id="scrGrid" class="scr-grid"></div>
 
     <div class="logbar" style="margin-top:14px">
       <h2 style="margin:0">Runs</h2>
@@ -442,8 +514,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="proj-name" id="lnLogTitle" style="min-width:0; overflow:hidden; text-overflow:ellipsis"></div>
         <span style="flex:0 0 auto">
           <a class="sec" id="lnLogRaw" target="_blank" style="font-size:12px; color:#93c5fd; margin-right:8px">full log ↗</a>
+          <a id="lnLogDl" style="margin-right:6px"><button class="sec" style="padding:6px 10px" title="Download the whole log file">⤓</button></a>
           <button class="sec" id="lnLogClose" style="padding:6px 10px">✕</button>
         </span>
+      </div>
+      <div class="row" style="margin-top:6px; align-items:center">
+        <input type="text" id="lnLogShow" placeholder="show lines containing… (a|b)" autocomplete="off" style="flex:1">
+        <input type="text" id="lnLogHide" placeholder="hide lines containing… (RenderPass|Not inside)" autocomplete="off" style="flex:1">
+        <button class="sec" id="lnLogFilter" style="flex:0 0 auto">Filter</button>
+        <button class="sec" id="lnLogClear" style="flex:0 0 auto; display:none">✕ Live</button>
       </div>
       <div class="meta" id="lnLogState"></div>
       <pre id="lnLog"></pre>
@@ -516,6 +595,37 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="runView" style="display:none">
+  <div class="modal-box rv-box">
+    <div class="proj-head">
+      <b id="rvTitle">Device</b>
+      <button class="sec" id="rvClose" style="padding:6px 10px">✕</button>
+    </div>
+    <div class="rv-grid">
+      <div>
+        <img id="rvImg" class="rv-img" alt="">
+        <div class="meta" id="rvShotAge"></div>
+      </div>
+      <div>
+        <div class="meta" id="rvState"></div>
+        <div class="rv-kv" id="rvInfo"></div>
+        <div class="rv-ctl" id="rvCtl"></div>
+        <div class="meta" id="rvMsg" style="white-space:pre-wrap"></div>
+      </div>
+      <div style="display:flex; flex-direction:column">
+        <div class="row" style="align-items:center">
+          <input type="text" id="rvShow" placeholder="show… (a|b)" autocomplete="off" style="flex:1; padding:6px 8px">
+          <input type="text" id="rvHide" placeholder="hide… (RenderPass)" autocomplete="off" style="flex:1; padding:6px 8px">
+          <a id="rvLogDl" title="Download the whole log"><button class="sec" style="padding:6px 10px">⤓</button></a>
+          <button class="sec" id="rvLogFull" style="padding:6px 10px" title="Open in the run's log viewer (whole-file filters)">↗</button>
+        </div>
+        <div class="meta" id="rvLogState"></div>
+        <pre id="rvLog"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="devPanel" style="display:none">
   <div class="modal-box">
     <div class="proj-head">
@@ -547,6 +657,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="meta" id="dpPowerNote"></div>
     </div>
     <div class="meta" id="dpIosNote" style="display:none"></div>
+    <div id="dpVirt" style="display:none">
+      <div class="row" style="margin-top:8px; align-items:center">
+        <button class="sec" id="dvBoot" title="Boot it now (fails if every boot slot is taken)">▶ Boot</button>
+        <button class="sec" id="dvShut" title="Shut it down (frees its memory)">■ Shut down</button>
+        <button class="sec" id="dvShot" title="Screenshot of its screen (it runs headless)">📷 Screen</button>
+        <button class="sec" id="dvLive" title="Refresh the screenshot every 2 s while this panel is open">◉ Live</button>
+      </div>
+      <div class="row" style="margin-top:8px; align-items:center">
+        <button class="sec" id="dvErase" title="Factory reset: apps and data gone">Erase</button>
+        <button class="danger" id="dvDelete" title="Delete it and its data">Delete</button>
+      </div>
+      <div class="meta" id="dvNote"></div>
+      <div class="meta" id="dvErr" style="color:#fca5a5"></div>
+      <div class="row" id="dvDispRow" style="display:none; align-items:center; margin-top:6px">
+        <span class="meta" style="flex:0 0 auto; margin:0">Screen</span>
+        <select id="dvDisp" style="flex:1"></select>
+      </div>
+      <img id="dvImg" alt="screenshot" style="display:none; max-width:100%; max-height:60vh; margin-top:8px; border-radius:8px; border:1px solid #333">
+    </div>
     <div class="meta" id="dpPowerErr" style="color:#fca5a5"></div>
 
     <div class="dp-sec">Install</div>
@@ -557,6 +686,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <label for="diBuild">Build</label>
     <select id="diBuild"></select>
     <div class="meta" id="diBuildInfo"></div>
+    <button class="sec" id="diBuildSim" style="display:none; margin-top:6px"
+      title="Make a Simulator build of this project; when it's done it's installed and launched here">Build for Simulator &amp; install here</button>
     <div id="diLaunchWrap">
       <label>Launch</label>
       <div id="diLaunch"></div>
@@ -564,6 +695,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="meta" id="diErr" style="color:#fca5a5"></div>
     <div class="btn-row">
       <button id="diGo">Install</button>
+      <button class="sec" id="diLaunchOnly" title="Start the copy already installed on the device (no reinstall); boots a simulator / emulator first">▶ Launch</button>
     </div>
     </div>
   </div>
@@ -590,8 +722,11 @@ async function api(method, url, body) {
 // Projects target device KINDS (quest / android / iphone / ipad) and keep a
 // list of default device ids; Install / Build to… / logs pick per run.
 let DEVS = [];
-let KIND_LABEL = { quest:"Quest", android:"Android", iphone:"iPhone", ipad:"iPad" };
-let PLATFORM_KINDS = { ios:["iphone","ipad"], android:["quest","android"] };
+let KIND_LABEL = { quest:"Quest", android:"Android", iphone:"iPhone", ipad:"iPad",
+                   "ios-sim":"iOS Simulator", "android-emu":"Android Emulator" };
+let PLATFORM_KINDS = { ios:["iphone","ipad","ios-sim"], android:["quest","android","android-emu"] };
+const isVirt = d => d && (d.kind === "ios-sim" || d.kind === "android-emu");
+let VCAP = null;       // simulator / emulator boot slots (from /api/devices)
 let PROJS = [];
 let DEV_ERRORS = [];
 let DEVS_LOADED = false;
@@ -613,6 +748,10 @@ function defaultIds(p) {
   return [];
 }
 function devState(d) {
+  if (isVirt(d)) {
+    if (!d.online) return d.state || "unavailable";
+    return d.booted ? "running" : (d.state || "shut down");
+  }
   if (d.online) return `online · ${d.connection || "?"}`;
   if (d.state === "unauthorized") return "unauthorized — accept the debugging prompt on the device";
   if (d.last_seen) return `offline · seen ${ago(d.last_seen)}`;
@@ -625,41 +764,47 @@ function ago(t) {
   if (s < 86400) return Math.round(s/3600) + " h ago";
   return Math.round(s/86400) + " d ago";
 }
-const dotCls = d => d.online ? "dot on" : (d.state === "unauthorized" ? "dot warn" : "dot");
+const dotCls = d => isVirt(d) ? (d.booted ? "dot on" : d.online ? (/^(booting|waiting)/.test(d.state || "") ? "dot warn" : "dot") : "dot")
+  : d.online ? "dot on" : (d.state === "unauthorized" ? "dot warn" : "dot");
 
 async function loadDevices(refresh) {
   try {
     const r = await (await fetch("/api/devices" + (refresh ? "?refresh=1" : ""))).json();
     DEVS = r.devices || []; KIND_LABEL = r.kinds || KIND_LABEL;
     PLATFORM_KINDS = r.platform_kinds || PLATFORM_KINDS;
-    DEV_ERRORS = r.errors || []; DEVS_LOADED = true;
+    DEV_ERRORS = r.errors || []; DEVS_LOADED = true; VCAP = r.virtual || null;
     renderDevices(); renderAllChips();
+    if (typeof scrRender === "function") scrRender();
   } catch(e) { $("devices").innerHTML = `<div class="meta">Device scan failed: ${esc(e.message)}</div>`; }
 }
 function renderDevices() {
   if (!DEVS_LOADED) return;
-  const on = DEVS.filter(d => d.online).length;
+  const on = DEVS.filter(d => d.online && !isVirt(d)).length;
+  const virt = DEVS.filter(isVirt);
   $("devSummary").textContent = DEVS.length
-    ? `· ${DEVS.length} known · ${on} online` + (DEV_ERRORS.length ? " · ⚠" : "") : "· none yet";
+    ? `· ${DEVS.length - virt.length} known · ${on} online`
+      + (virt.length ? ` · ${virt.length} sim/emu (${VCAP ? VCAP.running : virt.filter(d => d.booted).length} running)` : "")
+      + (DEV_ERRORS.length ? " · ⚠" : "") : "· none yet";
   const wrap = $("devices"); wrap.innerHTML = "";
   if (!DEVS.length) {
     wrap.innerHTML = `<div class="meta" style="padding:8px 0">No devices yet. Plug one in over USB
       (Quest: Developer Mode on, accept “Allow USB debugging”), or add one over WiFi.</div>`;
   }
-  for (const d of DEVS) {
+  for (const d of sortByGroup(DEVS)) {
     const row = document.createElement("div"); row.className = "dev click";
-    row.title = "Device panel: install, wake, stay awake";
+    row.title = isVirt(d) ? "Simulator / emulator: boot, shut down, install, screenshot"
+                          : "Device panel: install, wake, stay awake";
     const users = PROJS.filter(p => defaultIds(p).includes(d.id)).map(p => p.name);
     row.innerHTML = `
       <span class="${dotCls(d)}"></span>
       <div class="grow">
-        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span>${holdBadge(d)}</div>
+        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span>${holdBadge(d)}${groupBadges(d)}</div>
         <div class="meta">${esc(devState(d))}${d.model && d.model !== d.name ? " · " + esc(d.model) : ""}
           · <span title="device id">${esc(d.id)}</span></div>
         ${users.length ? `<div class="meta">default for: ${users.map(esc).join(", ")}</div>` : ""}
       </div>
       <button class="sec" data-a="ren" title="Rename">✎</button>
-      <button class="sec" data-a="forget" title="Forget">✕</button>`;
+      ${isVirt(d) && d.state !== "not seen" ? "" : '<button class="sec" data-a="forget" title="Forget">✕</button>'}`;
     // The row opens the device panel; its own buttons keep their actions.
     row.onclick = (e) => { if (!e.target.closest("button")) openDevicePanel(d.id); };
     row.querySelector('[data-a="ren"]').onclick = async () => {
@@ -667,12 +812,21 @@ function renderDevices() {
       try { await api("PATCH", `/api/devices/${encodeURIComponent(d.id)}`, { name:n }); loadDevices(); }
       catch(e){ alert("Rename failed: " + e.message); }
     };
-    row.querySelector('[data-a="forget"]').onclick = async () => {
+    const fb = row.querySelector('[data-a="forget"]');
+    if (fb) fb.onclick = async () => {
       if (!confirm(`Forget ${d.name}? It's removed from project defaults; it reappears if scanned again.`)) return;
       try { await api("DELETE", `/api/devices/${encodeURIComponent(d.id)}`); await loadProjects(); loadDevices(); }
       catch(e){ alert("Forget failed: " + e.message); }
     };
     wrap.appendChild(row);
+  }
+  if (VCAP && virt.length) {
+    const m = document.createElement("div"); m.className = "meta";
+    m.textContent = `Simulators / emulators: ${VCAP.running} of ${VCAP.limit} boot slots in use`
+      + (VCAP.build_running && VCAP.limit < VCAP.max_running ? ` (${VCAP.max_running} when no build runs)` : "")
+      + (VCAP.mem_available != null ? ` · ${(VCAP.mem_available / 1e9).toFixed(1)} GB memory free` : "")
+      + ". Runs boot them when needed and shut them down at the end.";
+    wrap.appendChild(m);
   }
   for (const e of DEV_ERRORS) {
     const m = document.createElement("div"); m.className = "meta"; m.style.color = "#fbbf24";
@@ -686,6 +840,116 @@ $("scanDevices").onclick = async () => {
 };
 $("toggleAddDev").onclick = () => {
   const p = $("addDevPanel"); p.style.display = p.style.display === "none" ? "block" : "none";
+  $("addVirtPanel").style.display = "none";
+};
+// ---- + Simulator / Emulator ------------------------------------------------ //
+let VOPTS = null;
+const vkey = v => String(v || "").split(".").filter(x => /^\d+$/.test(x)).map(Number);
+// Compare dotted versions numerically: <0, 0, >0.
+function vcmp(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const d = (a[i] || 0) - (b[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+$("toggleAddVirt").onclick = async () => {
+  const p = $("addVirtPanel"); const open = p.style.display === "none";
+  p.style.display = open ? "block" : "none"; $("addDevPanel").style.display = "none";
+  if (open) { setDevOpen(true); await loadVirtOptions(); }
+};
+async function loadVirtOptions() {
+  $("avOut").textContent = "Loading…";
+  try { VOPTS = (await (await fetch("/api/virtual")).json()).options; $("avOut").textContent = ""; }
+  catch(e) { $("avOut").textContent = "Couldn't load options: " + e.message; return; }
+  avRender();
+}
+function avRender() {
+  if (!VOPTS) return;
+  const ios = $("avPlat").value === "ios", o = ios ? VOPTS.ios : VOPTS.android;
+  $("avIos").style.display = ios ? "block" : "none";
+  $("avAnd").style.display = ios ? "none" : "block";
+  if (ios) {
+    const rts = o.runtimes || [];
+    // Each runtime build with how many models it runs: a device-specific
+    // build (new hardware) says so instead of looking like the general one.
+    const nameOf = id => ((o.device_types || []).find(t => t.id === id) || {}).name || id.split(".").pop();
+    const rtLabel = r => {
+      const n = (r.device_types || []).length;
+      const what = !n ? "" : n <= 2 ? ` — only ${r.device_types.map(nameOf).join(", ")}` : ` — ${n} models`;
+      return `${r.name} (${r.build})${what}`;
+    };
+    // value = "<identifier>|<build>": two builds of one iOS version share
+    // the identifier, so it alone can't tell them apart.
+    const prevKey = $("avRuntime").value;
+    $("avRuntime").innerHTML = rts.length ? rts.map(r => `<option value="${esc(r.id + "|" + r.build)}">${esc(rtLabel(r))}</option>`).join("")
+      : "<option value=''>No iOS runtime installed (Xcode → Settings → Components)</option>";
+    if (prevKey && [...$("avRuntime").options].some(o => o.value === prevKey)) $("avRuntime").value = prevKey;
+    const rt = rts.find(r => r.id + "|" + r.build === $("avRuntime").value) || rts[0];
+    // Models this iOS version runs (Xcode's min / max OS per model), lightest
+    // first; labelled with screen size, which drives most of a simulator's
+    // memory and GPU load.
+    const ver = vkey(rt ? rt.version : "");
+    const runs = t => (!t.min_os || vcmp(vkey(t.min_os), ver) <= 0) && (!t.max_os || vcmp(ver, vkey(t.max_os)) <= 0);
+    // The runtime's own list of models is the authority; Xcode's per-model OS
+    // range is the fallback when a runtime doesn't list any.
+    const sup = new Set((rt && rt.device_types) || []);
+    let types = (o.device_types || []).filter(t => sup.size ? sup.has(t.id) : (!rt || !ver.length || runs(t)));
+    if (!types.length) types = o.device_types || [];
+    // If every model reports the same size, it isn't their screen (some other
+    // value got read): fall back to the by-name weights.
+    const sizes = new Set((o.device_types || []).filter(t => t.width).map(t => t.width + "x" + t.height));
+    const sizesOk = !((o.device_types || []).length > 4 && sizes.size === 1);
+    const px = t => sizesOk ? (t.width || 0) * (t.height || 0) : 0;
+    const W = { light: 1, medium: 2, heavy: 3 };
+    const weight = t => px(t) || W[/\bSE\b|mini/i.test(t.name) ? "light" : /Max|Plus|Duo|Fold|iPad/i.test(t.name) ? "heavy" : "medium"] * 1e6;
+    types = [...types].sort((a, b) => (a.family === b.family ? 0 : a.family === "iPhone" ? -1 : 1)
+                                      || weight(a) - weight(b));
+    const prev = $("avType").value;
+    // Weight from the screen size; without one, a guess from the name.
+    const guess = n => /\bSE\b|mini/i.test(n) ? "light" : /Max|Plus|Duo|Fold|iPad/i.test(n) ? "heavy" : "medium";
+    const tier = t => !px(t) ? guess(t.name) : px(t) <= 1.2e6 ? "light" : px(t) <= 3.2e6 ? "medium" : "heavy";
+    const label = t => t.name + (px(t) ? ` — ${t.width}×${t.height} · ${tier(t)}` : ` — ${tier(t)} (by name)`);
+    $("avType").innerHTML = types.map(t => `<option value="${esc(t.id)}" data-name="${esc(t.name)}">${esc(label(t))}</option>`).join("");
+    if (types.some(t => t.id === prev)) $("avType").value = prev;
+    else { const ph = types.find(t => t.family === "iPhone"); if (ph) $("avType").value = ph.id; }
+    if (!$("avName").value || $("avName").dataset.auto === "1") {
+      $("avName").value = (($("avType").selectedOptions[0] || {}).dataset || {}).name || ""; $("avName").dataset.auto = "1";
+    }
+    $("avWhere").textContent = (sup.size && sup.size <= 2
+        ? `This iOS ${rt.version} build only runs ${[...sup].map(nameOf).join(", ")} — for other iPhones install the general `
+          + `iOS runtime (Xcode → Settings → Components, or: xcodebuild -downloadPlatform iOS). ` : "")
+      + `Stored in ${o.device_set} (separate from Xcode's own simulators).`;
+  } else {
+    $("avImage").innerHTML = (o.images || []).length ? o.images.map(i => `<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")
+      : "<option value=''>No system image — run dev/setup-android-emulator.sh</option>";
+    $("avProfile").innerHTML = (o.profiles || []).map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+    if (!$("avName").value || $("avName").dataset.auto === "1") {
+      $("avName").value = (($("avProfile").selectedOptions[0] || {}).text || "Emulator").replace(/\s+/g, "_"); $("avName").dataset.auto = "1";
+    }
+    $("avWhere").textContent = !o.available ? "The Android emulator isn't installed: run dev/setup-android-emulator.sh on the Mac, then restart the server."
+      : !o.can_create ? "SDK command-line tools missing (avdmanager) — rerun dev/setup-android-emulator.sh."
+      : `Stored in ${o.avd_home}.`;
+  }
+}
+$("avPlat").onchange = () => { $("avName").dataset.auto = "1"; $("avName").value = ""; avRender(); };
+$("avRuntime").onchange = avRender;
+$("avType").onchange = () => { if ($("avName").dataset.auto === "1") $("avName").value = $("avType").selectedOptions[0].dataset.name; };
+$("avProfile").onchange = () => { if ($("avName").dataset.auto === "1") $("avName").value = $("avProfile").selectedOptions[0].text.replace(/\s+/g, "_"); };
+$("avName").oninput = () => { $("avName").dataset.auto = "0"; };
+$("avCreate").onclick = async () => {
+  const ios = $("avPlat").value === "ios";
+  const body = ios ? { platform: "ios", name: $("avName").value.trim(), device_type: $("avType").value, runtime: $("avRuntime").value.split("|")[0] }
+                   : { platform: "android", name: $("avName").value.trim(), image: $("avImage").value, profile: $("avProfile").value };
+  body.count = parseInt($("avCount").value) || 1;
+  $("avCreate").disabled = true; $("avOut").textContent = "Creating…";
+  try {
+    const r = await api("POST", "/api/virtual", body);
+    $("avOut").textContent = `✓ Created ${r.created.length}.` + (r.errors.length ? " " + r.errors.join("; ") : "")
+      + " Allow its kind in a project's settings to target it.";
+    loadDevices();
+  } catch(e) { $("avOut").textContent = "✕ " + e.message; }
+  finally { $("avCreate").disabled = false; }
 };
 // Devices list is collapsible (it gets tall with a few headsets); the choice is
 // remembered on this device. Collapsed by default — the header shows the counts.
@@ -713,12 +977,13 @@ $("devConnect").onclick = () => devWifi("connect");
 // ---- device picker (Install / Build to… / logs) -------------------------- //
 // Resolves to an array of device ids, or null if cancelled. multi=false is a
 // single choice (logs) and auto-picks when exactly one device is online.
-function pickDevices(p, { title, go, multi = true, launch = false }) {
+function pickDevices(p, { title, go, multi = true, launch = false, only = null, hint = "" }) {
   // launch=true (Android Install / Build to…): each checked target also picks
   // what it launches with; resolves to { ids, launches: [{target, profile, args}] }
   // instead of the bare id array. One entry per target today; the same plan
   // shape is meant to hold simulators / local processes (several per kind) later.
   const withLaunch = launch && (p.platform || "ios") === "android";
+  // only: keep just the devices this run can use (e.g. a Simulator build → simulators).
   const plan = new Map();   // target id -> { choice: ""|name|CUSTOM, args }
   const planFor = (id) => {
     if (!plan.has(id)) plan.set(id, defaultLaunchEntry(p, id));
@@ -730,10 +995,11 @@ function pickDevices(p, { title, go, multi = true, launch = false }) {
       $("pickList").innerHTML = '<div class="meta">Scanning…</div>';
       try {
         const r = await (await fetch(`/api/projects/${p.id}/devices${refresh ? "?refresh=1" : ""}`)).json();
-        list = r.devices || []; incompatible = r.incompatible_count || 0;
+        list = sortByGroup(r.devices || []); incompatible = r.incompatible_count || 0;
+        if (only) { const n = list.length; list = list.filter(only); incompatible += n - list.length; }
         $("pickSub").textContent = `${p.name} deploys to `
           + (r.allowed_kinds || []).map(k => KIND_LABEL[k] || k).join(" / ")
-          + (incompatible ? ` · ${incompatible} other device(s) hidden` : "");
+          + (incompatible ? ` · ${incompatible} other device(s) hidden` : "") + (hint ? " · " + hint : "");
       } catch(e) { list = []; $("pickSub").textContent = "Scan failed: " + e.message; }
     };
     await fetchList(false);
@@ -741,7 +1007,12 @@ function pickDevices(p, { title, go, multi = true, launch = false }) {
       const on = list.filter(d => d.online);
       if (on.length === 1) { resolve([on[0].id]); return; }
     }
+    // iOS: simulators and devices need different builds, so a pick is one or the other.
+    const iosMix = (p.platform || "ios") === "ios" && multi;
     const checked = new Set(list.filter(d => d.online && d.default).map(d => d.id));
+    if ((p.platform || "ios") === "ios" && [...checked].some(id => (list.find(x => x.id === id) || {}).kind === "ios-sim")
+        && [...checked].some(id => (list.find(x => x.id === id) || {}).kind !== "ios-sim"))
+      for (const d of list) if (d.kind === "ios-sim") checked.delete(d.id);   // mixed defaults: devices first
     if (!checked.size && multi) {            // nothing defaulted: preselect if only one online
       const on = list.filter(d => d.online); if (on.length === 1) checked.add(on[0].id);
     }
@@ -754,15 +1025,18 @@ function pickDevices(p, { title, go, multi = true, launch = false }) {
           <input type="${multi ? "checkbox" : "radio"}" name="pickdev" ${checked.has(d.id) ? "checked" : ""} ${d.online ? "" : "disabled"}>
           <span class="${dotCls(d)}"></span>
           <div class="grow" style="flex:1"><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label)}</span>
-            ${d.default ? '<span class="badge ok">default</span>' : ""}
+            ${d.default ? '<span class="badge ok">default</span>' : ""}${groupBadges(d)}
             <div class="meta">${esc(devState(d))}</div></div>`;
         const inp = row.querySelector("input");
         // Launch controls sit OUTSIDE the <label> so clicking them never toggles the device.
         const lrow = withLaunch && d.online ? launchRow(planFor(d.id)) : null;   // display set by sync()
         inp.onchange = () => {
           if (!multi) checked.clear();
+          if (iosMix && inp.checked)      // drop the other kind (sim vs device)
+            for (const id of [...checked]) { const o = list.find(x => x.id === id);
+              if (o && (o.kind === "ios-sim") !== (d.kind === "ios-sim")) checked.delete(id); }
           inp.checked ? checked.add(d.id) : checked.delete(d.id);
-          update();
+          if (iosMix) render(); else update();
         };
         wrap.appendChild(row);
         if (lrow) {
@@ -932,10 +1206,13 @@ function launchLabel(b) {
   return ` · <span title="${esc(title)}">▶ ${esc(text)}</span>`;
 }
 
-async function installTo(projectId, buildId, btn) {
+async function installTo(projectId, buildId, btn, sim) {
   const p = PROJS.find(x => x.id === projectId);
   if (!p) { alert("Project no longer exists"); return; }
-  const pick = await pickDevices(p, { title: "Install to…", go: "Install", launch: true });
+  const ios = (p.platform || "ios") === "ios";
+  const pick = await pickDevices(p, { title: "Install to…", go: "Install", launch: true,
+    only: ios ? (d => (d.kind === "ios-sim") === !!sim) : null,
+    hint: ios ? (sim ? "Simulator build: simulators only" : "device build: simulators need a Simulator build") : "" });
   const ids = pick && (Array.isArray(pick) ? pick : pick.ids);
   if (!ids || !ids.length) return;
   const body = Array.isArray(pick) ? { devices: ids } : { devices: ids, launches: pick.launches };
@@ -955,6 +1232,11 @@ function defaultLaunchEntry(p, id) {
 }
 // A launchRow entry as a launch-plan entry for the install / build API.
 // keep_awake_minutes is always sent: the row shows it and may override the profile's.
+// The same choice as a launch-plan entry's fields.
+function launchPayloadEntry(e) {
+  return e.choice === LP_CUSTOM ? { profile: "", args: e.args, keep_awake_minutes: e.awake }
+                                : { profile: e.choice, args: "", keep_awake_minutes: e.awake };
+}
 function launchPayload(id, e) {
   return e.choice === LP_CUSTOM ? { target: id, profile: "", args: e.args, keep_awake_minutes: e.awake }
                                 : { target: id, profile: e.choice, args: "", keep_awake_minutes: e.awake };
@@ -967,6 +1249,7 @@ function launchPayload(id, e) {
 // same API as the build list's 📲 Install.
 const devInstallProjects = (d) => PROJS.filter(p => !p.onboard_state && compatible(p, d));
 function devInstallBlocker(d) {
+  if (isVirt(d) && !d.online) return d.state || "Not available.";
   if (!d.online) return d.state === "unauthorized"
     ? "Accept the USB debugging prompt on the device first." : "The device is offline — it can be installed to once it's seen again.";
   if (!devInstallProjects(d).length) return `No project deploys to ${d.kind_label || d.kind} — allow that device kind in a project's settings.`;
@@ -975,7 +1258,7 @@ function devInstallBlocker(d) {
 const isInstallable = (b) => b.has_artifact && !["install", "distribute"].includes(b.source);
 const isAab = (b) => /\.aab$/i.test(b.artifact || "");
 function buildOptionText(b) {
-  const bits = [b.version_label || "build", b.commit_short, b.created_iso].filter(Boolean);
+  const bits = [b.version_label || "build", b.commit_short, b.created_iso, b.sim ? "Simulator" : ""].filter(Boolean);
   return bits.join(" · ") + (b.label ? ` · 🏷 ${b.label}` : "") + (isAab(b) ? " (AAB — can't sideload)" : "");
 }
 
@@ -1004,6 +1287,7 @@ function liveText(lv) {
 
 const DP = { id: null, seq: 0, timer: null, live: null };
 function closeDevicePanel() {
+  if (typeof dvLiveStop === "function") dvLiveStop();
   $("devPanel").style.display = "none";
   DP.id = null; DP.seq++; clearInterval(DP.timer); DP.timer = null;
 }
@@ -1012,12 +1296,28 @@ $("devPanel").onclick = (e) => { if (e.target === $("devPanel")) closeDevicePane
 
 // Header, live status and power controls from the latest device record.
 function renderPanelHead(d) {
-  const android = d.platform === "android";
+  const virt = isVirt(d);
+  const android = d.platform === "android" && !virt;
   $("dpTitle").textContent = d.name;
   $("dpSub").textContent = `${d.kind_label || d.kind}${d.model && d.model !== d.name ? " · " + d.model : ""} · ${devState(d)}`;
   $("dpLive").textContent = d.online && android ? (liveText(DP.live) || "") : "";
   $("dpPower").style.display = android ? "block" : "none";
-  $("dpIosNote").style.display = android ? "none" : "block";
+  $("dpVirt").style.display = virt ? "block" : "none";
+  $("dpIosNote").style.display = android || virt ? "none" : "block";
+  if (virt) {
+    const busy = d.state === "booting" || d.state === "shutting down";
+    $("dvBoot").disabled = !d.online || d.booted || busy;
+    $("dvShut").disabled = !d.booted && !busy;
+    $("dvShot").disabled = !d.booted;
+    $("dvLive").disabled = !d.booted;
+    if (!d.booted && DP.liveShot) dvLiveStop();
+    $("dvErase").disabled = $("dvDelete").disabled = busy;
+    $("dvNote").textContent = (d.os_version ? `${d.kind === "ios-sim" ? "iOS" : ""} ${d.os_version} · ` : "")
+      + (VCAP ? `${VCAP.running}/${VCAP.limit} boot slots in use` : "")
+      + (d.kind === "ios-sim" ? " · installs need a Simulator build" : "")
+      + " · runs headless: no window on the Mac — use Screen / Live to see it";
+    return;
+  }
   $("dpIosNote").innerHTML = android ? "" : `iOS can't be woken, unlocked or held awake from the Mac — there's no
     devicectl / adb equivalent, and a passcode can only be entered on the device. For a device that lives on a
     cable: no passcode (or one it never asks for), and Settings → Display &amp; Brightness → Auto-Lock → Never
@@ -1075,11 +1375,87 @@ function openDevicePanel(id) {
   renderPanelHead(d);
   setupInstall(d);
   $("devPanel").style.display = "flex";
-  if (d.platform === "android") {
+  $("dvImg").style.display = "none"; $("dvImg").removeAttribute("src"); $("dvErr").textContent = "";
+  $("dvDispRow").style.display = "none"; $("dvDisp").innerHTML = ""; DP.disp = "";
+  if (isVirt(d)) {
+    DP.timer = setInterval(async () => { if (DP.id === id) { await loadDevices(); const x = devById(id); if (x) renderPanelHead(x); } }, 8000);
+  } else if (d.platform === "android") {
     refreshPanel();
     DP.timer = setInterval(refreshPanel, 10000);   // live screen state + hold countdown
   }
 }
+async function virtAction(action, label, force) {
+  const id = DP.id; const d = devById(id); if (!d) return;
+  if (action === "erase" && !force && !confirm(`Erase ${d.name}? Its apps and data are wiped.`)) return;
+  const btns = ["dvBoot", "dvShut", "dvErase", "dvDelete"].map($);
+  btns.forEach(b => b.disabled = true);
+  $("dvErr").textContent = ""; $("dvNote").textContent = label + "…";
+  if (action !== "boot") dvLiveStop();
+  try {
+    const r = await api("POST", `/api/devices/${encodeURIComponent(id)}/virtual`, { action, force: !!force });
+    $("dvNote").textContent = "✓ " + r.message;
+    if (action !== "boot") { $("dvImg").style.display = "none"; }
+  } catch(e) {
+    // Held by a launch run: offer to end the run's hold and go ahead.
+    if (!force && /launch run/.test(e.message)
+        && confirm(`${d.name} is ${e.message.replace(/^in use by /, "in use by ")}.\n\nStop the app there and ${action === "erase" ? "erase" : "shut down"} anyway?`)) {
+      return virtAction(action, label, true);
+    }
+    $("dvErr").textContent = `${label} failed: ${e.message}`;
+  }
+  await loadDevices();
+  if (DP.id === id) { const x = devById(id); if (x) renderPanelHead(x); btns.forEach(b => { if (b.id === "dvErase" || b.id === "dvDelete") b.disabled = false; }); }
+}
+$("dvBoot").onclick = () => virtAction("boot", "Booting");
+$("dvShut").onclick = () => virtAction("shutdown", "Shutting down");
+$("dvErase").onclick = () => virtAction("erase", "Erasing");
+$("dvDelete").onclick = async () => {
+  const d = devById(DP.id); if (!d) return;
+  if (!confirm(`Delete ${d.name} and all its data? It's also removed from project targets and launch plans.`)) return;
+  try { await api("DELETE", `/api/virtual/${encodeURIComponent(d.id)}`); closeDevicePanel(); await loadProjects(); loadDevices(); }
+  catch(e) { $("dvErr").textContent = "Delete failed: " + e.message; }
+};
+async function dvShotOnce() {
+  const id = DP.id; if (!id) return false;
+  try {
+    const want = DP.disp || "";
+    const r = await fetch(`/api/devices/${encodeURIComponent(id)}/screenshot?t=${Date.now()}`
+                          + (want ? `&display=${encodeURIComponent(want)}` : ""));
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
+    // Several screens (foldables): offer a choice, keep the one shot.
+    let disps = []; try { disps = JSON.parse(r.headers.get("X-Displays") || "[]"); } catch(e) {}
+    if (disps.length > 1 && DP.id === id) {
+      const shot = r.headers.get("X-Display") || want;
+      if ($("dvDisp").options.length !== disps.length)
+        $("dvDisp").innerHTML = disps.map(([i, l]) => `<option value="${esc(i)}">${esc(l || "display " + i)}</option>`).join("");
+      // Show what was shot only until someone picks a screen: a Live refresh
+      // already in flight must not undo the pick.
+      if (!DP.disp) $("dvDisp").value = shot;
+      $("dvDispRow").style.display = "flex";
+    }
+    const url = URL.createObjectURL(await r.blob());
+    if (DP.id !== id) return false;
+    const old = $("dvImg").src;
+    $("dvImg").src = url; $("dvImg").style.display = "block";
+    if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
+    $("dvErr").textContent = "";
+    return true;
+  } catch(e) { $("dvErr").textContent = "Screenshot failed: " + e.message; return false; }
+}
+$("dvShot").onclick = () => dvShotOnce();
+$("dvDisp").onchange = () => { DP.disp = $("dvDisp").value; if (!DP.liveShot) dvShotOnce(); };
+// Live: a screenshot every 2 s (each waits for the last), until toggled off,
+// the panel closes, or a screenshot fails.
+function dvLiveStop() { DP.liveShot = false; $("dvLive").textContent = "◉ Live"; }
+$("dvLive").onclick = async () => {
+  if (DP.liveShot) { dvLiveStop(); return; }
+  DP.liveShot = true; $("dvLive").textContent = "■ Stop live";
+  const id = DP.id;
+  while (DP.liveShot && DP.id === id) {
+    if (!await dvShotOnce()) { dvLiveStop(); break; }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+};
 
 function setupInstall(d) {
   const why = devInstallBlocker(d);
@@ -1127,16 +1503,32 @@ function setupInstall(d) {
     let list = [];
     try {
       const r = await (await fetch(`/api/builds?project_id=${encodeURIComponent(proj.id)}&state=success&limit=200`)).json();
-      list = (r.builds || []).filter(isInstallable);
+      list = (r.builds || []).filter(isInstallable)
+        .filter(b => d.platform !== "ios" || !!b.sim === (d.kind === "ios-sim"));
     } catch(e) { $("diErr").textContent = "Couldn't load builds: " + e.message; }
     if (my !== seq || panelSeq !== DP.seq) return;
     builds = list;
     const first = builds.find(b => !isAab(b)) || builds[0];
     $("diBuild").innerHTML = builds.length
       ? builds.map(b => `<option value="${esc(b.id)}" ${b === first ? "selected" : ""} ${isAab(b) ? "disabled" : ""}>${esc(buildOptionText(b))}</option>`).join("")
-      : "<option value=''>No successful builds with an artifact — build this project first</option>";
+      : (d.kind === "ios-sim" ? "<option value=''>No Simulator builds yet — use Build to… and pick a simulator</option>"
+         : "<option value=''>No successful builds with an artifact — build this project first</option>");
     $("diBuild").disabled = !builds.length;
+    // A simulator with no Simulator build yet: make one from here.
+    $("diBuildSim").style.display = d.kind === "ios-sim" ? "block" : "none";
+    $("diBuildSim").textContent = builds.length ? "New Simulator build & install here" : "Build for Simulator & install here";
     update();
+  };
+  $("diBuildSim").onclick = async () => {
+    $("diBuildSim").disabled = true; $("diErr").textContent = ""; $("diErr").style.color = "#fca5a5";
+    try {
+      await api("POST", `/build/${proj.id}`, { devices: [d.id] });
+      $("diErr").style.color = "#86efac";
+      $("diErr").textContent = `✓ Simulator build of ${proj.name} queued. When it finishes, ${d.name} boots and the build is `
+        + "installed and launched (Launch tab). It's also listed here for later installs.";
+      refreshStatus();
+    } catch(e) { $("diErr").textContent = "Build failed to start: " + e.message; }
+    finally { $("diBuildSim").disabled = false; }
   };
 
   $("diProject").onchange = () => {
@@ -1145,6 +1537,22 @@ function setupInstall(d) {
     drawLaunch(); loadBuilds();
   };
   $("diBuild").onchange = update;
+  // Launch what's installed: a launch run with install off, so the device's
+  // log is captured and the run's Stop / timeout apply as usual.
+  $("diLaunchOnly").onclick = async () => {
+    const plan = { name: `${proj.name} · launch on ${d.name}`, timeout_minutes: 60, install: false,
+                   capture_logs: true, stop_apps: true,
+                   entries: [{ device: d.id, project_id: proj.id, build: "",
+                               ...(withLaunch && entry ? launchPayloadEntry(entry) : {}) }] };
+    $("diLaunchOnly").disabled = true; $("diErr").textContent = ""; $("diErr").style.color = "#fca5a5";
+    try {
+      await api("POST", "/api/launch-runs", { plan });
+      $("diErr").style.color = "#86efac";
+      $("diErr").textContent = `✓ Launching ${proj.name} on ${d.name}${isVirt(d) && !d.booted ? " (booting it first)" : ""} — the run is on the Launch tab.`;
+      if (typeof lnLoadRuns === "function") lnLoadRuns();
+    } catch(e) { $("diErr").textContent = "Launch failed: " + e.message; }
+    finally { $("diLaunchOnly").disabled = false; }
+  };
   $("diGo").onclick = async () => {
     const b = picked(); if (!b) return;
     const body = { devices: [d.id] };
@@ -1155,7 +1563,8 @@ function setupInstall(d) {
       await api("POST", `/build/${proj.id}/install/${b.id}`, body);
       try { localStorage.setItem(lastKey, proj.id); } catch(e) {}
       $("diErr").style.color = "#86efac";
-      $("diErr").textContent = `✓ Install queued — ${proj.name} ${b.version_label || ""} → ${d.name}. Progress is in the build list.`;
+      $("diErr").textContent = `✓ Install queued — ${proj.name} ${b.version_label || ""} → ${d.name}. `
+        + (isVirt(d) ? "It boots if needed; progress is on the Launch tab." : "Progress is in the build list.");
       refreshStatus();
     } catch(e) { $("diErr").textContent = "Install failed: " + e.message; }
     finally { $("diGo").textContent = "Install"; update(); }
@@ -1189,10 +1598,360 @@ async function loadProjects() {
   PROJS = projs;
   const wrap = $("projects"); wrap.innerHTML = "";
   if (!projs.length) { wrap.innerHTML = '<div class="card meta">No projects yet. Onboard one below.</div>'; return; }
-  for (const p of projs) wrap.appendChild(p.onboard_state ? onboardingCard(p) : projectCard(p));
+  const shown = projs.filter(inCurGroup);
+  if (!shown.length) wrap.innerHTML = `<div class="card meta">No projects in this group yet — + Branch adds one.</div>`;
+  for (const p of shown) wrap.appendChild(p.onboard_state ? onboardingCard(p) : projectCard(p));
+  renderGroupBar();
   renderDevices();   // refresh the "default for" lines
   fillProjectFilter();
   scheduleOnboardPoll();
+}
+
+// ---- groups (one per repo) ------------------------------------------------ //
+// Projects of one repo share settings (a field "from group" takes the group's
+// value) and a device list (badged + sorted first in lists and pickers). The
+// group picker narrows projects, builds, launch plans and runs to one group.
+let GROUPS = [], INHERITABLE = [];
+let CUR_GROUP = (() => { try { return localStorage.getItem("ubs_group") || ""; } catch(e) { return ""; } })();
+const groupById = id => GROUPS.find(g => g.id === id);
+const curGroup = () => groupById(CUR_GROUP);
+const inCurGroup = p => !CUR_GROUP || p.group === CUR_GROUP;
+function entriesInGroup(entries) {
+  if (!CUR_GROUP || !(entries || []).length) return true;
+  return entries.some(e => { const p = PROJS.find(x => x.id === e.project_id); return p && p.group === CUR_GROUP; });
+}
+// A group's devices: its list plus its projects' default targets.
+function groupDeviceSet(g) {
+  const s = new Set(g.devices || []);
+  for (const p of PROJS) if (p.group === g.id) for (const id of defaultIds(p)) s.add(id);
+  return s;
+}
+function groupBadges(d) {
+  const gs = CUR_GROUP ? [curGroup()].filter(Boolean) : GROUPS;
+  return gs.filter(g => groupDeviceSet(g).has(d.id))
+    .map(g => ` <span class="badge ok" title="In ${esc(g.name)}'s devices">★ ${esc(g.name)}</span>`).join("");
+}
+function sortByGroup(list) {
+  const g = curGroup(); if (!g) return list;
+  const s = groupDeviceSet(g);
+  return [...list].sort((a, b) => (s.has(b.id) ? 1 : 0) - (s.has(a.id) ? 1 : 0));
+}
+async function loadGroups() {
+  try {
+    const r = await (await fetch("/api/groups")).json();
+    GROUPS = r.groups || []; INHERITABLE = r.inheritable || [];
+  } catch(e) { GROUPS = []; }
+  if (CUR_GROUP && !curGroup()) CUR_GROUP = "";
+  renderGroupBar();
+}
+function renderGroupBar() {
+  const sel = $("groupSel");
+  const count = id => PROJS.filter(p => p.group === id).length;
+  sel.innerHTML = `<option value="">All groups (${PROJS.length} projects)</option>`
+    + GROUPS.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${count(g.id)})</option>`).join("");
+  sel.value = CUR_GROUP;
+  $("groupBar").style.display = GROUPS.length ? "flex" : "none";
+  $("groupSettingsBtn").disabled = $("groupBranchBtn").disabled = !curGroup();
+}
+$("groupSel").onchange = () => {
+  CUR_GROUP = $("groupSel").value;
+  try { localStorage.setItem("ubs_group", CUR_GROUP); } catch(e) {}
+  $("groupPanel").style.display = $("branchPanel").style.display = "none";
+  loadProjects(); fillProjectFilter(); loadAllBuilds(true); renderDevices();
+  if (typeof lnRenderPlans === "function") { lnRenderPlans(); lnLoadRuns(); }
+};
+
+// Pre-build steps editor (project settings and group settings). lock(on, s)
+// shows s read-only (a project using the group's steps).
+function stepsEditor(wrap, initial, addBtn) {
+  let steps = JSON.parse(JSON.stringify(initial || [])), locked = false;
+  const render = () => {
+    wrap.innerHTML = "";
+    wrap.classList.toggle("inherited", locked);
+    wrap.style.pointerEvents = locked ? "none" : "";
+    if (addBtn) addBtn.disabled = locked;
+    if (!steps.length) { wrap.innerHTML = '<div class="meta">No pre-build steps.</div>'; return; }
+    steps.forEach((s, idx) => {
+      const row = document.createElement("div");
+      row.className = "card"; row.style.padding = "8px"; row.style.margin = "6px 0";
+      row.innerHTML = `
+        <div class="row">
+          <input type="text" placeholder="name" value="${esc(s.name)}" data-k="name" style="flex:2">
+          <select data-k="type" style="flex:0 0 130px">
+            <option value="executeMethod" ${s.type==="executeMethod"?"selected":""}>executeMethod</option>
+            <option value="shell" ${s.type==="shell"?"selected":""}>shell</option>
+          </select>
+        </div>
+        <input type="text" placeholder="${s.type==='shell'?'shell command':'Namespace.Class.Method'}" value="${esc(s.value)}" data-k="value" style="margin-top:4px">
+        <div class="logbar">
+          <label style="margin:0"><input type="checkbox" data-k="enabled" ${s.enabled?"checked":""}> enabled</label>
+          <span>
+            <button class="sec" data-m="up" ${idx===0?"disabled":""}>↑</button>
+            <button class="sec" data-m="down" ${idx===steps.length-1?"disabled":""}>↓</button>
+            <button class="danger" data-m="rm">✕</button>
+          </span>
+        </div>`;
+      row.querySelectorAll("[data-k]").forEach(inp => {
+        inp.onchange = () => {
+          s[inp.dataset.k] = inp.type === "checkbox" ? inp.checked : inp.value;
+          if (inp.dataset.k === "type") render();
+        };
+      });
+      row.querySelector('[data-m="up"]').onclick = () => { [steps[idx-1],steps[idx]]=[steps[idx],steps[idx-1]]; render(); };
+      row.querySelector('[data-m="down"]').onclick = () => { [steps[idx+1],steps[idx]]=[steps[idx],steps[idx+1]]; render(); };
+      row.querySelector('[data-m="rm"]').onclick = () => { steps.splice(idx,1); render(); };
+      wrap.appendChild(row);
+    });
+  };
+  if (addBtn) addBtn.onclick = () => { steps.push({name:"", type:"executeMethod", value:"", enabled:true}); render(); };
+  render();
+  return {
+    get: () => steps,
+    set: (v) => { steps = JSON.parse(JSON.stringify(v || [])); render(); },
+    lock: (on, v) => { locked = on; if (v !== undefined) steps = JSON.parse(JSON.stringify(v || [])); render(); },
+  };
+}
+
+// "from group" toggles on a project's inheritable fields. Returns a getter for
+// the project's inherit list. A ticked field shows the group's value, locked.
+function wireInherit(area, p, stepsEd) {
+  const g = groupById(p.group);
+  if (!g) return null;
+  const st = g.settings || {};
+  const inh = new Set((p.inherit || []).filter(k => k in st));
+  for (const spec of INHERITABLE) {
+    const k = spec.key;
+    if (!(k in st)) continue;
+    let el = null, anchor = null;
+    if (spec.type === "steps") { el = area.querySelector(`#steps-${p.id}`); anchor = el; }
+    else if (spec.type === "profile") { el = area.querySelector("[data-lp-default]"); anchor = el; }
+    else {
+      el = area.querySelector(`[data-f="${k}"]`);
+      anchor = el && (spec.type === "bool" ? el.closest(".toggle") : el);
+    }
+    if (!el || !anchor) continue;
+    const tg = document.createElement("label"); tg.className = "inh";
+    tg.innerHTML = `<input type="checkbox"> from group`;
+    tg.title = `Use ${g.name}'s value — untick to set it for this project only`;
+    anchor.parentNode.insertBefore(tg, anchor);
+    const cb = tg.querySelector("input"); cb.checked = inh.has(k);
+    const apply = () => {
+      const on = cb.checked;
+      if (spec.type === "steps") { stepsEd.lock(on, on ? st[k] : undefined); return; }
+      if (spec.type === "bool") { if (on) el.checked = !!st[k]; el.disabled = on; anchor.classList.toggle("inherited", on); return; }
+      if (on) el.value = st[k] || "";
+      if (spec.type === "profile" && on) el.dispatchEvent(new Event("change"));
+      el.disabled = on; el.classList.toggle("inherited", on);
+    };
+    cb.onchange = () => { cb.checked ? inh.add(k) : inh.delete(k); apply(); };
+    apply();
+  }
+  return () => [...inh];
+}
+
+// ---- ⚙ Group: shared settings + device list ------------------------------ //
+$("groupSettingsBtn").onclick = () => {
+  const pn = $("groupPanel"); const open = pn.style.display === "none";
+  $("branchPanel").style.display = "none";
+  pn.style.display = open ? "block" : "none";
+  if (open) renderGroupPanel();
+};
+function renderGroupPanel() {
+  const g = curGroup(); if (!g) return;
+  const pn = $("groupPanel");
+  const st = JSON.parse(JSON.stringify(g.settings || {}));
+  const members = PROJS.filter(p => p.group === g.id);
+  const PL = { ios: " (iOS)", android: " (Android / Quest)" };
+  pn.innerHTML = `
+    <div class="proj-head"><b>Group settings</b><button class="sec" data-g="close" style="padding:6px 10px">✕</button></div>
+    <label>Name</label><input type="text" data-g="name" value="${esc(g.name)}">
+    <div class="meta">${esc(g.repo_url)} · ${members.length} project(s): ${members.map(p => esc(p.name)).join(", ") || "—"}</div>
+    <div class="meta" style="margin-top:10px">Shared settings: tick “shared” and every project of the group uses that value
+      (a project can still override one in its own settings). Branch, platform, device kinds / targets, scripting
+      defines and Addressables profile / path stay per project.</div>
+    <div class="row" style="align-items:center; margin-top:6px">
+      <select data-g="fillsel" style="flex:2"><option value="">Fill from a project…</option>
+        ${members.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("")}</select>
+    </div>
+    <div data-g="rows"></div>
+    <label style="margin-top:14px">Devices <small class="hint">(this group's devices: badged ★ and listed first everywhere; nothing is hidden. Default targets of its projects count too.)</small></label>
+    <div data-g="devs"></div>
+    <div class="btn-row" style="margin-top:12px"><button data-g="save">Save group</button></div>
+    <div class="meta" data-g="err" style="color:#fca5a5"></div>`;
+  const rowsW = pn.querySelector('[data-g="rows"]');
+  const editors = {};
+  const drawRows = () => {
+    rowsW.innerHTML = "";
+    for (const spec of INHERITABLE) {
+      const k = spec.key, on = k in st;
+      const row = document.createElement("div"); row.className = "gset-row";
+      row.innerHTML = `<label class="inh"><input type="checkbox" ${on ? "checked" : ""}> shared · ${esc(spec.label)}<small class="hint">${PL[spec.platform] || ""}</small></label>
+        <div data-v></div>`;
+      const v = row.querySelector("[data-v]");
+      v.style.display = on ? "" : "none";
+      if (spec.type === "text") {
+        v.innerHTML = `<input type="text" value="${esc(st[k] || "")}">`;
+        v.querySelector("input").oninput = (e) => { st[k] = e.target.value; };
+      } else if (spec.type === "bool") {
+        v.innerHTML = `<label class="toggle" style="margin-top:2px"><input type="checkbox" ${st[k] ? "checked" : ""}> on</label>`;
+        v.querySelector("input").onchange = (e) => { st[k] = e.target.checked; };
+      } else if (spec.type === "profile") {
+        v.innerHTML = `<select>${lpOptions(st[k] || "", [["", "— none (plain launch) —"]])}</select>`;
+        v.querySelector("select").onchange = (e) => { st[k] = e.target.value; };
+      } else if (spec.type === "steps") {
+        v.innerHTML = `<div></div><button class="sec" style="margin-top:6px">+ Add step</button>`;
+        editors[k] = stepsEditor(v.firstElementChild, st[k] || [], v.querySelector("button"));
+      }
+      row.querySelector(".inh input").onchange = (e) => {
+        if (e.target.checked) {
+          st[k] = spec.type === "bool" ? false : spec.type === "steps" ? [] : "";
+        } else { delete st[k]; }
+        drawRows();
+      };
+      rowsW.appendChild(row);
+    }
+  };
+  drawRows();
+  // Fill from a project: its values for every setting, all ticked shared.
+  pn.querySelector('[data-g="fillsel"]').onchange = (e) => {
+    const p = PROJS.find(x => x.id === e.target.value); if (!p) return;
+    for (const spec of INHERITABLE) {
+      const v = p[spec.key];
+      if (spec.type === "bool") st[spec.key] = !!v;
+      else if (spec.type === "steps") { if ((v || []).length) st[spec.key] = v; }
+      else if (v) st[spec.key] = v;
+    }
+    e.target.value = ""; drawRows();
+  };
+  const devs = new Set(g.devices || []);
+  const dw = pn.querySelector('[data-g="devs"]');
+  for (const d of DEVS) {
+    const l = document.createElement("label"); l.className = "pick";
+    l.innerHTML = `<input type="checkbox" ${devs.has(d.id) ? "checked" : ""}><span class="${dotCls(d)}"></span>
+      <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span></div>`;
+    l.querySelector("input").onchange = (e) => { e.target.checked ? devs.add(d.id) : devs.delete(d.id); };
+    dw.appendChild(l);
+  }
+  pn.querySelector('[data-g="close"]').onclick = () => { pn.style.display = "none"; };
+  pn.querySelector('[data-g="save"]').onclick = async () => {
+    for (const [k, ed] of Object.entries(editors)) if (k in st) st[k] = ed.get();
+    pn.querySelector('[data-g="err"]').textContent = "";
+    try {
+      await api("PATCH", `/api/groups/${g.id}`, { name: pn.querySelector('[data-g="name"]').value, settings: st, devices: [...devs] });
+      await loadGroups(); await loadProjects(); renderDevices();
+      pn.style.display = "none";
+    } catch(e) { pn.querySelector('[data-g="err"]').textContent = "Save failed: " + e.message; }
+  };
+}
+
+// ---- + Branch: another branch of the group's repo as a project ------------ //
+$("groupBranchBtn").onclick = () => {
+  const pn = $("branchPanel"); const open = pn.style.display === "none";
+  $("groupPanel").style.display = "none";
+  pn.style.display = open ? "block" : "none";
+  if (open) renderBranchPanel();
+};
+function cloneSizeText(p) {
+  const it = (HD && HD.report && HD.report.items || []).find(i => i.id === "proj:clone:" + p.id);
+  return it && it.bytes ? fmtBytes(it.bytes) : "";
+}
+function renderBranchPanel() {
+  const g = curGroup(); if (!g) return;
+  const pn = $("branchPanel");
+  const members = PROJS.filter(p => p.group === g.id && !p.onboard_state);
+  pn.innerHTML = `
+    <div class="proj-head"><b>Add a branch to ${esc(g.name)}</b><button class="sec" data-b="close" style="padding:6px 10px">✕</button></div>
+    <div class="row">
+      <div style="flex:2"><label>Branch</label>
+        <div class="row"><select data-b="branch" style="flex:1"><option value="">loading branches…</option></select>
+          <input type="text" data-b="branchTxt" placeholder="or type a branch" style="flex:1"></div></div>
+      <div><label>Platform</label><select data-b="platform">
+        <option value="ios">iOS</option><option value="android">Android / Quest</option></select></div>
+    </div>
+    <label>Project name</label><input type="text" data-b="name" data-auto="1">
+    <label>Start from <small class="hint">(copies its own values of settings the group doesn't share; group settings are inherited either way)</small></label>
+    <select data-b="base"><option value="">— nothing —</option>${members.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("")}</select>
+    <label>Folder</label>
+    <div data-b="folders"></div>
+    <div class="btn-row" style="margin-top:12px"><button data-b="go">Add branch</button></div>
+    <div class="meta" data-b="err" style="white-space:pre-wrap"></div>`;
+  const q = s => pn.querySelector(`[data-b="${s}"]`);
+  const branch = () => q("branchTxt").value.trim() || q("branch").value;
+  const taken = n => PROJS.some(p => p.name.toLowerCase() === n.toLowerCase());
+  const autoName = () => {
+    if (q("name").dataset.auto !== "1") return;
+    let n = branch() ? `${g.name}_${branch()}` : "", i = 2;
+    while (n && taken(n)) n = `${g.name}_${branch()}_${i++}`;
+    q("name").value = n;
+  };
+  q("name").oninput = () => { q("name").dataset.auto = "0"; };
+  q("branch").onchange = () => { q("branchTxt").value = ""; autoName(); guessPlat(); };
+  q("branchTxt").oninput = () => { autoName(); guessPlat(); };
+  const guessPlat = () => {
+    const b = branch().toLowerCase();
+    if (/ios|iphone|ipad/.test(b)) q("platform").value = "ios";
+    else if (/android|quest|oculus|meta/.test(b)) q("platform").value = "android";
+    drawFolders();
+  };
+  let folder = "";
+  const drawFolders = () => {
+    const plat = q("platform").value;
+    const same = members.filter(p => (p.platform || "ios") === plat);
+    const sizes = members.map(cloneSizeText).filter(Boolean);
+    const w = q("folders"); w.innerHTML = "";
+    const opt = (val, title, sub) => {
+      const l = document.createElement("label"); l.className = "pick";
+      l.innerHTML = `<input type="radio" name="bfolder" ${folder === val ? "checked" : ""}>
+        <div><b>${title}</b><div class="meta">${sub}</div></div>`;
+      l.querySelector("input").onchange = () => { folder = val; };
+      w.appendChild(l);
+    };
+    if (!same.some(p => p.id === folder)) folder = "";
+    opt("", "Its own clone (default)", `A fresh clone + Library${sizes.length ? ` — like the others, ~${sizes[0]}` : ""}; fastest when switching branches.`);
+    for (const p of same) {
+      const sz = cloneSizeText(p);
+      opt(p.id, `Share ${esc(p.name)}'s folder`, `Builds in the same clone (${esc(p.branch)} ⇄ this branch)${sz ? `; saves ~${sz}` : ""}.
+        Same build target, so most of the Library is reused; changed settings and symbols still re-import / recompile
+        after each switch. Give each its own Addressables output path.`);
+    }
+    if (!same.length) {
+      const m = document.createElement("div"); m.className = "meta";
+      m.textContent = `No ${plat === "ios" ? "iOS" : "Android"} project in this group to share a folder with — sharing across iOS and Android would re-import the whole Library on every switch.`;
+      w.appendChild(m);
+    }
+  };
+  q("platform").onchange = drawFolders;
+  drawFolders();
+  (async () => {
+    const src = members[0];
+    if (!src) { q("branch").innerHTML = "<option value=''>type the branch →</option>"; return; }
+    try {
+      const r = await api("GET", `/api/projects/${src.id}/branches`);
+      const used = new Set(members.map(p => p.branch));
+      q("branch").innerHTML = "<option value=''>pick a branch…</option>" + (r.branches || [])
+        .map(b => `<option value="${esc(b)}">${esc(b)}${used.has(b) ? " (has a project)" : ""}</option>`).join("");
+    } catch(e) { q("branch").innerHTML = "<option value=''>couldn't list branches — type it →</option>"; }
+  })();
+  q("close").onclick = () => { pn.style.display = "none"; };
+  q("go").onclick = async (ev, force) => {
+    const body = { name: q("name").value.trim(), branch: branch(), platform: q("platform").value,
+                   base: q("base").value, share_with: folder };
+    if (force) body.force = true;
+    q("err").style.color = "#fca5a5"; q("err").textContent = "";
+    if (!body.name || !body.branch) { q("err").textContent = "Pick a branch and a name."; return; }
+    q("go").disabled = true; q("go").textContent = folder ? "Checking the branch…" : "Starting the clone…";
+    try {
+      await api("POST", `/api/groups/${g.id}/projects`, body);
+      pn.style.display = "none";
+      await loadGroups(); await loadProjects();
+    } catch(e) {
+      if (!force && /Unity/.test(e.message) && /force/.test(e.message) &&
+          confirm(e.message.replace(" Send force to do it anyway.", "") + "\n\nShare the folder anyway?")) {
+        q("go").disabled = false; return q("go").onclick(ev, true);
+      }
+      q("err").textContent = "✕ " + e.message;
+    } finally { q("go").disabled = false; q("go").textContent = "Add branch"; }
+  };
 }
 
 // ---- onboarding in progress ---------------------------------------------- //
@@ -1279,7 +2038,9 @@ function projectCard(p) {
     if (!p.development_team) needs.push("Team ID");
     if (!p.bundle_id) needs.push("Bundle ID");
   }
-  const platBadge = `<span class="badge">${PLATFORM_LABEL[p.platform||"ios"] || esc(p.platform)}</span>`;
+  const platBadge = `<span class="badge">${PLATFORM_LABEL[p.platform||"ios"] || esc(p.platform)}</span>`
+    + (!CUR_GROUP && groupById(p.group) ? ` <span class="badge">${esc(groupById(p.group).name)}</span>` : "")
+    + ((p.shares_folder_with || []).length ? ` <span class="badge" title="Builds in the same folder (clone + Library) as ${esc(p.shares_folder_with.join(", "))}">⇄ shared folder</span>` : "");
   const versionBadge = p.unity_version
     ? `<span class="badge ok">${p.unity_version}</span>` : `<span class="badge warn">no version</span>`;
   const scriptBadge = p.build_script_installed
@@ -1304,6 +2065,10 @@ function projectCard(p) {
       <button class="sec" data-act="buildto" ${needs.length?"disabled":""} title="Build and install to devices you pick">Build to…</button>
       <button class="sec" data-act="edit">Edit</button>
     </div>
+    ${!isAndroid(p) && allowedKinds(p).includes("ios-sim") ? `<div class="btn-row">
+      <button class="sec" data-act="buildsim" ${p.bundle_id ? "" : "disabled"}
+        title="Build for the iOS Simulator (unsigned, no Team ID needed) without installing anywhere — launch plans and Install pick it up">Build for Simulator</button>
+    </div>` : ""}
     <div class="btn-row">
       <button class="sec" data-act="devlogs">Device logs (relaunch)</button>
       <button class="sec" data-act="lastlogs">Last run logs</button>
@@ -1326,6 +2091,8 @@ function projectCard(p) {
     if (ids && ids.length) startBuild(p, ids, Array.isArray(pick) ? null : pick);
   };
   el.querySelector('[data-act="edit"]').onclick = () => toggleEdit(el, p);
+  const bs = el.querySelector('[data-act="buildsim"]');
+  if (bs) bs.onclick = () => startBuild(p, null, null, { simulator: true });
   wireStatus(el, p);
   // Logs read from ONE device: auto-picked when only one is online.
   const logDev = async () => {
@@ -1345,7 +2112,10 @@ function toggleEdit(el, p) {
   if (area.style.display === "block") { area.style.display = "none"; return; }
   area.style.display = "block";
   const plat = p.platform || "ios";
+  const pg = groupById(p.group);
   area.innerHTML = `
+    ${pg ? `<div class="meta">In group <b>${esc(pg.name)}</b>. Settings marked “from group” use the group's value
+      (⚙ Group to change them for every project); untick one to set it just here.</div>` : ""}
     <label>Platform <small class="hint">(one project per platform — add a second project on the same repo for the other)</small></label>
     <select data-f="platform">
       <option value="ios" ${plat==="ios"?"selected":""}>iOS</option>
@@ -1470,48 +2240,8 @@ function toggleEdit(el, p) {
 
   // ---- pre-build steps editor ----
   const stepsWrap = area.querySelector(`#steps-${p.id}`);
-  let steps = JSON.parse(JSON.stringify(p.pre_build_steps || []));
-  function renderSteps() {
-    stepsWrap.innerHTML = "";
-    if (!steps.length) { stepsWrap.innerHTML = '<div class="meta">No pre-build steps.</div>'; }
-    steps.forEach((s, idx) => {
-      const row = document.createElement("div");
-      row.className = "card"; row.style.padding = "8px"; row.style.margin = "6px 0";
-      row.innerHTML = `
-        <div class="row">
-          <input type="text" placeholder="name" value="${esc(s.name)}" data-k="name" style="flex:2">
-          <select data-k="type" style="flex:0 0 130px">
-            <option value="executeMethod" ${s.type==="executeMethod"?"selected":""}>executeMethod</option>
-            <option value="shell" ${s.type==="shell"?"selected":""}>shell</option>
-          </select>
-        </div>
-        <input type="text" placeholder="${s.type==='shell'?'shell command':'Namespace.Class.Method'}" value="${esc(s.value)}" data-k="value" style="margin-top:4px">
-        <div class="logbar">
-          <label style="margin:0"><input type="checkbox" data-k="enabled" ${s.enabled?"checked":""}> enabled</label>
-          <span>
-            <button class="sec" data-m="up" ${idx===0?"disabled":""}>↑</button>
-            <button class="sec" data-m="down" ${idx===steps.length-1?"disabled":""}>↓</button>
-            <button class="danger" data-m="rm">✕</button>
-          </span>
-        </div>`;
-      row.querySelectorAll("[data-k]").forEach(inp => {
-        inp.onchange = () => {
-          s[inp.dataset.k] = inp.type === "checkbox" ? inp.checked : inp.value;
-          if (inp.dataset.k === "type") renderSteps();
-        };
-      });
-      row.querySelector('[data-m="up"]').onclick = () => { [steps[idx-1],steps[idx]]=[steps[idx],steps[idx-1]]; renderSteps(); };
-      row.querySelector('[data-m="down"]').onclick = () => { [steps[idx+1],steps[idx]]=[steps[idx],steps[idx+1]]; renderSteps(); };
-      row.querySelector('[data-m="rm"]').onclick = () => { steps.splice(idx,1); renderSteps(); };
-      stepsWrap.appendChild(row);
-    });
-  }
-  renderSteps();
-  area.querySelector('[data-s="addstep"]').onclick = () => {
-    steps.push({name:"", type:"executeMethod", value:"", enabled:true}); renderSteps();
-  };
-  area._getSteps = () => steps;  // save handler reads this
-
+  const stepsEd = stepsEditor(stepsWrap, p.pre_build_steps || [], area.querySelector('[data-s="addstep"]'));
+  area._getSteps = () => stepsEd.get();  // save handler reads this
   // ---- launch defaults (Android). Not data-f fields: read via _getLaunch.
   let lpDefault = lpByName(p.default_launch_profile) ? p.default_launch_profile : "";
   const lpOver = { ...(p.default_launches || {}) };      // target id -> profile ("" = no args)
@@ -1570,15 +2300,18 @@ function toggleEdit(el, p) {
     fields.pre_build_steps = area._getSteps();  // from the steps editor
     Object.assign(fields, area._getTargeting());
     Object.assign(fields, area._getLaunch());
+    if (area._getInherit) fields.inherit = area._getInherit();
     try { await api("PATCH", `/api/projects/${p.id}`, fields); await loadProjects(); }
     catch(e){ alert("Save failed: " + e.message); }
   };
+  area._getInherit = wireInherit(area, p, stepsEd);
   area.querySelector('[data-s="verify"]').onclick = async () => {
     try { await api("POST", `/api/projects/${p.id}/verify`); await loadProjects(); }
     catch(e){ alert("Verify failed: " + e.message); }
   };
   area.querySelector('[data-s="del"]').onclick = async () => {
-    if (!confirm("Remove this project from the service? (clone files are kept)")) return;
+    if (!confirm("Remove this project from the service? (clone files are kept)"
+        + ((p.shares_folder_with || []).length ? `\n\nIts folder stays: ${p.shares_folder_with.join(", ")} build in it too.` : ""))) return;
     try { await api("DELETE", `/api/projects/${p.id}`); await loadProjects(); }
     catch(e){ alert("Remove failed: " + e.message); }
   };
@@ -1652,15 +2385,18 @@ let es = null;
 let currentBuildId = null;   // the build currently shown/streaming, for Stop
 function setState(s){ const el=$("state"); el.textContent=s; el.className=s.split(" ")[0]; }
 function showStop(on){ $("stopBuild").style.display = on ? "inline-block" : "none"; }
-async function startBuild(p, deviceIds, launch) {
+async function startBuild(p, deviceIds, launch, opts) {
+  const sim = !!(opts && opts.simulator);
   $("buildCard").style.display="block";
-  $("buildTitle").textContent = "Building: " + p.name;
+  $("buildTitle").textContent = "Building: " + p.name + (sim ? " (Simulator)" : "");
   $("log").textContent=""; setState("submitting");
   $("buildCard").scrollIntoView({behavior:"smooth"});
   try {
-    const body = deviceIds ? { devices: deviceIds } : undefined;
+    let body = deviceIds ? { devices: deviceIds } : undefined;
     if (body && launch) body.launches = launch.launches;
-    const b = await api("POST", `/build/${p.id}`, body);
+    // Build for Simulator: the Simulator SDK, installed nowhere.
+    if (sim) body = { ...(body || {}), simulator: true };
+    const b = await api("POST", `/build/${p.id}` + (sim && !deviceIds ? "?deploy=false" : ""), body);
     setState(b.state); stream(b.id);
   } catch(e){ setState("failed: " + e.message); }
 }
@@ -1944,6 +2680,7 @@ async function loadAllBuilds(reset) {
   let data;
   const q = new URLSearchParams({ offset: allOffset, limit: PAGE });
   if ($("fProject").value) q.set("project_id", $("fProject").value);
+  else if (CUR_GROUP) q.set("group_id", CUR_GROUP);
   if ($("fState").value) q.set("state", $("fState").value);
   try { data = await api("GET", `/api/builds?${q}`); }
   catch(e){ return; }
@@ -1977,7 +2714,7 @@ function allBuildRow(b) {
     <div class="row" style="margin-top:8px;gap:6px">
       ${b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>` : ""}
       <button class="sec" data-a="install">📲 Install</button>
-      ${b.platform === "android" ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
+      ${b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
       <button class="sec" data-a="tag" title="Name / tag this build">🏷 Tag</button>
     </div>` : "";
   // Version + commit line (only when we have them). version_label is "1.4.2 (57)".
@@ -1993,7 +2730,7 @@ function allBuildRow(b) {
         <span class="${b.state}">${ICON[b.state]||"•"}</span>
         <b>${esc(b.project_name)}</b>
       </div>
-      <span class="badge">${esc(b.source)}</span>
+      <span>${b.sim ? '<span class="badge" title="Built with the iOS Simulator SDK — runs on simulators only">Simulator</span> ' : ""}<span class="badge">${esc(b.source)}</span></span>
     </div>
     ${idline}${labelline}
     <div class="meta">${when}${dur} · ${esc(b.state)}${rc}${
@@ -2010,7 +2747,7 @@ function allBuildRow(b) {
     if (showActions) {
       // Stop button clicks from also opening the log view.
       const inst = el.querySelector('[data-a="install"]');
-      inst.onclick = (ev) => { ev.stopPropagation(); installTo(b.project_id, b.id, inst); };
+      inst.onclick = (ev) => { ev.stopPropagation(); installTo(b.project_id, b.id, inst, b.sim); };
       const dist = el.querySelector('[data-a="distribute"]');
       if (dist) dist.onclick = async (ev) => { ev.stopPropagation();
         if (!confirm("Upload this build to TestFlight / App Store Connect?")) return;
@@ -2039,9 +2776,10 @@ $("loadMore").onclick = () => { allOffset += PAGE; loadAllBuilds(false); };
 // Filters: remembered on this device; the project list follows the registry.
 function fillProjectFilter() {
   const sel = $("fProject"), shown = sel.value, want = sel.value || (() => { try { return localStorage.getItem("ubs_f_project") || ""; } catch(e) { return ""; } })();
-  sel.innerHTML = `<option value="">All projects</option>` +
-    PROJS.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
-  sel.value = PROJS.some(p => p.id === want) ? want : "";
+  const ps = PROJS.filter(inCurGroup);
+  sel.innerHTML = `<option value="">${CUR_GROUP ? "All projects in " + esc((curGroup() || {}).name || "group") : "All projects"}</option>` +
+    ps.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  sel.value = ps.some(p => p.id === want) ? want : "";
   if (sel.value !== shown) loadAllBuilds(true);
 }
 try { $("fState").value = localStorage.getItem("ubs_f_state") || ""; } catch(e) {}
@@ -2177,14 +2915,47 @@ function hdRender() {
     if (!its.length) continue;
     its.sort((a, b) => (b.bytes || 0) - (a.bytes || 0));
     const gg = g[k] || {};
+    const ru = hdRemovable(its), ruBytes = ru.reduce((a, i) => a + (i.reclaimable || i.bytes || 0), 0);
     html += `<details class="sgrp" data-g="${k}"${hdOpen[k] ? " open" : ""}><summary>
         <span>${label} <span class="hint">${its.length} item(s)${gg.unused ? ` · ${fmtBytes(gg.unused)} unused` : ""}</span></span>
         <span>${fmtBytes(its.reduce((a, i) => a + (i.on_host ? (i.bytes || 0) : 0), 0))}</span></summary>
+      ${ru.length ? `<div class="acts" style="margin:6px 0 2px"><button class="sec" data-hdunused="${k}"
+          title="Remove everything in this group that nothing uses and that can be re-downloaded">
+          🧹 Remove unused (${ru.length}) · ${fmtBytes(ruBytes)}</button></div>` : ""}
       ${its.map(i => hdItemHtml(i)).join("")}</details>`;
   }
   panel.innerHTML = html;
   panel.querySelectorAll("details.sgrp").forEach(d => d.addEventListener("toggle", () => { hdOpen[d.dataset.g] = d.open; }));
   panel.querySelectorAll("button[data-hd]").forEach(b => b.onclick = () => hdAct(b.dataset.hd, b));
+  panel.querySelectorAll("button[data-hdunused]").forEach(b => b.onclick = () => hdRemoveUnused(b.dataset.hdunused, b));
+}
+// Items in a group that nothing uses and that come back on demand: unused
+// simulator runtimes and emulator system images, Unity editors / modules no
+// project needs, device symbols, Xcode's own simulators. Never "careful" ones
+// (another Xcode, manual archives) — those stay one-by-one.
+function hdRemovable(its) {
+  const out = [];
+  const ok = i => i.status === "unused" && i.action && i.action.risk !== "careful";
+  for (const it of its) {
+    if (ok(it)) { out.push(it); continue; }          // its modules go with it
+    for (const c of it.children || []) if (ok(c) && c.bytes) out.push(c);
+  }
+  return out;
+}
+async function hdRemoveUnused(group, btn) {
+  if (HD && HD.report && HD.report.stale) { alert("These numbers are from before the server restarted. Scan first."); return; }
+  const its = (HD.report.items || []).filter(i => i.group === group);
+  const ru = hdRemovable(its);
+  if (!ru.length) return;
+  const total = ru.reduce((a, i) => a + (i.reclaimable || i.bytes || 0), 0);
+  const lines = ru.map(i => `• ${i.label} — ${fmtBytes(i.reclaimable || i.bytes || 0)}`).join("\n");
+  if (!confirm(`Remove ${ru.length} unused item(s), about ${fmtBytes(total)}?\n\n${lines}\n\n`
+      + "Nothing uses them; each comes back on demand (a build reinstalls an editor or module it needs; "
+      + "runtimes and system images can be re-downloaded).")) return;
+  btn.disabled = true; btn.textContent = "Removing…";
+  try { hdResults((await api("POST", "/api/hostdisk/clean", { ids: ru.map(i => i.id) })).results); }
+  catch(e) { alert("Failed: " + e.message); }
+  hdLoad();
 }
 function hdFind(id) {
   for (const it of (HD && HD.report && HD.report.items) || []) {
@@ -2284,7 +3055,7 @@ function historyRow(b, active) {
     <div class="proj-head">
       <div><span class="${b.state}">${ICON[b.state]||"•"}</span>
            <b>${esc(b.project_name)}</b></div>
-      <span class="badge">${esc(b.source)}${b.deploy ? " · → " + esc((b.device_names||[]).join(", ") || "defaults") : ""}</span>
+      <span class="badge">${b.sim ? "Simulator · " : ""}${esc(b.source)}${b.deploy ? " · → " + esc((b.device_names||[]).join(", ") || "defaults") : ""}</span>
     </div>
     <div class="meta">${esc(b.created_iso||"")} · ${esc(b.state)}${
       b.elapsed!=null ? " · " + fmtDur(b.elapsed) : ""}${
@@ -2299,7 +3070,7 @@ function historyRow(b, active) {
       <span>
         ${b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>
           <button class="sec" data-a="install">📲 Install</button>
-          ${b.platform === "android" ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}` : ""}
+          ${b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}` : ""}
         <button class="danger" data-a="del">✕</button>
       </span>
     </div>` : ""}`;
@@ -2315,7 +3086,7 @@ function historyRow(b, active) {
     catch(e){ alert("Stop failed: " + e.message); }
   };
   const inst = el.querySelector('[data-a="install"]');
-  if (inst) inst.onclick = () => installTo(b.project_id, b.id, inst);
+  if (inst) inst.onclick = () => installTo(b.project_id, b.id, inst, b.sim);
   const dist = el.querySelector('[data-a="distribute"]');
   if (dist) dist.onclick = async () => {
     if (!confirm("Export this build and upload it to TestFlight?")) return;
@@ -2551,7 +3322,7 @@ function switchMain(tab) {
   }
   // Storage is opened on purpose (tab / load bar); a reload goes back to Builds.
   try { if (tab !== "storage") localStorage.setItem("ubs_main_tab", tab); } catch(e) {}
-  if (tab === "launch") { lnRenderEntries(); lnResolveSoon(); lnLoadRuns(); }
+  if (tab === "launch") { lnRenderEntries(); lnResolveSoon(); lnLoadRuns(); scrRender(); }
   if (tab === "storage" && (!HD || !HD.report || HD.report.stale) && !(HD && HD.state === "scanning")) hdScan(false);
 }
 const tabHash = /^#(launch|storage|run=)/;
@@ -2565,7 +3336,7 @@ const lnVisible = () => $("paneLaunch").style.display !== "none";
 // it runs) and launch settings (a shared profile, or custom args, + keep awake),
 // plus run settings. The manifest is the plan on screen; it can run unsaved.
 const LN = { planId: "", name: "", entries: [], settings: null, saved: "", resolved: {}, plans: [], busy: {} };
-const LN_DEFAULTS = { timeout_minutes: 30, install: true, capture_logs: true, stop_apps: true };
+const LN_DEFAULTS = { timeout_minutes: 30, install: true, capture_logs: true, stop_apps: true, shutdown_virtual: true };
 const lnPlanBody = () => ({ name: $("lnName").value.trim(), entries: LN.entries, ...LN.settings });
 const lnSig = () => JSON.stringify(lnPlanBody());
 function lnLoadPlan(plan) {
@@ -2583,6 +3354,7 @@ function lnSettingsToForm() {
   const s = LN.settings;
   $("lnTimeout").value = s.timeout_minutes; $("lnInstall").checked = s.install;
   $("lnCapture").checked = s.capture_logs; $("lnStopApps").checked = s.stop_apps;
+  $("lnShutVirt").checked = s.shutdown_virtual !== false;
   lnSetSummary();
 }
 function lnSetSummary() {
@@ -2591,7 +3363,7 @@ function lnSetSummary() {
     s.capture_logs ? "logs captured" : "no logs", s.stop_apps ? "apps stopped at the end" : "apps left running"].join(" · ");
 }
 const fmtMins = m => m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`;
-for (const [id, k] of [["lnInstall", "install"], ["lnCapture", "capture_logs"], ["lnStopApps", "stop_apps"]])
+for (const [id, k] of [["lnInstall", "install"], ["lnCapture", "capture_logs"], ["lnStopApps", "stop_apps"], ["lnShutVirt", "shutdown_virtual"]])
   $(id).onchange = () => { LN.settings[k] = $(id).checked; lnSetSummary(); lnDirty(); if (k === "install") lnResolveSoon(); };
 $("lnTimeout").oninput = () => { const v = parseInt($("lnTimeout").value); if (v > 0) { LN.settings.timeout_minutes = Math.min(720, v); lnSetSummary(); lnDirty(); } };
 $("lnName").oninput = lnDirty;
@@ -2703,11 +3475,17 @@ async function lnLoadPlans() {
 }
 function lnRenderPlans() {
   const wrap = $("lnPlans"); wrap.innerHTML = "";
+  const plans = LN.plans.filter(pl => entriesInGroup(pl.entries));
+  if (LN.plans.length && !plans.length) {
+    wrap.innerHTML = `<div class="card meta">No saved plans use ${esc((curGroup() || {}).name || "this group")}'s projects
+      (${LN.plans.length} in other groups — pick “All groups” to see them).</div>`;
+    return;
+  }
   if (!LN.plans.length) {
     wrap.innerHTML = '<div class="card meta">No saved plans. Build a manifest below and Save it to run it again with one tap.</div>';
     return;
   }
-  for (const pl of LN.plans) {
+  for (const pl of plans) {
     const el = document.createElement("div");
     el.className = "card ln-plan" + (pl.id === LN.planId ? " current" : "");
     el.style.padding = "10px 12px";
@@ -2892,8 +3670,15 @@ async function lnLoadRuns() {
   $("mtLaunchBadge").style.display = n ? "inline" : "none";
   $("mtLaunchBadge").textContent = `● ${n}`;
   if (!lnVisible()) return;
+  scrRender();
   const wrap = $("lnRunsActive"); wrap.innerHTML = "";
-  for (const r of LN_RUNS.active) wrap.appendChild(lnRunCard(r));
+  const act = LN_RUNS.active.filter(r => entriesInGroup(r.entries));
+  for (const r of act) wrap.appendChild(lnRunCard(r));
+  if (act.length < n) {
+    const m = document.createElement("div"); m.className = "meta";
+    m.textContent = `${n - act.length} run(s) going in other groups — “All groups” shows them.`;
+    wrap.appendChild(m);
+  }
   // A finished run picked from the list (or one that just ended) stays open below.
   const shown = lnShownRun && !LN_RUNS.active.some(r => r.id === lnShownRun)
     ? (LN_RUNS.recent.find(r => r.id === lnShownRun)
@@ -2901,7 +3686,7 @@ async function lnLoadRuns() {
   $("lnRunView").innerHTML = "";
   if (shown) $("lnRunView").appendChild(lnRunCard(shown));
   const rec = $("lnRecent"); rec.innerHTML = "";
-  const recent = LN_RUNS.recent.filter(r => r !== shown);
+  const recent = LN_RUNS.recent.filter(r => r !== shown && entriesInGroup(r.entries));
   if (!n && !recent.length && !shown) rec.innerHTML = '<div class="meta" style="padding:8px 0">No runs yet.</div>';
   if (recent.length) rec.innerHTML = '<div class="thead">Recent runs</div>';
   for (const r of recent) {
@@ -2922,6 +3707,256 @@ async function lnLoadRuns() {
   }
 }
 function lnShowRun(id) { lnShownRun = id; }
+
+// ---- 📺 Screens: every running simulator / emulator at a glance ------------ //
+// A tile per booted simulator / emulator with its screen, refreshed every few
+// seconds, and what's running on it (run, launch args). For multiplayer
+// tests: see whether the clients end up in the same match without opening
+// each device. Refreshes only while the Launch tab is showing; one request
+// per tile at a time.
+const SCR = { paused: (() => { try { return localStorage.getItem("ubs_scr_paused") === "1"; } catch(e) { return false; } })(),
+              tiles: new Map(), timer: null };
+try { $("scrEvery").value = localStorage.getItem("ubs_scr_every") || "4000"; } catch(e) {}
+$("scrEvery").onchange = () => { try { localStorage.setItem("ubs_scr_every", $("scrEvery").value); } catch(e) {} scrSchedule(true); };
+$("scrToggle").onclick = () => {
+  SCR.paused = !SCR.paused;
+  try { localStorage.setItem("ubs_scr_paused", SCR.paused ? "1" : "0"); } catch(e) {}
+  scrRender();
+};
+// What a run says about a device: "run name · profile / args".
+function scrRunInfo(devId) {
+  for (const r of (typeof LN_RUNS !== "undefined" && LN_RUNS && LN_RUNS.active) || []) {
+    const e = (r.entries || []).find(x => x.device === devId && ["pending", "deploying", "running"].includes(x.state));
+    if (e) return { run: r.name, runId: r.id, idx: e.idx, launch: e.profile || e.args || "plain launch",
+                    state: e.state, note: e.note || "" };
+  }
+  return null;
+}
+function scrRender() {
+  const grid = $("scrGrid");
+  $("scrToggle").textContent = SCR.paused ? "▶ Resume" : "Pause";
+  const devs = DEVS.filter(d => isVirt(d) && (d.booted || d.state === "booting"));
+  // Devices in the same run sit together, in plan order.
+  const order = d => { const i = scrRunInfo(d.id); return (i ? "0" + i.run : "1") + d.name; };
+  devs.sort((a, b) => order(a).localeCompare(order(b)));
+  $("scrSummary").textContent = devs.length
+    ? `· ${devs.length} running${SCR.paused ? " · paused" : ""}` : "";
+  const ids = new Set(devs.map(d => d.id));
+  for (const [id, t] of SCR.tiles) if (!ids.has(id)) { t.el.remove(); SCR.tiles.delete(id); }
+  if (!devs.length) {
+    grid.innerHTML = '<div class="meta">No simulator or emulator is running. A launch run boots them; their screens show up here.</div>';
+    SCR.tiles.clear();
+  } else if (grid.querySelector(".meta")) grid.innerHTML = "";
+  for (const d of devs) {
+    let t = SCR.tiles.get(d.id);
+    if (!t) {
+      const el = document.createElement("div"); el.className = "scr-tile";
+      el.innerHTML = `<div class="scr-name"></div><img alt=""><div class="scr-sub" data-k="run"></div>
+        <div class="scr-sub" data-k="launch"></div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px">
+          <div class="scr-sub" data-k="age"></div>
+          <button class="sec" data-k="log" style="padding:3px 8px; font-size:12px; display:none"
+                  title="This device's log in the run (app console)">📜 Log</button></div>`;
+      el.title = "Screen, run details and live log";
+      el.onclick = () => openRunView(d.id);
+      t = { el, busy: false, at: 0, url: "" };
+      SCR.tiles.set(d.id, t);
+    }
+    grid.appendChild(t.el);                                    // keeps the sorted order
+    const info = scrRunInfo(d.id);
+    t.el.querySelector(".scr-name").textContent = d.name;
+    t.el.querySelector('[data-k="run"]').textContent = info ? `▶ ${info.run}` : (d.booted ? "booted · not in a run" : d.state);
+    t.el.querySelector('[data-k="launch"]').textContent = info ? `${info.launch}${info.state !== "running" ? " · " + (info.note || info.state) : ""}` : "";
+    t.el.querySelector('[data-k="launch"]').title = info ? info.launch : "";
+    const lb = t.el.querySelector('[data-k="log"]');
+    lb.style.display = info ? "" : "none";
+    lb.onclick = (ev) => {
+      ev.stopPropagation();                       // not the device panel
+      openRunView(d.id);
+    };
+  }
+  scrSchedule(false);
+}
+function scrSchedule(now) {
+  clearTimeout(SCR.timer);
+  const live = !SCR.paused && lnVisible() && !document.hidden && SCR.tiles.size;
+  if (!live) return;
+  SCR.timer = setTimeout(scrTick, now ? 0 : Math.min(+$("scrEvery").value || 4000, 1000));
+}
+async function scrTick() {
+  const every = +$("scrEvery").value || 4000;
+  const due = [...SCR.tiles].filter(([, t]) => !t.busy && Date.now() - t.at >= every - 200);
+  await Promise.all(due.map(async ([id, t]) => {
+    const d = devById(id);
+    if (!d || !d.booted) return;
+    t.busy = true;
+    try {
+      const r = await fetch(`/api/devices/${encodeURIComponent(id)}/screenshot?t=${Date.now()}`);
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
+      const url = URL.createObjectURL(await r.blob());
+      const img = t.el.querySelector("img"), old = t.url;
+      img.src = url; t.url = url; t.at = Date.now();
+      if (old) URL.revokeObjectURL(old);
+      t.el.classList.remove("stale"); t.err = "";
+    } catch(e) { t.el.classList.add("stale"); t.err = String(e.message || e); t.at = Date.now(); }
+    finally { t.busy = false; }
+  }));
+  for (const [, t] of SCR.tiles) {
+    const age = t.at ? Math.round((Date.now() - t.at) / 1000) : null;
+    t.el.querySelector('[data-k="age"]').textContent = t.err ? `⚠ ${t.err}` : age == null ? "loading…" : age <= 1 ? "live" : `${age} s ago`;
+  }
+  scrSchedule(false);
+}
+document.addEventListener("visibilitychange", () => scrSchedule(true));
+
+// ---- run view: one device's screen, run details / controls, live log ---------- //
+// Opened from a Screens tile. Follows whichever run holds the device (a
+// relaunch moves it to the new run). Screen refreshes every 2 s; the log is
+// the live tail (last ~1500 lines) with show / hide filters on what's shown —
+// ↗ opens the run's log viewer, whose filters search the whole file.
+const RV = { dev: null, runId: "", idx: -1, es: null, lines: [], timer: null, shotBusy: false, url: "", seq: 0 };
+const RV_MAX = 1500;
+const rvTerms = id => $(id).value.split("|").map(t => t.trim().toLowerCase()).filter(Boolean);
+function rvVisible(line) {
+  const l = line.toLowerCase(), show = rvTerms("rvShow"), hide = rvTerms("rvHide");
+  return (!show.length || show.some(t => l.includes(t))) && !hide.some(t => l.includes(t));
+}
+function rvRenderLog() {
+  const pre = $("rvLog");
+  const near = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 60;
+  const shown = RV.lines.filter(rvVisible);
+  pre.textContent = shown.join("\n") + (shown.length ? "\n" : "");
+  if (near) pre.scrollTop = pre.scrollHeight;
+  const hidden = RV.lines.length - shown.length;
+  $("rvLogState").textContent = !RV.runId ? "Not in a run — nothing is being logged."
+    : `live tail · ${RV.lines.length} lines` + (hidden ? ` · ${hidden} hidden by the filters` : "");
+}
+for (const id of ["rvShow", "rvHide"]) $(id).oninput = () => {
+  if (id === "rvHide") try { localStorage.setItem("ubs_log_hide", $(id).value); } catch(e) {}
+  rvRenderLog();
+};
+function rvFollowLog(runId, idx) {
+  if (RV.es) { RV.es.close(); RV.es = null; }
+  RV.lines = []; RV.runId = runId; RV.idx = idx;
+  $("rvLogDl").removeAttribute("href");
+  if (!runId) { rvRenderLog(); return; }
+  $("rvLogDl").href = `/api/launch-runs/${runId}/logs/${idx}/raw?kind=device&download=1`;
+  let pending = [], q = false;
+  RV.es = new EventSource(`/api/launch-runs/${runId}/logs/${idx}?kind=device`);
+  RV.es.onmessage = m => {
+    pending.push(m.data);
+    if (!q) { q = true; requestAnimationFrame(() => {
+      q = false; RV.lines.push(...pending); pending = [];
+      if (RV.lines.length > RV_MAX) RV.lines = RV.lines.slice(-RV_MAX);
+      rvRenderLog(); }); }
+  };
+  RV.es.addEventListener("done", () => { if (RV.es) RV.es.close(); RV.es = null;
+    $("rvLogState").textContent += " · log ended"; });
+  rvRenderLog();
+}
+async function rvShot() {
+  const id = RV.dev; if (!id || RV.shotBusy) return;
+  const d = devById(id);
+  if (!d || !d.booted) { $("rvShotAge").textContent = d ? devState(d) : ""; return; }
+  RV.shotBusy = true;
+  try {
+    const r = await fetch(`/api/devices/${encodeURIComponent(id)}/screenshot?t=${Date.now()}`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
+    const url = URL.createObjectURL(await r.blob());
+    if (RV.dev !== id) { URL.revokeObjectURL(url); return; }
+    const old = RV.url; $("rvImg").src = url; RV.url = url; if (old) URL.revokeObjectURL(old);
+    $("rvShotAge").textContent = "live · " + new Date().toLocaleTimeString();
+  } catch(e) { $("rvShotAge").textContent = "⚠ " + e.message; }
+  finally { RV.shotBusy = false; }
+}
+async function rvRefresh() {
+  const id = RV.dev; if (!id) return;
+  const d = devById(id) || { id, name: id };
+  const info = scrRunInfo(id);
+  // A relaunch (or any newer run) took the device: follow it.
+  if ((info ? info.runId : "") !== RV.runId || (info && info.idx !== RV.idx)) rvFollowLog(info ? info.runId : "", info ? info.idx : -1);
+  let run = null, e = null;
+  if (info) {
+    run = (LN_RUNS.active || []).find(r => r.id === info.runId);
+    e = run && run.entries.find(x => x.idx === info.idx);
+  }
+  $("rvTitle").textContent = `${d.name} · ${d.kind_label || d.kind || ""}`;
+  $("rvState").textContent = `${devState(d)}${e ? " · " + (e.note || e.state) : ""}`;
+  const kv = [];
+  if (run && e) {
+    const left = run.remaining_s != null ? `${Math.floor(run.remaining_s / 60)} min left` : "";
+    kv.push(["Run", `${run.name}${left ? " · " + left : ""}`], ["Project", e.project_name],
+            ["Build", [e.version_label, e.commit_short].filter(Boolean).join(" · ") || e.build_id || "installed build"],
+            ["Launch", e.profile ? `${e.profile}${e.args ? " → " + e.args : ""}` : (e.args || "plain launch")],
+            ["Started", run.started_iso]);
+  } else kv.push(["Run", "not in a run"]);
+  if (d.os_version) kv.push(["OS", d.os_version]);
+  $("rvInfo").innerHTML = kv.map(([k, v]) => `<b>${esc(k)}</b><span>${esc(String(v || ""))}</span>`).join("");
+  const btn = (label, cls, fn, title) => { const b = document.createElement("button"); b.className = cls; b.textContent = label;
+    if (title) b.title = title; b.onclick = async () => { b.disabled = true; try { await fn(); } finally { b.disabled = false; } }; return b; };
+  const msg = t => { $("rvMsg").style.color = t.startsWith("✕") ? "#fca5a5" : ""; $("rvMsg").textContent = t; };
+  const ctl = $("rvCtl"); ctl.innerHTML = "";
+  if (run && e) {
+    ctl.append(
+      btn("↻ Relaunch", "sec", async () => {
+        const plan = { name: run.name.replace(/ · relaunch$/, "") + " · relaunch", timeout_minutes: run.settings.timeout_minutes,
+          install: false, capture_logs: true, stop_apps: true,
+          entries: [{ device: e.device, project_id: e.project_id, build: e.build_id || "",
+                      profile: e.profile || "", args: e.profile ? "" : (e.args || "") }] };
+        try { await api("POST", "/api/launch-runs", { plan }); msg("✓ Relaunching (fresh start, same build and args)"); await lnLoadRuns(); }
+        catch(err) { msg("✕ " + err.message); }
+      }, "Start the app again on this device with the same build and launch settings"),
+      btn("■ Stop this device", "sec", async () => {
+        try { await api("POST", `/api/launch-runs/${run.id}/entries/${e.idx}/stop`); msg("✓ Stopped on this device"); await lnLoadRuns(); }
+        catch(err) { msg("✕ " + err.message); }
+      }, "Stop the app and its log here; the run's other devices keep going"),
+      btn("+15 min", "sec", async () => {
+        try { await api("POST", `/api/launch-runs/${run.id}/extend`, { minutes: 15 }); msg("✓ Run extended"); await lnLoadRuns(); }
+        catch(err) { msg("✕ " + err.message); }
+      }),
+      btn("■ Stop run", "danger", async () => {
+        if (!confirm(`Stop the whole run “${run.name}” on all its devices?`)) return;
+        try { await api("POST", `/api/launch-runs/${run.id}/stop`); msg("✓ Run stopping"); await lnLoadRuns(); }
+        catch(err) { msg("✕ " + err.message); }
+      }));
+  }
+  if (isVirt(d) && d.booted) ctl.append(btn("⏻ Shut down", "sec", async () => {
+    if (!confirm(`Shut down ${d.name}?` + (run ? " Its app in this run stops." : ""))) return;
+    try { await api("POST", `/api/devices/${encodeURIComponent(id)}/virtual`, { action: "shutdown", force: true });
+          msg("✓ Shut down"); await loadDevices(); await lnLoadRuns(); }
+    catch(err) { msg("✕ " + err.message); }
+  }));
+  ctl.append(btn("Install / device…", "sec", async () => { rvClose(); openDevicePanel(id); },
+                 "The device panel: install another build, boot, erase, delete"));
+}
+function openRunView(devId) {
+  rvClose();
+  RV.dev = devId; RV.runId = "__none__"; RV.idx = -1;
+  $("rvMsg").textContent = ""; $("rvImg").removeAttribute("src"); $("rvShotAge").textContent = "";
+  try { $("rvHide").value = localStorage.getItem("ubs_log_hide") || ""; } catch(e) {}
+  $("rvShow").value = "";
+  $("runView").style.display = "flex";
+  rvRefresh(); rvShot();
+  const my = ++RV.seq;
+  RV.timer = setInterval(async () => {
+    if (RV.seq !== my) return;
+    rvShot();
+    if (Date.now() % 4000 < 2000) { await lnLoadRuns(); if (RV.seq === my) rvRefresh(); }
+  }, 2000);
+}
+function rvClose() {
+  RV.seq++; clearInterval(RV.timer); RV.timer = null;
+  if (RV.es) { RV.es.close(); RV.es = null; }
+  if (RV.url) { URL.revokeObjectURL(RV.url); RV.url = ""; }
+  RV.dev = null;
+  $("runView").style.display = "none";
+}
+$("rvClose").onclick = rvClose;
+$("runView").onclick = (ev) => { if (ev.target === $("runView")) rvClose(); };
+$("rvLogFull").onclick = () => {
+  const runId = RV.runId, idx = RV.idx; if (!runId || runId === "__none__") return;
+  rvClose(); lnOpenRunLink(runId, idx).then(() => $("lnLogCard").scrollIntoView({ behavior: "smooth" }));
+};
 // #run=<id>[&dev=<n>] (the project card's "Last deploy log"): open the run on
 // the Launch tab and that device's log (the first device with one if no n).
 async function lnOpenRunLink(id, idx) {
@@ -3006,9 +4041,39 @@ function lnFlush() {
   pre.textContent = lnLines.join("\n") + "\n";
   if (near) pre.scrollTop = pre.scrollHeight;
 }
+// Show / hide filters search the WHOLE log file on the server (not just the
+// lines the live view keeps); a filtered view is a snapshot — Filter again to
+// refresh, ✕ Live to go back to following the log.
+const LNF = { r: null, e: null, kind: "" };
+async function lnApplyFilter() {
+  const { r, e, kind } = LNF; if (!r) return;
+  const show = $("lnLogShow").value.trim(), hide = $("lnLogHide").value.trim();
+  try { localStorage.setItem("ubs_log_hide", hide); } catch(err) {}
+  if (!show && !hide) return lnOpenLog(r, e, kind);
+  if (lnEs) { lnEs.close(); lnEs = null; }
+  $("lnLogState").textContent = "searching the whole log…";
+  try {
+    const q = new URLSearchParams({ kind, show, hide });
+    const txt = await (await fetch(`/api/launch-runs/${r.id}/logs/${e.idx}/raw?${q}`)).text();
+    const nl = txt.indexOf("\n");
+    $("lnLogState").textContent = (nl > 0 ? txt.slice(2, nl) : "no matches") + " — a snapshot; Filter again to refresh, ✕ Live to follow the log";
+    $("lnLog").textContent = nl > 0 ? txt.slice(nl + 1) : "";
+    $("lnLog").scrollTop = $("lnLog").scrollHeight;
+    $("lnLogClear").style.display = "";
+  } catch(err) { $("lnLogState").textContent = "filter failed: " + err.message; }
+}
+$("lnLogFilter").onclick = lnApplyFilter;
+for (const id of ["lnLogShow", "lnLogHide"]) $(id).addEventListener("keydown", ev => { if (ev.key === "Enter") lnApplyFilter(); });
+$("lnLogClear").onclick = () => { $("lnLogShow").value = ""; $("lnLogHide").value = "";
+  if (LNF.r) lnOpenLog(LNF.r, LNF.e, LNF.kind); };
+try { $("lnLogHide").value = localStorage.getItem("ubs_log_hide") || ""; } catch(err) {}
+
 function lnOpenLog(r, e, kind) {
   if (lnEs) lnEs.close();
   lnLines = []; lnPending = [];
+  Object.assign(LNF, { r, e, kind });
+  $("lnLogClear").style.display = "none";
+  $("lnLogDl").href = `/api/launch-runs/${r.id}/logs/${e.idx}/raw?kind=${kind}&download=1`;
   const what = { device: "device log", deploy: "deploy log", crash: "crash buffer" }[kind];
   $("lnLogTitle").textContent = `${e.device_name} · ${what} · ${r.name}`;
   $("lnLogRaw").href = `/api/launch-runs/${r.id}/logs/${e.idx}/raw?kind=${kind}`;
@@ -3043,7 +4108,7 @@ setInterval(() => { if (lnVisible() || ++lnPollN % 5 === 0) lnLoadRuns(); }, 300
 setInterval(() => { if (lnVisible() && $("lnModal").style.display === "none") lnResolve(); }, 15000);
 
 function esc(s){ return (s||"").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-loadLaunchProfiles().then(loadProjects).then(async () => { await loadDevices(); lnInit(); loadProjectStatus(false); openBuildFromHash(); });
+loadLaunchProfiles().then(loadGroups).then(loadProjects).then(async () => { await loadDevices(); lnInit(); loadProjectStatus(false); openBuildFromHash(); });
 // ---- host utilisation bar (sticky, top of page) -------------------------- //
 // CPU / memory / disk of the build machine with ~10 min sparklines. The pill
 // sums it up: how much headroom is there for another build or project?
@@ -3174,6 +4239,7 @@ refreshStatus();
 setInterval(refreshStatus, 4000);  // keep the page live without a reload
 setInterval(() => { if ($("picker").style.display === "none" && $("devPanel").style.display === "none"
                          && $("lnModal").style.display === "none") loadDevices(); }, 15000);
+setInterval(() => { if ($("runView").style.display !== "none") loadDevices(); }, 8000);
 </script>
 </body>
 </html>

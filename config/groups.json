@@ -1,0 +1,43 @@
+{
+  "23876ddf9c0f": {
+    "id": "23876ddf9c0f",
+    "name": "voxelmage_gitea",
+    "repo_url": "http://terronas:3000/ken/voxelmage_gitea.git",
+    "settings": {
+      "pre_build_steps": [
+        {
+          "name": "scripting defines",
+          "type": "executeMethod",
+          "value": "VoxelMage.EditorTools.CIBuild.SetScriptingDefines",
+          "enabled": true
+        },
+        {
+          "name": "blob + addressables",
+          "type": "executeMethod",
+          "value": "VoxelMage.EditorTools.CIBuild.BuildBlobAndAddressables",
+          "enabled": true
+        },
+        {
+          "name": "ccd upload",
+          "type": "shell",
+          "value": "ugs ccd entries sync \"$UBS_REMOTE_BUILD_PATH\" -p \"$UBS_CCD_PROJECT_ID\" -e \"$UBS_CCD_ENVIRONMENT\" -b \"$UBS_CCD_BUCKET\" --create-release",
+          "enabled": true
+        }
+      ],
+      "merge_from": "main",
+      "ccd_project_id": "6d3cff3a-b1dd-45dd-b46d-1145bf3bf8e0",
+      "ccd_environment": "beta",
+      "android_build_aab": false,
+      "bump_version_from_devices": true,
+      "webhook_deploys": true,
+      "reclaim_disk": true,
+      "clean_ignored": false,
+      "auto_distribute": false
+    },
+    "devices": [
+      "00008130-001125843C93803A",
+      "91QY17RFD",
+      "2G0YC1ZF8G0JQR"
+    ]
+  }
+}
