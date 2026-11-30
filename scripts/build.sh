@@ -306,6 +306,9 @@ launch_android_app() {
     launch_android_app_with_args "$serial" "$PLAN_ARGS"
     return 0
   fi
+  # Force-stop first so this is always a fresh start, never a resume of a
+  # session already running (same as `am start -S` in the args path).
+  "$ADB" -s "$serial" shell am force-stop "$UBS_BUNDLE_ID" >/dev/null 2>&1 || true
   "$ADB" -s "$serial" shell monkey -p "$UBS_BUNDLE_ID" \
     -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 \
     || log "  (launch failed — start it from the device; on Quest: Library → Unknown Sources)"
@@ -314,9 +317,10 @@ launch_android_app() {
 # Install a .app to the device, classifying failures so we retry only the
 # transient ones. Returns 0 on success, 1 on give-up.
 install_app_to_device() {
-  local app="$1" udid="$2" attempt out
+  local app="$1" udid="$2" attempt=0 out uninstalled=0
   log "Installing $app to $udid"
-  for attempt in 1 2 3; do
+  while (( attempt < 3 )); do
+    attempt=$((attempt + 1))
     # Capture output so we can read the REAL reason (devicectl buries it inside
     # a generic 3002). tee keeps it visible in the live log too.
     out="$(xcrun devicectl device install app --device "$udid" "$app" 2>&1)"
@@ -340,6 +344,17 @@ install_app_to_device() {
       echo "  This is a build-packaging bug, not a device issue. Rebuild is required." >&2
       return 1
     fi
+    # The copy already on the phone blocks this one (signed by another team /
+    # different entitlements, or iOS refuses the replacement). Uninstalling
+    # fixes that; opt-in (UBS_UNINSTALL_ON_CONFLICT, always on for launch runs)
+    # because it wipes the app's data. At most once per install.
+    if [[ "$uninstalled" == "0" && "${UBS_UNINSTALL_ON_CONFLICT:-0}" == "1" && -n "${UBS_BUNDLE_ID:-}" ]] \
+       && printf '%s' "$out" | grep -qiE "installed application|already installed|MismatchedApplicationIdentifierEntitlement|upgrade|downgrade"; then
+      log "Installed ${UBS_BUNDLE_ID} on $udid blocks this build — uninstalling (app data is wiped) and reinstalling"
+      xcrun devicectl device uninstall app --device "$udid" "$UBS_BUNDLE_ID" 2>&1 | sed 's/^/    /' || true
+      uninstalled=1; attempt=$((attempt - 1))
+      continue
+    fi
     if printf '%s' "$out" | grep -qiE "This application's application-identifier entitlement|does not match|provisioning profile"; then
       log "INSTALL FAILED: signing/provisioning mismatch — rebuild required."
       printf '%s\n' "$out" | grep -iE "entitlement|provisioning|identifier" | head -4 | sed 's/^/    /' >&2
@@ -348,6 +363,7 @@ install_app_to_device() {
       return 1
     fi
     # Otherwise treat as transient (sleep/lock/network) and retry.
+    (( attempt < 3 )) || break
     log "Install attempt $attempt failed (transient). Make sure the phone is unlocked & awake. Retrying in 5s…"
     sleep 5
   done

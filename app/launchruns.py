@@ -487,7 +487,8 @@ class LaunchRuns:
                  f"auto-stop after {run['settings']['timeout_minutes']} min"
                  f" · {'stop apps' if run['settings']['stop_apps'] else 'leave apps running'} at the end"
                  f" · logs {'captured' if run['settings']['capture_logs'] else 'not captured'}"
-                 f" · {'install + launch' if run['settings']['install'] else 'launch only'}", ""]
+                 f" · {'install + launch' if run['settings']['install'] else 'launch only'}"]
+        lines += [f"took over: {n}" for n in run.get("took_over") or []] + [""]
         for e in run["entries"]:
             launch = e.get("profile") or ("custom" if e.get("args") else "plain launch")
             bits = [b for b in (e.get("args"), f"keep awake {e['keep_awake_minutes']} min"
@@ -517,6 +518,53 @@ class LaunchRuns:
         if ev:
             ev.set()
         return run
+
+    async def release_devices(self, dev_ids, reason: str, wait_s: float = 90) -> list:
+        """Free these devices from whatever active runs hold them, so a new
+        launch can take them over (a launch is a synchronized fresh load, so it
+        always wins over an earlier session). A run whose every live entry is
+        on these devices is stopped outright; otherwise only the overlapping
+        entries are ended (app stopped, log closed) and the rest keep going.
+        Returns a note per run touched. Waits until the devices are free."""
+        want = set(dev_ids)
+        notes, waits = [], []
+        for run in list(self.active.values()):
+            live = [e for e in run["entries"] if e["state"] in ACTIVE_ENTRY]
+            mine = [e for e in live if e["device"] in want]
+            if not mine:
+                continue
+            name = run.get("name") or run["id"]
+            # Deploys mid-flight are only safely ended by stopping the run
+            # (their runner is killed as a process group in _finish).
+            if len(mine) == len(live) or any(e["state"] != "running" for e in mine):
+                try:
+                    self.request_stop(run["id"], reason)
+                except KeyError:
+                    continue
+                t = self._tasks.get(run["id"])
+                if t:
+                    waits.append(t)
+                notes.append(f"stopped earlier run “{name}”")
+            else:
+                for e in mine:
+                    # Out of ACTIVE_ENTRY first so _monitor leaves it alone and
+                    # busy_devices() frees it while the app is being stopped.
+                    e["state"] = "releasing"
+                for e in mine:
+                    try:
+                        await self._finish_entry(run, e, reason)
+                    except Exception as ex:
+                        self._end_entry(run, e, "stopped", f"{reason} ({ex!r})"[:200])
+                ev = self._wake.get(run["id"])
+                if ev:
+                    ev.set()
+                notes.append(f"took {', '.join(e['device_name'] for e in mine)} from run “{name}”")
+        if waits:
+            await asyncio.wait([asyncio.shield(t) for t in waits], timeout=wait_s)
+        deadline = _now() + 5
+        while want & set(self.busy_devices()) and _now() < deadline:
+            await asyncio.sleep(0.25)
+        return notes
 
     def extend(self, run_id: str, minutes: int) -> dict:
         run = self.active.get(run_id)
@@ -591,7 +639,12 @@ class LaunchRuns:
             "UBS_LAUNCH_PLAN": plan_file,
             "UBS_QUEST_SERIALS": transport if e.get("kind") == "quest" else "",
             "UBS_HELD_AWAKE": " ".join(self.ctx.held_awake()) if android else "",
-            "UBS_UNINSTALL_ON_CONFLICT": "1" if e.get("uninstall_on_conflict") else "0",
+            # Launch runs put exactly the chosen build on every device: if the
+            # installed copy blocks it (newer versionCode that -d can't get past,
+            # different signing key / team), uninstall and reinstall. Wipes the
+            # app's data. Deploy-log runs keep the project's own setting.
+            "UBS_UNINSTALL_ON_CONFLICT": "1" if (run.get("origin", "launch") == "launch"
+                                                or e.get("uninstall_on_conflict")) else "0",
         })
         return env
 

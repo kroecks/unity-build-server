@@ -1455,9 +1455,16 @@ def _plan_body(body: dict) -> dict:
 async def _start_run(plan: dict) -> dict:
     await DEVICES.scan(max_age=0)        # fresh: reconnects WiFi headsets too
     entries = resolve_run_entries(plan)
+    # A launch is a synchronized fresh load: it takes its devices over from any
+    # earlier run still holding them (usually the previous launch of this plan)
+    # instead of skipping them.
+    name = plan.get("name") or "Launch"
+    took = await LAUNCH_RUNS.release_devices(
+        [e["device"] for e in entries if e["state"] == "pending"], f"replaced by launch “{name}”")
     try:
-        run = LAUNCH_RUNS.start(plan.get("name") or "Launch", plan.get("id") or "",
-                                launchruns.clean_settings(plan), entries)
+        run = LAUNCH_RUNS.start(name, plan.get("id") or "",
+                                launchruns.clean_settings(plan), entries,
+                                extra={"took_over": took} if took else None)
     except launchruns.Conflict as e:
         raise HTTPException(status_code=409, detail=str(e))
     except launchruns.PlanError as e:
@@ -1489,7 +1496,9 @@ async def api_launch_plan_resolve(request: Request):
     for r in entries:
         r.pop("project_dir", None); r.pop("artifact", None)
         if r["device"] in busy and r["state"] == "pending":
-            r["state"] = "busy"; r["note"] = f"in launch run “{busy[r['device']]}”"
+            # Still launchable: starting the run takes the device over.
+            r["takeover"] = busy[r["device"]]
+            r["note"] = f"still running in “{busy[r['device']]}” — launching will stop it there"
     return {"entries": entries}
 
 

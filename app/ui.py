@@ -418,7 +418,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <input id="lnTimeout" type="number" min="1" max="720" step="1" value="30" style="flex:0 0 110px">
           <small class="hint" style="flex:1">The run ends then: log tails stop and (below) the apps are stopped. Max 12 h; “+15 min” on a running run extends it.</small>
         </div>
-        <label class="toggle"><input type="checkbox" id="lnInstall" checked> Install the build first <small class="hint">(untick: launch what's already on each device)</small></label>
+        <label class="toggle"><input type="checkbox" id="lnInstall" checked> Install the build first <small class="hint">(replaces whatever is on the device — a newer version or a different signing key is uninstalled first, which wipes the app's data; untick: launch what's already on each device)</small></label>
         <label class="toggle"><input type="checkbox" id="lnCapture" checked> Capture each device's log <small class="hint">(logcat / iOS console, saved with the run)</small></label>
         <label class="toggle"><input type="checkbox" id="lnStopApps" checked> Stop the apps when the run ends</label>
       </details>
@@ -2656,7 +2656,7 @@ function lnRenderEntries() {
         <select data-l="lp" aria-label="Launch configuration">${lpOptions(e.profile, [["", "▶ no arguments"]])}
           <option value="${LP_CUSTOM}" ${!e.profile && e.args ? "selected" : ""}>${!e.profile && e.args ? esc("Custom: " + e.args) : "Custom…"}</option></select>
         ${r && r.state !== "pending" ? `<div class="ln-warn">⚠ ${esc(r.note || r.state)} — this device will be skipped</div>`
-          : r && r.note ? `<div class="ln-warn">${esc(r.note)}</div>` : ""}
+          : r && r.note ? `<div class="ln-warn">${r.takeover ? "↻ " : ""}${esc(r.note)}</div>` : ""}
       </div>
       <button class="sec" data-a="rm" title="Remove from the manifest">✕</button>`;
     const sel = row.querySelector("select");
@@ -2674,7 +2674,8 @@ function lnRenderEntries() {
   const ready = LN.entries.filter(e => (LN.resolved[e.device] || {}).state === "pending").length;
   $("lnGo").disabled = !n;
   $("lnGo").textContent = !n ? "▶ Launch" : `▶ Launch on ${ready || n} device${(ready || n) > 1 ? "s" : ""}`
-    + (Object.keys(LN.resolved).length && ready < n ? ` (${n - ready} skipped)` : "");
+    + (Object.keys(LN.resolved).length && ready < n ? ` (${n - ready} skipped)` : "")
+    + (LN.entries.some(e => (LN.resolved[e.device] || {}).takeover) ? " · restarts running apps" : "");
   lnDirty();
 }
 function lnChanged() { lnRenderEntries(); lnResolveSoon(); }
