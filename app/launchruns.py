@@ -28,9 +28,20 @@ shutdown_virtual). iOS Simulators skip build.sh: the app is installed and
 launched with `simctl` (console via `simctl launch --console-pty`). Android
 emulators go through build.sh's adb path like any Android device.
 
+SCREEN RECORDING (setting record_screens, off by default): the server records
+each device's screen from the outside, so the app pays nothing for it and a
+crash is on the video (the recorder outlives the app; it keeps going
+RECORD_TAIL_S after the entry ends). iOS Simulators use `simctl io
+recordVideo`; Android devices and emulators use scrcpy (encoded on the device's
+hardware encoder, sized by Ctx.record). Physical iOS devices aren't recorded.
+A recorder is stopped with SIGINT so the mp4 is finalized; one that dies while
+the app runs (adb over WiFi drops) is restarted as a new segment. Each segment
+keeps the wall-clock time its first frame was written, for lining up devices
+and logs on a timeline.
+
 Everything a run produced stays in <log_dir>/runs/<run id>/ — run.json, each
-device's deploy log, device log and (Android) crash buffer — and downloads as
-one zip. Old runs are pruned (keep_launch_runs).
+device's deploy log, device log, (Android) crash buffer and screen recordings
+(devNN-screen-MM.mp4) — and the logs download as one zip. Old runs are pruned (keep_launch_runs).
 
 Nothing logs indefinitely: a run always has a timeout (max TIMEOUT_MAX_MIN),
 each device log is capped (launch_log_max_mb), and a server restart picks the
@@ -57,6 +68,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import devices as devmod
+from . import logtimeline
 from .devices import VIRTUAL_KINDS
 
 TIMEOUT_MAX_MIN = 12 * 60
@@ -78,6 +90,13 @@ TAIL_RESTARTS_MAX = 20
 # end_on_disconnect: how long an Android device may stay unreachable before
 # its entry ends as "device disconnected" (adb over WiFi blips are shorter).
 DISCONNECT_GRACE_S = 90.0
+# Screen recording: keep recording this long after an entry ends (the crash /
+# app closing / home screen), give up restarting a dead recorder after this
+# many tries, and wait this long between tries.
+RECORD_TAIL_S = 5.0
+REC_RESTARTS_MAX = 10
+REC_RETRY_S = 10.0
+REC_STOP_WAIT_S = 20.0
 
 
 class PlanError(ValueError):
@@ -152,6 +171,8 @@ def clean_settings(x: dict) -> dict:
         "end_on_disconnect": bool(x.get("end_on_disconnect", False)),
         # Shut down the simulators / emulators this run booted when it ends.
         "shutdown_virtual": bool(x.get("shutdown_virtual", True)),
+        # Record each device's screen (simulators, Android; not physical iOS).
+        "record_screens": bool(x.get("record_screens", False)),
     }
 
 
@@ -270,6 +291,11 @@ class Ctx:
     log_max_bytes: int = 100 * 1024 * 1024
     keep_runs: int = 30
     parallel: int = 4
+    # Screen recording: scrcpy's path ("" = not installed) and the Android
+    # encoding settings; a recording segment is stopped past record_max_bytes.
+    scrcpy: Callable[[], str] = staticmethod(lambda: "")
+    record: dict = {"max_size": 1280, "max_fps": 15, "bit_rate": "2M"}
+    record_max_bytes: int = 2000 * 1024 * 1024
 
 
 def _now() -> float:
@@ -376,7 +402,8 @@ class LaunchRuns:
 
     def log_path(self, run_id: str, idx: int, kind: str) -> Path:
         names = {"deploy": f"dev{idx:02d}-deploy.log", "device": f"dev{idx:02d}-device.log",
-                 "crash": f"dev{idx:02d}-crash.txt"}
+                 "crash": f"dev{idx:02d}-crash.txt", "record": f"dev{idx:02d}-record.log",
+                 "clock": f"dev{idx:02d}-device.clock"}
         if kind not in names:
             raise KeyError(kind)
         return self.run_dir(run_id) / names[kind]
@@ -406,11 +433,15 @@ class LaunchRuns:
         d["remaining_s"] = (max(0, round(run["deadline"] - now))
                             if run.get("state") != "done" and run.get("deadline") else None)
         for e in d["entries"]:
+            e["recording"] = bool(e.get("rec_pid")) and run.get("state") != "done"
             for k in ("deploy_pid", "tail_pid", "exit_misses", "tail_restarts", "next_exit_poll",
-                      "unreachable_since", "booted_by_run"):
+                      "unreachable_since", "booted_by_run", "rec_pid", "rec_restarts", "next_rec_try"):
                 e.pop(k, None)
-            for kind in ("deploy", "device", "crash"):
+            for kind in ("deploy", "device", "crash", "record"):
                 e[f"{kind}_bytes"] = _size(self.log_path(run["id"], e["idx"], kind))
+            for seg in e.get("recordings") or []:
+                seg.pop("pid", None)
+                seg["bytes"] = _size(self.run_dir(run["id"]) / seg["file"])
         return d
 
     def list(self, limit: int = 30) -> dict:
@@ -516,7 +547,9 @@ class LaunchRuns:
                  f"auto-stop after {run['settings']['timeout_minutes']} min"
                  f" · {'stop apps' if run['settings']['stop_apps'] else 'leave apps running'} at the end"
                  f" · logs {'captured' if run['settings']['capture_logs'] else 'not captured'}"
-                 f" · {'install + launch' if run['settings']['install'] else 'launch only'}"]
+                 f" · {'install + launch' if run['settings']['install'] else 'launch only'}"
+                 + (" · screens recorded (devNN-screen-MM.mp4, not in the zip)"
+                    if run['settings'].get('record_screens') else "")]
         lines += [f"took over: {n}" for n in run.get("took_over") or []] + [""]
         for e in run["entries"]:
             launch = e.get("profile") or ("custom" if e.get("args") else "plain launch")
@@ -535,6 +568,34 @@ class LaunchRuns:
         self._wake[run["id"]] = asyncio.Event()
         t = asyncio.get_running_loop().create_task(self._drive(run))
         self._tasks[run["id"]] = t
+        asyncio.get_running_loop().create_task(self._log_clock(run))
+
+    async def _log_clock(self, run: dict) -> None:
+        """While the run is active, note every SAMPLE_S when each device log
+        grew ("time size" lines in devNN-device.clock), so any line of it can
+        be put on the same clock as the screen recordings, iOS console logs
+        included (they carry no timestamps)."""
+        rid = run["id"]
+        last: dict = {}
+        if not run["settings"].get("capture_logs"):
+            return
+        for e in run["entries"]:              # resuming: carry on from the file
+            pts = logtimeline.read_clock(self.log_path(rid, e["idx"], "clock"))
+            if pts:
+                last[e["idx"]] = pts[-1][1]
+        while rid in self.active:
+            now = _now()
+            for e in run["entries"]:
+                n = _size(self.log_path(rid, e["idx"], "device"))
+                if n and n != last.get(e["idx"]):
+                    last[e["idx"]] = n
+                    _append(self.log_path(rid, e["idx"], "clock"), f"{now:.3f} {n}\n")
+            await asyncio.sleep(logtimeline.SAMPLE_S)
+        now = _now()                          # the last lines, written as it ended
+        for e in run["entries"]:
+            n = _size(self.log_path(rid, e["idx"], "device"))
+            if n and n != last.get(e["idx"]):
+                _append(self.log_path(rid, e["idx"], "clock"), f"{now:.3f} {n}\n")
 
     # ---- control ---------------------------------------------------------- #
     def request_stop(self, run_id: str, reason: str = "stopped") -> dict:
@@ -628,6 +689,7 @@ class LaunchRuns:
                     await self._finish(run, reason, deploys)
                     return
                 await self._monitor(run)
+                await self._reap_recorders(run)
                 # A simulator / emulator whose entry is over frees its boot
                 # slot now, so entries still waiting for one can start.
                 await self._shutdown_virtual(run, only_ended=True)
@@ -737,6 +799,9 @@ class LaunchRuns:
                         plan_file = str(pf)
                     if run["settings"]["capture_logs"]:
                         await self._start_android_tail(run, e, clear=True)
+                # Before build.sh, which also launches the app: the video
+                # shows the app starting up.
+                await self._start_recorder(run, e)
                 exit_path.unlink(missing_ok=True)
                 try:
                     with open(dlog, "ab") as lf:
@@ -770,6 +835,7 @@ class LaunchRuns:
             return
         # Launched (Android, by build.sh) / launch now (iOS device / Simulator).
         if e["platform"] == "ios":
+            await self._start_recorder(run, e)      # sims; notes the skip on devices
             ok = await (self._launch_sim(run, e) if e.get("kind") == "ios-sim" else self._launch_ios(run, e))
             if not ok:
                 return
@@ -903,13 +969,19 @@ class LaunchRuns:
             args = shlex.split(e.get("args") or "")
         except ValueError:
             args = (e.get("args") or "").split()
+        # devicectl parses anything dash-prefixed after the bundle id as its OWN
+        # options (-DLevel=… → "-D -L -e …"), so app args must follow "--".
+        if args:
+            args = ["--", *args]
         base = ["xcrun", "devicectl", "device", "process", "launch", "--terminate-existing",
                 "--device", udid]
         if not e.get("bundle_id"):
             self._end_entry(run, e, "failed", "project has no bundle id to launch")
             return False
+        # "--" ends devicectl's own options: without it, app arguments such as
+        # -APAutoPlayMode are read as devicectl flags (-A -P … -t <seconds>).
         if run["settings"]["capture_logs"]:
-            cmd = base[:5] + ["--console"] + base[5:] + [e["bundle_id"], *args]
+            cmd = base[:5] + ["--console"] + base[5:] + ["--", e["bundle_id"], *args]
             dev_log = self.log_path(rid, idx, "device")
             _append(dev_log, f"=== {e['device_name']} · {e['bundle_id']} · console from {time.ctime()} ===\n"
                              f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
@@ -923,7 +995,7 @@ class LaunchRuns:
             e["tail_pid"] = p.pid
             self._procs[(rid, idx, "tail")] = p
             return True
-        rc, out = await devmod._run(base + [e["bundle_id"], *args], timeout=60)
+        rc, out = await devmod._run(base + ["--", e["bundle_id"], *args], timeout=60)
         _append(self.log_path(rid, idx, "deploy"), f"\n$ devicectl process launch\n{out}\n")
         if rc != 0:
             self._end_entry(run, e, "failed", "launch failed — see the deploy log")
@@ -999,6 +1071,196 @@ class LaunchRuns:
         self._save(run)
         self._progress(run, e, f"{state}: {note}")
 
+    # ---- screen recording ---------------------------------------------------- #
+    def _record_problem(self, e: dict) -> str:
+        """Why this entry can't be recorded ("" = it can)."""
+        if e.get("kind") == "ios-sim":
+            return "" if self._sim_set() else "the iOS Simulator isn't set up on this server"
+        if e["platform"] == "android":
+            return "" if self.ctx.scrcpy() else ("scrcpy isn't installed on the build machine "
+                                                 "(brew install scrcpy, or set scrcpy_path)")
+        return "screen recording isn't available for physical iOS devices"
+
+    def _rec_alive(self, run: dict, e: dict) -> bool:
+        p = self._procs.get((run["id"], e["idx"], "rec"))
+        if p is not None:
+            return p.poll() is None
+        needle = "recordVideo" if e.get("kind") == "ios-sim" else "scrcpy"
+        return _pid_alive(e.get("rec_pid", 0), needle)
+
+    def _rec_cmd(self, run: dict, e: dict, out: Path) -> tuple[list, Optional[dict]]:
+        target = self._transport(e)
+        if e.get("kind") == "ios-sim":
+            udid = e.get("transport") or e["device"].split(":", 1)[-1]
+            # h264, not simctl's default HEVC: plays in every browser.
+            return (["xcrun", "simctl", "--set", self._sim_set(), "io", udid, "recordVideo",
+                     "--codec=h264", "--force", str(out)], None)
+        r = {"max_size": 1280, "max_fps": 15, "bit_rate": "2M", **(self.ctx.record or {})}
+        env = os.environ.copy()
+        env["ADB"] = self.ctx.adb()               # the same adb (and server) we use
+        cmd = [self.ctx.scrcpy(), "-s", target, "--no-window", "--no-audio", "--no-control",
+               f"--max-size={int(r['max_size'])}", f"--max-fps={int(r['max_fps'])}",
+               f"--video-bit-rate={r['bit_rate']}", f"--record={out}"]
+        return cmd, env
+
+    async def _start_recorder(self, run: dict, e: dict) -> None:
+        """Start (or, after it died, restart as a new segment) this entry's
+        screen recorder, if the run records screens."""
+        if not run["settings"].get("record_screens") or self._rec_alive(run, e):
+            return
+        rid, idx = run["id"], e["idx"]
+        rlog = self.log_path(rid, idx, "record")
+        why = self._record_problem(e)
+        if why:
+            if not e.get("rec_skipped"):
+                e["rec_skipped"] = why
+                _append(rlog, f"=== {e['device_name']}: not recorded — {why} ===\n")
+                self._save(run)
+            return
+        segs = e.setdefault("recordings", [])
+        n = len(segs) + 1
+        out = self.run_dir(rid) / f"dev{idx:02d}-screen-{n:02d}.mp4"
+        cmd, env = self._rec_cmd(run, e, out)
+        _append(rlog, f"\n=== {e['device_name']} · segment {n} · {time.ctime()} ===\n"
+                      f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
+        log_pos = _size(rlog)
+        try:
+            with open(rlog, "ab") as lf:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, env=env,
+                                     start_new_session=True, close_fds=True)
+        except Exception as ex:
+            _append(rlog, f"(could not start the recorder: {ex!r})\n")
+            e["rec_skipped"] = f"recorder didn't start: {ex!r}"[:200]
+            self._save(run)
+            return
+        seg = {"n": n, "file": out.name, "spawned_at": _now(), "started_at": None,
+               "ended_at": None, "pid": p.pid, "complete": None}
+        segs.append(seg)
+        e["rec_pid"] = p.pid
+        e.pop("rec_skipped", None)
+        self._procs[(rid, idx, "rec")] = p
+        self._save(run)
+        asyncio.get_running_loop().create_task(self._watch_rec_start(run, e, seg, out, rlog, log_pos))
+
+    async def _watch_rec_start(self, run: dict, e: dict, seg: dict, out: Path,
+                               rlog: Path, log_pos: int) -> None:
+        """Pin down when the first frame was written (the video's t=0): the
+        recorder's "Recording started" line, or the file starting to grow,
+        whichever comes first. Falls back to the spawn time."""
+        deadline = _now() + 30
+        while _now() < deadline and seg.get("pid") and not seg.get("started_at"):
+            try:
+                with open(rlog, "rb") as f:
+                    f.seek(log_pos)
+                    started = b"recording started" in f.read(65536).lower()
+            except OSError:
+                started = False
+            if started or _size(out) > 0:
+                seg["started_at"] = _now()
+                break
+            await asyncio.sleep(0.1)
+        if not seg.get("started_at"):
+            seg["started_at"] = seg["spawned_at"]
+            seg["start_estimated"] = True
+        self._save(run)
+
+    def _close_segment(self, run: dict, e: dict, ended_at: float, complete: bool, note: str = "") -> None:
+        segs = e.get("recordings") or []
+        seg = segs[-1] if segs else None
+        if seg and seg.get("pid"):
+            seg["pid"] = 0
+            seg["ended_at"] = ended_at
+            seg["complete"] = complete
+            seg["bytes"] = _size(self.run_dir(run["id"]) / seg["file"])
+            if not seg.get("started_at"):
+                seg["started_at"] = seg["spawned_at"]
+                seg["start_estimated"] = True
+            _append(self.log_path(run["id"], e["idx"], "record"),
+                    f"=== segment {seg['n']} ended {time.ctime(ended_at)}"
+                    f" · {seg['bytes'] / 1048576:.1f} MB{' · ' + note if note else ''} ===\n")
+        e["rec_pid"] = 0
+        self._procs.pop((run["id"], e["idx"], "rec"), None)
+        self._save(run)
+
+    async def _stop_recorder(self, run: dict, e: dict, tail: bool = False, note: str = "") -> None:
+        """Stop the recorder so it finalizes the mp4 (SIGINT, like ^C), escalating
+        if it hangs. tail: first let it run until RECORD_TAIL_S after the entry
+        ended, so the video shows what happened as the app closed."""
+        pid = e.get("rec_pid") or 0
+        if not pid:
+            return
+        if tail:
+            wait = (e.get("ended_at") or _now()) + RECORD_TAIL_S - _now()
+            if wait > 0:
+                await asyncio.sleep(min(wait, RECORD_TAIL_S))
+        if not e.get("rec_pid"):
+            return                                  # stopped by someone else meanwhile
+        stop_at = _now()
+        clean = True
+        if self._rec_alive(run, e):
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                t_end = _now() + (REC_STOP_WAIT_S if sig == signal.SIGTERM else 3)
+                while self._rec_alive(run, e) and _now() < t_end:
+                    await asyncio.sleep(0.25)
+                if not self._rec_alive(run, e):
+                    break
+                clean = False
+                _killpg(pid, sig)
+            p = self._procs.get((run["id"], e["idx"], "rec"))
+            if p is not None:
+                try:
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
+        self._close_segment(run, e, stop_at, clean,
+                            note or ("" if clean else "recorder had to be killed — the file may not play"))
+
+    async def _reap_recorders(self, run: dict) -> None:
+        """Stop the recorders of entries that are over, once their tail is up."""
+        due = [e for e in run["entries"] if e.get("rec_pid") and e["state"] not in ACTIVE_ENTRY
+               and e["state"] != "releasing"
+               and _now() >= (e.get("ended_at") or 0) + RECORD_TAIL_S]
+        if due:
+            await asyncio.gather(*[self._stop_recorder(run, e) for e in due], return_exceptions=True)
+
+    async def _check_recorder(self, run: dict, e: dict) -> None:
+        """While the app runs: cap a segment's size; restart a recorder that
+        died (as a new segment) unless the device is unreachable."""
+        if not run["settings"].get("record_screens") or e.get("rec_skipped"):
+            return
+        segs = e.get("recordings") or []
+        if e.get("rec_pid"):
+            cap = int(self.ctx.record_max_bytes or 0)
+            if cap and segs and _size(self.run_dir(run["id"]) / segs[-1]["file"]) > cap:
+                await self._stop_recorder(run, e, note=f"size cap ({cap / 1048576:g} MB) — recording stopped")
+                e["rec_skipped"] = "recording stopped at its size cap"
+                self._save(run)
+                return
+            if self._rec_alive(run, e):
+                return
+            # Died on its own: its file ends wherever the recorder got to.
+            out = self.run_dir(run["id"]) / segs[-1]["file"] if segs else None
+            try:
+                ended = out.stat().st_mtime if out else _now()
+            except OSError:
+                ended = _now()
+            self._close_segment(run, e, ended, False, "recorder exited on its own")
+            e["next_rec_try"] = _now() + REC_RETRY_S
+            return
+        if not segs or e.get("unreachable_since") or _now() < e.get("next_rec_try", 0):
+            return
+        if e.get("rec_restarts", 0) >= REC_RESTARTS_MAX:
+            e["rec_skipped"] = f"recorder kept stopping (gave up after {REC_RESTARTS_MAX} restarts)"
+            self._save(run)
+            return
+        e["rec_restarts"] = e.get("rec_restarts", 0) + 1
+        e["next_rec_try"] = _now() + REC_RETRY_S
+        await self._start_recorder(run, e)
+
     # ---- while running ----------------------------------------------------- #
     async def _monitor(self, run: dict) -> None:
         cap = int(self.ctx.log_max_bytes or 0)
@@ -1016,6 +1278,7 @@ class LaunchRuns:
                 self._save(run)
             if e.get("log_capped"):
                 capture = False
+            await self._check_recorder(run, e)
             if e["platform"] == "ios":
                 if capture and e.get("tail_pid") and not self._tail_alive(run, e):
                     # --console returns when the app exits (or devicectl lost it).
@@ -1132,6 +1395,8 @@ class LaunchRuns:
                 await self._stop_tail(run, e)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*[self._stop_recorder(run, e, tail=True) for e in run["entries"]
+                               if e.get("rec_pid")], return_exceptions=True)
         await self._shutdown_virtual(run)
         run["state"] = "done"
         run["finished_at"] = _now()
@@ -1161,15 +1426,17 @@ class LaunchRuns:
         if not v or not run["settings"].get("shutdown_virtual", True):
             return
         if only_ended and not any(e.get("booted_by_run") and e["state"] not in ACTIVE_ENTRY
-                                  and e["state"] != "releasing" for e in run["entries"]):
+                                  and e["state"] != "releasing" and not e.get("rec_pid")
+                                  for e in run["entries"]):
             return
         others = {d for rid, r in self.active.items() if rid != run["id"]
                   for e in r["entries"] if e["state"] in ACTIVE_ENTRY for d in [e["device"]]}
         for e in run["entries"]:
             if not e.get("booted_by_run") or e["device"] in others:
                 continue
-            if only_ended and (e["state"] in ACTIVE_ENTRY or e["state"] == "releasing"):
-                continue
+            if only_ended and (e["state"] in ACTIVE_ENTRY or e["state"] == "releasing"
+                               or e.get("rec_pid")):
+                continue                          # still running, or its recorder is
             if v.owner(e["device"]) not in ("", f"run:{run['id']}"):
                 continue                          # booted by hand since, or another run owns it
             try:
@@ -1235,6 +1502,48 @@ class LaunchRuns:
             notes.append(f"resumed launch run {run['id']} ({run.get('name')})")
         return notes
 
+    # ---- playback ------------------------------------------------------------- #
+    def timeline(self, run_id: str) -> dict:
+        """Everything the playback view needs for one run: its time span, and
+        per device the recording segments, launch / end times, and the device
+        log's markers and offset<->time clock (see logtimeline)."""
+        run = self.get(run_id)
+        if not run:
+            raise KeyError(run_id)
+        now = _now()
+        live = run.get("state") != "done"
+        t0 = run.get("started_at") or now
+        t1 = now if live else (run.get("finished_at") or now)
+        ents = []
+        for e in run["entries"]:
+            idx = e["idx"]
+            segs = []
+            for g in e.get("recordings") or []:
+                seg_live = bool(g.get("pid")) and live
+                segs.append({"n": g["n"], "started_at": g.get("started_at") or g.get("spawned_at"),
+                             "ended_at": g.get("ended_at") or (now if seg_live else None),
+                             "live": seg_live, "complete": g.get("complete"),
+                             "start_estimated": bool(g.get("start_estimated")),
+                             "bytes": _size(self.run_dir(run_id) / g["file"])})
+                t1 = max(t1, segs[-1]["ended_at"] or 0)
+            start = e.get("launched_at") or t0
+            end = e.get("ended_at") or t1
+            log = logtimeline.analyze(self.log_path(run_id, idx, "device"),
+                                      self.log_path(run_id, idx, "clock"),
+                                      platform=e.get("platform") or "", start=start, end=end)
+            ents.append({"idx": idx, "device": e.get("device"), "kind": e.get("kind") or "",
+                         "device_name": e.get("device_name") or e.get("device"),
+                         "kind_label": e.get("kind_label") or e.get("kind") or "",
+                         "platform": e.get("platform") or "", "state": e.get("state"),
+                         "note": e.get("note") or "", "launched_at": e.get("launched_at"),
+                         "ended_at": e.get("ended_at"), "recordings": segs,
+                         "rec_skipped": e.get("rec_skipped") or "",
+                         "crash_bytes": _size(self.log_path(run_id, idx, "crash")), **log})
+        return {"id": run_id, "name": run.get("name") or "", "live": live, "now": now,
+                "started_at": t0, "finished_at": run.get("finished_at"), "t0": t0, "t1": t1,
+                "stop_reason": run.get("stop_reason") or "", "origin": run.get("origin") or "launch",
+                "record_screens": bool(run["settings"].get("record_screens")), "entries": ents}
+
     # ---- artifacts ------------------------------------------------------------ #
     def zip(self, run_id: str) -> Path:
         d = self.run_dir(run_id)
@@ -1248,7 +1557,8 @@ class LaunchRuns:
                  for e in run.get("entries", [])}
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             for f in sorted(d.iterdir()):
-                if not f.is_file() or f.name.endswith((".tmp", ".exit.json", ".phases.jsonl")) \
+                if not f.is_file() or f.name.endswith((".tmp", ".exit.json", ".phases.jsonl", ".mp4",
+                                                       ".timeline.json")) \
                         or f.name == "installed.txt":
                     continue
                 arc = f.name

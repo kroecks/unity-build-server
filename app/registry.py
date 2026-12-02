@@ -102,6 +102,7 @@ class Project:
     launch_profiles: list = field(default_factory=list)
     # behaviour
     webhook_deploys: bool = False       # does a git push also install to phone?
+    record_deploys: bool = False        # record the screens of the run after a deploy
     reclaim_disk: bool = True           # uninstall other editor versions when installing
     clean_ignored: bool = False         # git clean -fdx (nukes Library/) if true
     build_script_installed: bool = False  # has BuildScript.cs been dropped in?
@@ -202,6 +203,7 @@ INHERITABLE = [
     ("uninstall_on_conflict", "Uninstall & reinstall on conflict (wipes app data)", "bool", "android"),
     ("default_launch_profile", "Default launch profile", "profile", ""),
     ("webhook_deploys", "Deploy to default targets on git push", "bool", ""),
+    ("record_deploys", "Record device screens after a deploy", "bool", ""),
     ("reclaim_disk", "Uninstall other Unity versions to save space", "bool", ""),
     ("clean_ignored", "git clean -fdx (nukes Library/)", "bool", ""),
     ("auto_distribute", "Auto-upload webhook builds to TestFlight", "bool", "ios"),

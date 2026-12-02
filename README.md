@@ -397,6 +397,68 @@ Launch runs don't use the build queue, so they run while a Unity build is going.
 One global queue — only one Unity build runs at a time across all projects
 (two builds sharing a Library/ would corrupt it).
 
+### Screen recording
+
+Tick **Record each device's screen** in a plan's run settings. The build machine
+records each device from the outside, so the app pays nothing for it, and a
+crash shows up on the video: the recorder keeps going 5 s after the app exits.
+
+| Target | Recorder |
+|---|---|
+| iOS Simulator | `xcrun simctl io <udid> recordVideo --codec=h264` |
+| Android device / emulator | `scrcpy --no-window --no-audio --no-control --record=…` (`brew install scrcpy`, 2.5 or newer) |
+| Physical iPhone / iPad | not recorded |
+
+- **Light on old devices.** Android video is encoded on the phone's hardware
+  encoder, at most `record_max_size` px on the long side (default 1280),
+  `record_max_fps` (15) and `record_bit_rate` (`2M`). A static screen costs
+  almost nothing. Android 9 and older ignore the fps cap, but
+  the encoder only produces frames when the screen changes. If an old encoder
+  rejects the size, scrcpy retries at a lower one.
+- **Files.** Videos are saved as `devNN-screen-MM.mp4` in the run's folder and
+  show up as 🎥 buttons on each device in the run. They aren't in the logs zip.
+  `run.json` keeps each segment's `started_at`, the wall-clock time of its
+  first frame, so devices and logs can be lined up.
+- **Restarts.** A recorder that dies while the app runs (for example, adb over
+  WiFi dropping) is restarted as a new segment. Recorders are stopped with
+  SIGINT, so the mp4 is finalized; one that has to be killed is marked ⚠.
+- **Limits.** A segment stops at `record_max_mb` (2000). Recordings are pruned
+  with their run (`keep_launch_runs`).
+- **Deploy runs.** These record only with `"deploy_record_screens": true`.
+- **Troubleshooting.** The **Rec log** button shows the recorder's output: a
+  missing scrcpy, an encoder that refused the size, and so on.
+
+### Playback
+
+**▶ Playback** on a run (or ▶ on a recent run, or a `#play=<run id>` link)
+opens every device on one timeline:
+
+- **Tiles.** Each device's video plays in step with one master clock. Gaps
+  between recording segments, devices that weren't recorded, and videos still
+  being recorded say so on the tile. A tile lights up around an error.
+- **Scrubber.** It has one lane per device: blue bars are video, a grey line is
+  the app running, and colored marks are log markers (crash, exception, error,
+  warning), with a white line where the app exited. Tap or drag to seek. Tap a
+  marker to see the full entry; this seeks to 1.5 s before it.
+  - ⏮ / ⏭ (or `,` / `.`) jump between markers on all devices.
+  - Space plays or pauses, ← / → step 5 s (with Shift, 1 s), and ½×–8× sets
+    the speed.
+- **Repeated messages collapse.** The same message repeating with less than
+  10 s between occurrences is one marker with a count and a time span, so
+  per-frame spam is a single bar, not thousands of ticks.
+- **Hiding.** "Hide entries containing…" (`a|b`) drops whole log entries
+  (message + stack trace), both from the lanes and from the log.
+- **Log panel.** It shows the selected device's log around the playhead: past
+  lines bright, upcoming ones dimmed. Tap a line to seek there. It loads the
+  log in byte ranges, so big logs are fine.
+
+**How lines are timed.** iOS console logs have no timestamps, so while a run is
+active the server notes every 0.5 s how far each device log has grown
+(`devNN-device.clock`). That puts every line on the same clock as the videos.
+Runs from before this change fall back to logcat's own timestamps on Android,
+and to approximate times on iOS (spread between launch and the log's last
+write). The log tab's tooltip says which.
+
 ## Builds survive server restarts
 
 Restart, upgrade or crash the server mid-build and the build carries on; the
@@ -493,21 +555,31 @@ brew install --cask unity-cli
 brew install python
 pip3 install -r requirements.txt
 
-cp config/config.example.json config/config.json
-#   set build_token (openssl rand -hex 24) and gitea_webhook_secret
-#   point builds_root / browse_root / registry_path where you want them
-
-cp config/com.local.unitybuild.plist ~/Library/LaunchAgents/
-#   edit YOURUSER, the LAN IP, port, and the Unity service-account secrets
-launchctl load ~/Library/LaunchAgents/com.local.unitybuild.plist
+./dev/install-service.sh          # from the Mac's desktop, not plain SSH
 ```
 
-Create a Unity **service account** for unattended CLI auth
-(https://docs.unity.com/en-us/cloud/accounts/create-service-account) and put
-its ID/secret in the plist.
+No config file to write. Open `http://<mini-lan-ip>:8712/` and the first
+visit asks you to choose an **access token** (Generate makes one). Then set the
+rest on the **⚙ Settings** tab:
 
-Open `http://<mini-lan-ip>:8712/` on your phone, paste the build token once,
-and start onboarding projects.
+- **Unity service account.** The ID and secret, for unattended CLI sign-in
+  (https://docs.unity.com/en-us/cloud/accounts/create-service-account).
+- **App Store Connect.** The key ID, the issuer ID, and the .p8 (upload it).
+- **Android.** Keystore passwords (upload the keystore too).
+- **The Gitea webhook secret.**
+- **Where clones, build output and logs go,** plus every other limit and
+  default.
+
+Each project's Apple Team ID, bundle ID and so on are in its **Edit** panel.
+
+Settings are saved to `config/config.json`, which is readable only by your
+user. Hand edits still work, and keys the page doesn't know are kept. Most
+settings apply as soon as you save. Those marked *restart* (storage paths, the
+simulator and emulator folders) apply after **Restart now** on the banner;
+builds and launch runs carry on through the restart. Uploaded key files are
+kept in `config/keys/`, which git ignores and `dev/upgrade.sh` preserves.
+
+The host and port are the service's own (`HOST=… PORT=… ./dev/install-service.sh`).
 
 ## Gitea webhook (per repo, same secret for all)
 
@@ -521,6 +593,9 @@ The service routes each push to the matching project by repo URL, so one
 endpoint handles all four of your projects.
 
 ## Config keys (config.json)
+
+All of these are on the ⚙ Settings tab (the full list, with defaults, is
+`SCHEMA` in `app/settings.py`); this table is for hand edits.
 
 | key                   | meaning                                             |
 |-----------------------|-----------------------------------------------------|

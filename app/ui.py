@@ -243,6 +243,100 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .sitem .acts button { padding:4px 10px; font-size:12px; }
   .sitem.child { padding-left:14px; }
   .sitem .chip { margin:2px 4px 0 0; }
+  /* ---- settings ---- */
+  .st-group { padding:8px 14px 12px; }
+  .st-group > summary { cursor:pointer; font-weight:700; font-size:15px; padding:4px 0; }
+  .st-field { margin-top:12px; }
+  .st-field > label { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:0 0 4px; }
+  .st-field .hint { display:block; margin-top:3px; }
+  .st-field .row { gap:6px; align-items:center; }
+  .st-field .row { flex-wrap:nowrap; }
+  .st-field .row input { flex:1 1 auto; min-width:0; }
+  .st-field .row button { flex:0 0 auto; padding:7px 10px; font-size:13px; min-width:0; }
+  @media (max-width:700px){ .st-field .row button { padding:7px 8px; font-size:12px; } }
+  .st-tag { font-size:10px; padding:1px 6px; border-radius:8px; background:#3f2d0a; color:#fcd34d; font-weight:600; }
+  .st-tag.set { background:#0f3a24; color:#86efac; }
+  .st-tag.dirty { background:#1e3a8a; color:#bfdbfe; }
+  .st-check { display:flex; gap:8px; align-items:center; margin-top:12px; }
+  .st-check input { width:20px; height:20px; flex:0 0 auto; }
+  .st-ks { display:grid; grid-template-columns:2fr 1fr 1fr auto auto; gap:6px; align-items:center; margin-top:6px; }
+  .st-ks input { padding:7px 8px; font-size:13px; }
+  .st-ks button { padding:6px 9px; font-size:12px; }
+  @media (max-width:700px){ .st-ks { grid-template-columns:1fr 1fr; } .st-ks .st-ks-path { grid-column:1 / -1; } }
+  .st-bar { position:sticky; bottom:0; background:#0f1115ee; padding:10px 0; display:flex; gap:8px; align-items:center; z-index:5; }
+  .st-bar button { flex:0 0 auto; }
+  .st-banner { background:#3f2d0a; color:#fde68a; border-radius:10px; padding:10px 12px; margin-bottom:12px; font-size:14px; }
+  .st-banner button { margin-left:8px; padding:6px 12px; font-size:13px; }
+  /* ---- loading indicators ---- */
+  .spin { display:inline-block; width:14px; height:14px; border:2px solid #ffffff33; border-top-color:#93c5fd;
+          border-radius:50%; animation:spin .7s linear infinite; vertical-align:-2px; }
+  .spin.big { width:34px; height:34px; border-width:3px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  #busyBar { position:fixed; top:0; left:0; right:0; height:3px; z-index:100; display:none; overflow:hidden; background:#1e3a8a55; }
+  #busyBar::after { content:""; position:absolute; top:0; bottom:0; width:30%; background:#60a5fa;
+                    animation:busy 1s ease-in-out infinite; }
+  @keyframes busy { from { left:-30%; } to { left:100%; } }
+  body.busy, body.busy button { cursor:progress; }
+  .pb-load { position:absolute; inset:0; display:flex; flex-direction:column; gap:10px; align-items:center; justify-content:center;
+             background:#1a1d24ee; z-index:10; border-radius:14px; font-size:13px; }
+  .pb-spin { position:absolute; top:50%; left:50%; margin:-17px 0 0 -17px; z-index:4; display:none; }
+  /* ---- playback view ---- */
+  .pb-box { position:relative; max-width:1500px !important; width:97vw; max-height:95vh; display:flex; flex-direction:column; gap:8px; }
+  .pb-tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; overflow:auto; min-height:0; flex:1 1 auto; }
+  .pb-tile { background:#0b0d12; border:2px solid #222733; border-radius:10px; overflow:hidden; display:flex; flex-direction:column; min-width:0; transition:border-color .15s; }
+  .pb-tile.hot { border-color:#ef4444; }
+  .pb-tile.hot.warn { border-color:#f59e0b; }
+  .pb-tile-h { display:flex; justify-content:space-between; gap:6px; padding:4px 8px; font-size:12px; background:#151820; }
+  .pb-tile-h b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pb-vid { position:relative; background:#000; display:flex; align-items:center; justify-content:center; height:min(44vh, 520px); }
+  .pb-vid video, .pb-vid img { width:100%; height:100%; object-fit:contain; display:block; }
+  .pb-vid img { position:absolute; inset:0; display:none; }
+  #pbLive.on { background:#b91c1c; color:#fff; }
+  .pb-age { position:absolute; top:6px; left:8px; z-index:4; font-size:10px; padding:1px 6px; border-radius:6px;
+            background:#000a; color:#fca5a5; display:none; }
+  .pb-ov { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center;
+           padding:10px; font-size:12px; color:#9ca3af; background:#000c; }
+  .pb-hot { position:absolute; left:0; right:0; bottom:0; font-size:11px; padding:3px 8px; color:#fecaca; background:#450a0acc;
+            white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
+  .pb-hot:empty { display:none; }
+  .pb-transport { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .pb-transport button { padding:7px 12px; font-size:14px; }
+  .pb-transport select { width:auto; padding:6px; }
+  .pb-transport .toggle { margin:0; font-size:12px; }
+  .pb-time { font-variant-numeric:tabular-nums; font-size:13px; }
+  .pb-track { display:grid; grid-template-columns:minmax(70px, 130px) 1fr; gap:0 8px; user-select:none; -webkit-user-select:none; }
+  .pb-labels > div, .pb-lanes > .pb-row { height:18px; line-height:18px; font-size:11px; }
+  .pb-labels > div { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; opacity:.8; cursor:pointer; }
+  .pb-labels > div.sel { opacity:1; font-weight:700; color:#93c5fd; }
+  .pb-lanes { position:relative; cursor:pointer; touch-action:none; }
+  .pb-row { position:relative; border-bottom:1px solid #1a1d24; }
+  .pb-axis { position:relative; height:16px !important; font-size:10px; opacity:.55; }
+  .pb-axis span { position:absolute; top:0; transform:translateX(-50%); white-space:nowrap; }
+  .pb-alive { position:absolute; top:7px; height:4px; background:#2a2f3a; border-radius:2px; }
+  .pb-seg { position:absolute; top:5px; height:8px; background:#1d4ed8aa; border-radius:3px; }
+  .pb-seg.bad { background:repeating-linear-gradient(45deg,#1d4ed8aa 0 4px,#7f1d1daa 4px 8px); }
+  .pb-m { position:absolute; top:1px; height:16px; min-width:3px; border-radius:2px; margin-left:-1px; opacity:.9; }
+  .pb-m.crash { background:#ff2d55; min-width:5px; margin-left:-2px; z-index:3; }
+  .pb-m.exception { background:#ef4444; z-index:2; }
+  .pb-m.error { background:#f97316; z-index:1; }
+  .pb-m.warning { background:#eab308; opacity:.55; top:5px; height:8px; }
+  .pb-m.end { background:#e5e7eb; width:2px; min-width:2px; }
+  .pb-m.sel { outline:2px solid #fff; }
+  .pb-head { position:absolute; top:0; bottom:0; width:2px; background:#60a5fa; pointer-events:none; z-index:5; box-shadow:0 0 6px #60a5fa; }
+  .pb-mk { font-size:12px; background:#151820; border-radius:8px; padding:6px 10px; display:none; white-space:pre-wrap; word-break:break-word; max-height:14vh; overflow:auto; }
+  .pb-logbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; }
+  .pb-logbar input[type=text] { flex:1; min-width:140px; padding:5px 8px; }
+  .pb-logbar .toggle { margin:0; }
+  .pb-tab { padding:4px 9px; font-size:12px; background:#2a2f3a; }
+  .pb-tab.sel { background:#3b82f6; }
+  pre.pb-log { position:relative; height:22vh; margin:0; font-size:11.5px; padding:8px; flex:0 0 auto; }
+  .pb-log div { cursor:pointer; min-height:1.2em; }
+  .pb-log div:hover { background:#ffffff0d; }
+  .pb-log .fut { opacity:.35; }
+  .pb-log .now { background:#1e3a8a66; }
+  .pb-log .k-err { color:#fdba74; } .pb-log .k-exc { color:#fca5a5; } .pb-log .k-crash { color:#ff6b81; font-weight:700; }
+  .pb-log .hid { color:#6b7280; font-style:italic; }
+  @media (max-width:700px){ .pb-vid { height:30vh; } pre.pb-log { height:18vh; } .pb-tiles { grid-template-columns:repeat(2, 1fr); } }
 </style>
 </head>
 <body>
@@ -270,7 +364,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
        border-radius:10px; padding:10px 12px; margin-bottom:12px; font-size:14px"></div>
 
   <div class="card">
-    <label for="token">Build token <small class="hint">(stored on this device only)</small></label>
+    <label for="token">Access token <small class="hint">(stored on this device only; set or change it in ⚙ Settings)</small></label>
     <input id="token" type="password" placeholder="token" autocomplete="off">
   </div>
 
@@ -360,6 +454,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button id="mtBuilds" class="active" role="tab">🔨 Builds</button>
     <button id="mtLaunch" role="tab">▶ Launch<span class="badge" id="mtLaunchBadge" style="display:none"></span></button>
     <button id="mtStorage" role="tab">💾 Storage</button>
+    <button id="mtSettings" role="tab">⚙ Settings<span class="badge" id="mtSettingsBadge" style="display:none" title="A restart is needed">!</span></button>
   </div>
 
   <div id="paneBuilds">
@@ -481,6 +576,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <label class="toggle"><input type="checkbox" id="lnInstall" checked> Install the build first <small class="hint">(replaces whatever is on the device — a newer version or a different signing key is uninstalled first, which wipes the app's data; untick: launch what's already on each device)</small></label>
         <label class="toggle"><input type="checkbox" id="lnCapture" checked> Capture each device's log <small class="hint">(logcat / iOS console, saved with the run)</small></label>
         <label class="toggle"><input type="checkbox" id="lnStopApps" checked> Stop the apps when the run ends</label>
+        <label class="toggle"><input type="checkbox" id="lnRecord"> Record each device's screen <small class="hint">(iOS Simulators and Android devices / emulators, recorded by the build machine, so the app pays nothing and crashes are on the video; not physical iPhones / iPads. Android needs scrcpy on the build machine)</small></label>
         <label class="toggle"><input type="checkbox" id="lnShutVirt" checked> Shut down the simulators / emulators it booted <small class="hint">(frees their memory; ones already running before the run are left on)</small></label>
       </details>
       <div class="btn-row">
@@ -555,6 +651,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </details>
   </div><!-- /paneStorage -->
+  <div id="paneSettings" style="display:none">
+  <div class="card" id="setupCard" style="display:none">
+    <h2 style="margin-top:0">Welcome — set up this build server</h2>
+    <div class="meta">Choose an access token first. Every browser that uses this server asks for it once,
+      so anyone else on your network can't start builds. Everything else (Unity account, App Store Connect key, Android keystores, paths…) is on this Settings tab next.</div>
+    <label for="setupToken" style="margin-top:12px">Access token</label>
+    <div class="row">
+      <input type="text" id="setupToken" autocomplete="off" placeholder="a long random string">
+      <button class="sec" id="setupGen" style="flex:0 0 auto">Generate</button>
+    </div>
+    <button class="full" id="setupSave">Save and continue</button>
+    <div class="meta" id="setupMsg"></div>
+  </div>
+  <div class="st-banner" id="stRestart" style="display:none"></div>
+  <div class="logbar" style="margin-top:0">
+    <h2 style="margin:0">Settings</h2>
+    <span class="meta" id="stPath"></span>
+  </div>
+  <div id="stForm"><div class="meta">Loading…</div></div>
+  <div class="st-bar">
+    <button id="stSave" disabled>Save</button>
+    <button class="sec" id="stDiscard" disabled>Discard changes</button>
+    <span class="meta" id="stMsg" style="flex:1"></span>
+  </div>
+  </div><!-- /paneSettings -->
 
 <div class="modal" id="picker" style="display:none">
   <div class="modal-box">
@@ -623,6 +744,43 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <pre id="rvLog"></pre>
       </div>
     </div>
+  </div>
+</div>
+
+<div id="busyBar"></div>
+<div class="modal" id="pbView" style="display:none">
+  <div class="modal-box pb-box">
+    <div class="pb-load" id="pbLoad" style="display:none"><span class="spin big"></span><span id="pbLoadMsg">Loading the run…</span></div>
+    <div class="proj-head">
+      <div style="min-width:0"><b id="pbTitle">Playback</b> <span class="meta" id="pbSub"></span></div>
+      <span style="display:flex; gap:6px; flex:0 0 auto">
+        <button class="sec" id="pbReload" style="padding:6px 10px" title="Reload (a live run keeps growing)">↻</button>
+        <button class="sec" id="pbClose" style="padding:6px 10px">✕</button>
+      </span>
+    </div>
+    <div class="pb-tiles" id="pbTiles"></div>
+    <div class="pb-transport">
+      <button class="sec" id="pbPrev" title="Previous marker (,)">⏮</button>
+      <button id="pbPlay" title="Play / pause (space)">▶</button>
+      <button class="sec" id="pbNext" title="Next marker (.)">⏭</button>
+      <button class="sec" id="pbLive" style="display:none" title="Follow the run as it happens: live screens, the log as it's written">● Live</button>
+      <select id="pbRate" title="Speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+      <span class="pb-time" id="pbTime"></span>
+      <span style="flex:1"></span>
+      <label class="toggle"><input type="checkbox" id="pbWarn" checked> warnings</label>
+    </div>
+    <div class="pb-track">
+      <div class="pb-labels" id="pbLabels"></div>
+      <div class="pb-lanes" id="pbLanes"></div>
+    </div>
+    <div class="pb-mk" id="pbMk"></div>
+    <div class="pb-logbar">
+      <span id="pbLogTabs" style="display:flex; gap:4px; flex-wrap:wrap"></span>
+      <input type="text" id="pbHide" placeholder="hide entries containing… (RenderPass|Not inside)" autocomplete="off">
+      <label class="toggle"><input type="checkbox" id="pbFollow" checked> follow</label>
+      <span class="meta" id="pbLogState"></span>
+    </div>
+    <pre class="pb-log" id="pbLog"></pre>
   </div>
 </div>
 
@@ -709,12 +867,28 @@ $("token").addEventListener("change", e => localStorage.setItem("ubs_token", e.t
 
 const hdr = () => ({ "x-build-token": token(), "content-type": "application/json" });
 
+// A thin bar at the top (and a progress cursor) while a request you started
+// is taking a moment; background polling doesn't trigger it.
+const BUSY = { n: 0, lastInput: 0, t: 0 };
+["pointerdown", "keydown"].forEach(ev => document.addEventListener(ev, () => { BUSY.lastInput = performance.now(); }, true));
+function busyStart() {
+  if (performance.now() - BUSY.lastInput > 1500) return false;
+  if (BUSY.n++ === 0) BUSY.t = setTimeout(() => { $("busyBar").style.display = "block"; document.body.classList.add("busy"); }, 250);
+  return true;
+}
+function busyEnd() {
+  if (--BUSY.n > 0) return;
+  BUSY.n = 0; clearTimeout(BUSY.t); $("busyBar").style.display = "none"; document.body.classList.remove("busy");
+}
 async function api(method, url, body) {
   const opt = { method, headers: hdr() };
   if (body !== undefined) opt.body = JSON.stringify(body);
-  const r = await fetch(url, opt);
-  if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status);
-  return r.json();
+  const busy = busyStart();
+  try {
+    const r = await fetch(url, opt);
+    if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status);
+    return await r.json();
+  } finally { if (busy) busyEnd(); }
 }
 
 // ---- devices ------------------------------------------------------------- //
@@ -2151,6 +2325,7 @@ function toggleEdit(el, p) {
       <button class="sec" data-s="loadbr" style="flex:0 0 auto">↻ branches</button>
     </div>
     <div class="toggle"><input type="checkbox" data-f="webhook_deploys" ${p.webhook_deploys?"checked":""}><label>Deploy to the default targets on git push</label></div>
+    <div class="toggle"><input type="checkbox" data-f="record_deploys" ${p.record_deploys?"checked":""}><label>Record device screens after a deploy <small class="hint">(the run that follows a build / Install: iOS Simulators and Android; not physical iPhones)</small></label></div>
     <div class="toggle"><input type="checkbox" data-f="reclaim_disk" ${p.reclaim_disk?"checked":""}><label>Uninstall other Unity versions to save space</label></div>
     <div class="toggle"><input type="checkbox" data-f="clean_ignored" ${p.clean_ignored?"checked":""}><label>git clean -fdx (nukes Library/, slower builds)</label></div>
 
@@ -3294,6 +3469,9 @@ function wireStatus(el, p) {
 async function openBuildFromHash() {
   if (location.hash === "#launch") { switchMain("launch"); return; }
   if (location.hash === "#storage") { switchMain("storage"); return; }
+  if (location.hash === "#settings") { switchMain("settings"); return; }
+  const pm = location.hash.match(/^#play=([0-9a-f]{12})/);
+  if (pm) { switchMain("launch"); if (!PB.tl || PB.tl.id !== pm[1]) pbOpen(pm[1]); return; }
   const rm = location.hash.match(/^#run=([0-9a-f]{12})(?:&dev=(\d+))?/);
   if (rm) { lnOpenRunLink(rm[1], rm[2] == null ? null : +rm[2]); return; }
   const m = location.hash.match(/^#build=([\w-]+)/);
@@ -3313,22 +3491,25 @@ document.addEventListener("click", ev => {
 
 // ---- main tabs: Builds | Launch | Storage --------------------------------- //
 const MAIN_TABS = { builds: ["mtBuilds", "paneBuilds"], launch: ["mtLaunch", "paneLaunch"],
-                    storage: ["mtStorage", "paneStorage"] };
+                    storage: ["mtStorage", "paneStorage"], settings: ["mtSettings", "paneSettings"] };
 function switchMain(tab) {
   if (!MAIN_TABS[tab]) tab = "builds";
+  if (window.UBS_SETUP) tab = "settings";          // first run: set a token before anything else
   for (const [k, [btn, pane]] of Object.entries(MAIN_TABS)) {
     $(pane).style.display = k === tab ? "block" : "none";
     $(btn).classList.toggle("active", k === tab);
   }
   // Storage is opened on purpose (tab / load bar); a reload goes back to Builds.
-  try { if (tab !== "storage") localStorage.setItem("ubs_main_tab", tab); } catch(e) {}
+  try { if (tab !== "storage" && tab !== "settings") localStorage.setItem("ubs_main_tab", tab); } catch(e) {}
   if (tab === "launch") { lnRenderEntries(); lnResolveSoon(); lnLoadRuns(); scrRender(); }
   if (tab === "storage" && (!HD || !HD.report || HD.report.stale) && !(HD && HD.state === "scanning")) hdScan(false);
+  if (tab === "settings" && typeof stLoad === "function") stLoad();
 }
-const tabHash = /^#(launch|storage|run=)/;
+const tabHash = /^#(launch|storage|settings|run=|play=)/;
 $("mtBuilds").onclick = () => { if (tabHash.test(location.hash)) history.replaceState(null, "", " "); switchMain("builds"); };
 $("mtLaunch").onclick = () => { history.replaceState(null, "", "#launch"); switchMain("launch"); };
 $("mtStorage").onclick = () => { history.replaceState(null, "", "#storage"); switchMain("storage"); };
+$("mtSettings").onclick = () => { history.replaceState(null, "", "#settings"); switchMain("settings"); };
 const lnVisible = () => $("paneLaunch").style.display !== "none";
 
 // ---- Launch tab: the manifest (a plan being edited) ----------------------- //
@@ -3336,7 +3517,7 @@ const lnVisible = () => $("paneLaunch").style.display !== "none";
 // it runs) and launch settings (a shared profile, or custom args, + keep awake),
 // plus run settings. The manifest is the plan on screen; it can run unsaved.
 const LN = { planId: "", name: "", entries: [], settings: null, saved: "", resolved: {}, plans: [], busy: {} };
-const LN_DEFAULTS = { timeout_minutes: 30, install: true, capture_logs: true, stop_apps: true, shutdown_virtual: true };
+const LN_DEFAULTS = { timeout_minutes: 30, install: true, capture_logs: true, stop_apps: true, shutdown_virtual: true, record_screens: false };
 const lnPlanBody = () => ({ name: $("lnName").value.trim(), entries: LN.entries, ...LN.settings });
 const lnSig = () => JSON.stringify(lnPlanBody());
 function lnLoadPlan(plan) {
@@ -3355,15 +3536,17 @@ function lnSettingsToForm() {
   $("lnTimeout").value = s.timeout_minutes; $("lnInstall").checked = s.install;
   $("lnCapture").checked = s.capture_logs; $("lnStopApps").checked = s.stop_apps;
   $("lnShutVirt").checked = s.shutdown_virtual !== false;
+  $("lnRecord").checked = !!s.record_screens;
   lnSetSummary();
 }
 function lnSetSummary() {
   const s = LN.settings;
   $("lnSetSum").textContent = [`auto-stop ${fmtMins(s.timeout_minutes)}`, s.install ? "install + launch" : "launch only",
-    s.capture_logs ? "logs captured" : "no logs", s.stop_apps ? "apps stopped at the end" : "apps left running"].join(" · ");
+    s.capture_logs ? "logs captured" : "no logs", ...(s.record_screens ? ["screens recorded"] : []),
+    s.stop_apps ? "apps stopped at the end" : "apps left running"].join(" · ");
 }
 const fmtMins = m => m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`;
-for (const [id, k] of [["lnInstall", "install"], ["lnCapture", "capture_logs"], ["lnStopApps", "stop_apps"], ["lnShutVirt", "shutdown_virtual"]])
+for (const [id, k] of [["lnInstall", "install"], ["lnCapture", "capture_logs"], ["lnStopApps", "stop_apps"], ["lnShutVirt", "shutdown_virtual"], ["lnRecord", "record_screens"]])
   $(id).onchange = () => { LN.settings[k] = $(id).checked; lnSetSummary(); lnDirty(); if (k === "install") lnResolveSoon(); };
 $("lnTimeout").oninput = () => { const v = parseInt($("lnTimeout").value); if (v > 0) { LN.settings.timeout_minutes = Math.min(720, v); lnSetSummary(); lnDirty(); } };
 $("lnName").oninput = lnDirty;
@@ -3696,9 +3879,13 @@ async function lnLoadRuns() {
     const sum = Object.entries(c).map(([k, v]) => `${RUN_ICON[k] || ""}${v} ${RUN_TEXT[k] || k}`).join(" · ");
     el.innerHTML = `<div class="grow"><b>${esc(r.name)}</b> <span class="meta">${esc(r.started_iso)}</span>
         <div class="meta" style="margin-top:0">${esc(r.stop_reason || "")} · ${esc(sum)}</div></div>
+      ${r.entries.some(e => (e.recordings || []).length || e.device_bytes)
+        ? `<button class="sec" data-a="play" title="Play back every device's screen and log on one timeline">▶</button>` : ""}
       <a href="/api/launch-runs/${r.id}/zip" title="Download every log of this run"><button class="sec">⤓ Logs</button></a>
       <button class="sec" data-a="rm" title="Delete this run and its logs">✕</button>`;
     el.querySelector(".grow").onclick = () => { lnShownRun = r.id; lnLoadRuns(); };
+    const pl = el.querySelector('[data-a="play"]');
+    if (pl) pl.onclick = () => pbOpen(r.id);
     el.querySelector('[data-a="rm"]').onclick = async () => {
       if (!confirm(`Delete the run “${r.name}” (${r.started_iso}) and its logs?`)) return;
       try { await api("DELETE", `/api/launch-runs/${r.id}`); lnLoadRuns(); } catch(e) { alert("Delete failed: " + e.message); }
@@ -3735,7 +3922,10 @@ function scrRunInfo(devId) {
 function scrRender() {
   const grid = $("scrGrid");
   $("scrToggle").textContent = SCR.paused ? "▶ Resume" : "Pause";
-  const devs = DEVS.filter(d => isVirt(d) && (d.booted || d.state === "booting"));
+  // Simulators / emulators that are up, plus physical Android devices (and
+  // Quests) while they're in a run: those are captured over adb, on demand.
+  const devs = DEVS.filter(d => (isVirt(d) && (d.booted || d.state === "booting"))
+                                || (!isVirt(d) && d.platform === "android" && d.online && scrRunInfo(d.id)));
   // Devices in the same run sit together, in plan order.
   const order = d => { const i = scrRunInfo(d.id); return (i ? "0" + i.run : "1") + d.name; };
   devs.sort((a, b) => order(a).localeCompare(order(b)));
@@ -3744,7 +3934,7 @@ function scrRender() {
   const ids = new Set(devs.map(d => d.id));
   for (const [id, t] of SCR.tiles) if (!ids.has(id)) { t.el.remove(); SCR.tiles.delete(id); }
   if (!devs.length) {
-    grid.innerHTML = '<div class="meta">No simulator or emulator is running. A launch run boots them; their screens show up here.</div>';
+    grid.innerHTML = '<div class="meta">No simulator or emulator is running, and no Android device is in a run. A launch run boots simulators / emulators; their screens (and the screens of Android devices in a run) show up here.</div>';
     SCR.tiles.clear();
   } else if (grid.querySelector(".meta")) grid.innerHTML = "";
   for (const d of devs) {
@@ -3788,7 +3978,7 @@ async function scrTick() {
   const due = [...SCR.tiles].filter(([, t]) => !t.busy && Date.now() - t.at >= every - 200);
   await Promise.all(due.map(async ([id, t]) => {
     const d = devById(id);
-    if (!d || !d.booted) return;
+    if (!d || (isVirt(d) ? !d.booted : !d.online)) return;
     t.busy = true;
     try {
       const r = await fetch(`/api/devices/${encodeURIComponent(id)}/screenshot?t=${Date.now()}`);
@@ -3857,7 +4047,10 @@ function rvFollowLog(runId, idx) {
 async function rvShot() {
   const id = RV.dev; if (!id || RV.shotBusy) return;
   const d = devById(id);
-  if (!d || !d.booted) { $("rvShotAge").textContent = d ? devState(d) : ""; return; }
+  if (!d || (isVirt(d) ? !d.booted : !(d.platform === "android" && d.online))) {
+    $("rvShotAge").textContent = !d ? "" : !isVirt(d) && d.platform === "ios" ? "live screen isn't available for physical iOS devices" : devState(d);
+    return;
+  }
   RV.shotBusy = true;
   try {
     const r = await fetch(`/api/devices/${encodeURIComponent(id)}/screenshot?t=${Date.now()}`);
@@ -3900,7 +4093,7 @@ async function rvRefresh() {
     ctl.append(
       btn("↻ Relaunch", "sec", async () => {
         const plan = { name: run.name.replace(/ · relaunch$/, "") + " · relaunch", timeout_minutes: run.settings.timeout_minutes,
-          install: false, capture_logs: true, stop_apps: true,
+          install: false, capture_logs: true, stop_apps: true, record_screens: !!run.settings.record_screens,
           entries: [{ device: e.device, project_id: e.project_id, build: e.build_id || "",
                       profile: e.profile || "", args: e.profile ? "" : (e.args || "") }] };
         try { await api("POST", "/api/launch-runs", { plan }); msg("✓ Relaunching (fresh start, same build and args)"); await lnLoadRuns(); }
@@ -3985,6 +4178,8 @@ function lnRunCard(r) {
       <span>
         ${live ? `<button class="sec" data-a="ext" title="Push the auto-stop back 15 minutes">+15 min</button>
                   <button class="danger" data-a="stop">■ Stop</button>` : `<button class="sec" data-a="hide">✕</button>`}
+        ${r.entries.some(e => (e.recordings || []).length || e.device_bytes)
+          ? `<button class="sec" data-a="play" title="Play back every device's screen and log on one timeline">▶ Playback</button>` : ""}
         <a href="/api/launch-runs/${r.id}/zip"><button class="sec" title="Download every log of this run">⤓ Logs</button></a>
       </span>
     </div>`;
@@ -4009,6 +4204,11 @@ function lnRunCard(r) {
           ? `<button class="sec" data-log="device">📜 Log${e.device_bytes ? ` · ${fmtBytes(e.device_bytes)}` : ""}</button>` : ""}
         ${e.deploy_bytes ? `<button class="sec" data-log="deploy">Deploy log</button>` : ""}
         ${e.crash_bytes ? `<button class="sec" data-log="crash" style="color:#fca5a5">Crash</button>` : ""}
+        ${(e.recordings || []).map(g => `<a href="/api/launch-runs/${r.id}/recordings/${e.idx}/${g.n}" target="_blank"
+             title="${g.complete === false ? "The recorder didn't finish this file cleanly; it may not play. " : ""}Opens the video (⤓ in the player to save)"><button class="sec">${
+             e.recording && g === e.recordings[e.recordings.length - 1] ? "● Rec" : "🎥 Video"}${
+             e.recordings.length > 1 ? ` ${g.n}` : ""}${g.bytes ? ` · ${fmtBytes(g.bytes)}` : ""}${g.complete === false ? " ⚠" : ""}</button></a>`).join("")}
+        ${e.record_bytes ? `<button class="sec" data-log="record" title="${esc(e.rec_skipped || "The screen recorder's output")}">${e.rec_skipped && !(e.recordings || []).length ? "🎥 not recorded" : "Rec log"}</button>` : ""}
       </span>`;
     d.querySelectorAll("[data-log]").forEach(b => b.onclick = () => lnOpenLog(r, e, b.dataset.log));
     el.appendChild(d);
@@ -4023,6 +4223,8 @@ function lnRunCard(r) {
     try { await api("POST", `/api/launch-runs/${r.id}/stop`); lnShownRun = r.id; lnLoadRuns(); }
     catch(e) { alert("Stop failed: " + e.message); stop.disabled = false; }
   };
+  const play = el.querySelector('[data-a="play"]');
+  if (play) play.onclick = () => pbOpen(r.id);
   const hide = el.querySelector('[data-a="hide"]');
   if (hide) hide.onclick = () => { lnShownRun = ""; lnLoadRuns(); };
   return el;
@@ -4074,7 +4276,7 @@ function lnOpenLog(r, e, kind) {
   Object.assign(LNF, { r, e, kind });
   $("lnLogClear").style.display = "none";
   $("lnLogDl").href = `/api/launch-runs/${r.id}/logs/${e.idx}/raw?kind=${kind}&download=1`;
-  const what = { device: "device log", deploy: "deploy log", crash: "crash buffer" }[kind];
+  const what = { device: "device log", deploy: "deploy log", crash: "crash buffer", record: "screen recorder log" }[kind];
   $("lnLogTitle").textContent = `${e.device_name} · ${what} · ${r.name}`;
   $("lnLogRaw").href = `/api/launch-runs/${r.id}/logs/${e.idx}/raw?kind=${kind}`;
   $("lnLog").textContent = "";
@@ -4096,11 +4298,12 @@ async function lnInit() {
   let last = ""; try { last = localStorage.getItem("ubs_ln_plan") || ""; } catch(e) {}
   lnLoadPlan(LN.plans.find(p => p.id === last) || null);
   let tab = "builds"; try { tab = localStorage.getItem("ubs_main_tab") || "builds"; } catch(e) {}
-  if (location.hash === "#launch" || location.hash.startsWith("#run=")) tab = "launch";
+  if (location.hash === "#launch" || location.hash.startsWith("#run=") || location.hash.startsWith("#play=")) tab = "launch";
   if (location.hash === "#storage") tab = "storage";
+  if (location.hash === "#settings") tab = "settings";
   if (location.hash.startsWith("#build=")) tab = "builds";
   switchMain(tab);
-  if (location.hash.startsWith("#run=")) openBuildFromHash();
+  if (location.hash.startsWith("#run=") || location.hash.startsWith("#play=")) openBuildFromHash();
   lnLoadRuns();
 }
 let lnPollN = 0;   // every 3 s on the Launch tab, every 15 s elsewhere (tab badge)
@@ -4240,6 +4443,649 @@ setInterval(refreshStatus, 4000);  // keep the page live without a reload
 setInterval(() => { if ($("picker").style.display === "none" && $("devPanel").style.display === "none"
                          && $("lnModal").style.display === "none") loadDevices(); }, 15000);
 setInterval(() => { if ($("runView").style.display !== "none") loadDevices(); }, 8000);
+
+// ---- Playback: a run's screen recordings + device logs on one timeline ----- //
+// One master clock (PB.t, wall-clock seconds) drives every device's video:
+// each tile shows the recording segment covering PB.t, seeked to
+// PB.t - segment.started_at. Log markers (errors, exceptions, crashes, with
+// repeats collapsed server-side) sit on one lane per device; the log panel
+// shows the selected device's log around PB.t via the log's offset<->time clock.
+const PB = { run: null, tl: null, t: 0, playing: false, rate: 1, last: 0, raf: 0, sel: 0,
+             chunk: null, chunkBusy: false, logAt: -1, logKey: "", mkSel: null };
+const PB_SEV = { crash: 4, exception: 3, error: 2, warning: 1 };
+const pbTerms = () => $("pbHide").value.split("|").map(s => s.trim().toLowerCase()).filter(Boolean);
+function pbHidden(lines) {
+  const terms = pbTerms(); if (!terms.length) return false;
+  const txt = lines.join("\n").toLowerCase();
+  return terms.some(t => txt.includes(t));
+}
+function pbMarkers(ent) {
+  return (ent.markers || []).filter(m => ($("pbWarn").checked || m.kind !== "warning") && !pbHidden(m.lines || [m.head]));
+}
+function pbFmtT(t) {
+  const d = new Date(t * 1000);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + "." + Math.floor((t % 1) * 10);
+}
+function pbFmtRel(s) {
+  const neg = s < 0; s = Math.abs(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = Math.floor(s % 60);
+  return (neg ? "−" : "") + (h ? `${h}:${String(m).padStart(2, "0")}` : `${m}`) + `:${String(sec).padStart(2, "0")}`;
+}
+// Log byte offset <-> time (mirrors app/logtimeline.py Clock).
+function pbTimeOf(ent, off) {
+  const p = ent.clock || []; if (!p.length) return null;
+  let lo = 0, hi = p.length;                       // first point with size > off
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (p[mid][1] > off) hi = mid; else lo = mid + 1; }
+  if (ent.mode === "sampled") {
+    if (lo >= p.length) return p[p.length - 1][0];
+    const prev = lo ? p[lo - 1][0] : p[lo][0] - 0.5;
+    return Math.max(prev, p[lo][0] - 0.25);
+  }
+  if (lo === 0) return p[0][0];
+  if (lo >= p.length) return p[p.length - 1][0];
+  const [t0, s0] = p[lo - 1], [t1, s1] = p[lo];
+  return s1 === s0 ? t0 : t0 + (t1 - t0) * (off - s0) / (s1 - s0);
+}
+function pbOffsetAt(ent, t) {
+  const p = ent.clock || []; if (!p.length) return 0;
+  let lo = 0, hi = p.length;                       // first point with time > t
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (p[mid][0] > t) hi = mid; else lo = mid + 1; }
+  if (ent.mode === "sampled") return lo ? p[lo - 1][1] : 0;
+  if (lo === 0) return 0;
+  if (lo >= p.length) return p[p.length - 1][1];
+  const [t0, s0] = p[lo - 1], [t1, s1] = p[lo];
+  return Math.round(t1 === t0 ? s1 : s0 + (s1 - s0) * (t - t0) / (t1 - t0));
+}
+
+async function pbOpen(runId, at, quiet) {
+  // Show something right away: a big log takes a moment to index the first time.
+  const fresh = !PB.tl || PB.tl.id !== runId;
+  if (quiet && !fresh) return pbRefreshQuiet();
+  $("pbView").style.display = "flex";
+  if (fresh) { $("pbTitle").textContent = "Playback"; $("pbSub").textContent = ""; $("pbTiles").innerHTML = "";
+               $("pbLabels").innerHTML = ""; $("pbLanes").innerHTML = ""; $("pbLog").textContent = ""; }
+  $("pbLoadMsg").textContent = fresh ? "Loading the run…" : "Refreshing…";
+  const slow = setTimeout(() => { $("pbLoadMsg").textContent += " (indexing a big log — only the first time)"; }, 2500);
+  $("pbLoad").style.display = "flex"; $("pbReload").disabled = true;
+  let tl;
+  try { tl = await api("GET", `/api/launch-runs/${runId}/timeline`); }
+  catch(e) { $("pbLoad").style.display = "none"; $("pbReload").disabled = false; clearTimeout(slow);
+             if (fresh) pbClose(); alert("Couldn't load the run: " + e.message); return; }
+  finally { clearTimeout(slow); }
+  $("pbLoad").style.display = "none"; $("pbReload").disabled = false;
+  const first = PB.tl == null || PB.tl.id !== runId;
+  PB.tl = tl; PB.chunk = null; PB.logKey = "";
+  PB.skew = (tl.now || tl.t1) - Date.now() / 1000;
+  if (first) PB.live = !!tl.live && !at;
+  if (first) {
+    const starts = tl.entries.flatMap(e => [...e.recordings.map(g => g.started_at), e.launched_at].filter(Boolean));
+    PB.t = at || (starts.length ? Math.min(...starts) : tl.t0);
+    PB.sel = (tl.entries.find(e => e.log_bytes) || tl.entries[0] || { idx: 0 }).idx;
+    PB.mkSel = null; $("pbMk").style.display = "none";
+  }
+  PB.t = Math.min(Math.max(PB.t, tl.t0), tl.t1);
+  $("pbTitle").textContent = tl.name || "Run";
+  $("pbSub").textContent = `${new Date(tl.t0 * 1000).toLocaleString()} · ${pbFmtRel(tl.t1 - tl.t0)}`
+    + (tl.live ? " · ● live — ● Live follows it now; scrub back to watch finished recordings" : tl.stop_reason ? ` · ${tl.stop_reason}` : "");
+  $("pbView").style.display = "flex";
+  pbBuildTiles(); pbBuildTrack(); pbBuildLogTabs(); pbLiveButton();
+  if (!location.hash.startsWith("#play=")) history.replaceState(null, "", `#play=${runId}`);
+  clearInterval(PB.liveTimer);
+  if (tl.live) PB.liveTimer = setInterval(pbRefreshQuiet, 5000);
+  PB.last = performance.now();
+  cancelAnimationFrame(PB.raf); PB.raf = requestAnimationFrame(pbFrame);
+}
+// A live run keeps growing: re-read its timeline every few seconds (lanes,
+// markers, new / finished recordings) without the loading overlay.
+async function pbRefreshQuiet() {
+  if (!PB.tl || PB.refreshing) return;
+  PB.refreshing = true;
+  try {
+    const tl = await (await fetch(`/api/launch-runs/${PB.tl.id}/timeline`, { headers: hdr() })).json();
+    if (!PB.tl || tl.id !== PB.tl.id) return;
+    const sel = PB.mkSel;
+    PB.tl = tl; PB.skew = (tl.now || tl.t1) - Date.now() / 1000;
+    const e = tl.entries.find(x => x.idx === PB.sel);
+    if (PB.chunk && e && e.log_bytes > PB.chunk.end) PB.chunk = null;   // new log lines
+    PB.logKey = "";
+    pbBuildTrack(); pbLiveButton();
+    if (sel) { const el = $("pbLanes").querySelector(`.pb-row[data-idx="${sel.idx}"] .pb-m[data-i="${sel.i}"]`); if (el) el.classList.add("sel"); }
+    if (!tl.live) { clearInterval(PB.liveTimer); PB.live = false; pbLiveButton();
+                    $("pbSub").textContent = $("pbSub").textContent.replace(/ · ● live.*$/, "") + " · run ended"; }
+  } catch(err) {} finally { PB.refreshing = false; }
+}
+function pbLiveButton() {
+  const b = $("pbLive"); if (!PB.tl) return;
+  b.style.display = PB.tl.live ? "" : "none";
+  b.classList.toggle("on", !!PB.live);
+  b.textContent = PB.live ? "● Live" : "● Go live";
+}
+function pbSetLive(on) {
+  PB.live = !!on && !!(PB.tl && PB.tl.live);
+  if (PB.live) pbSetPlaying(false);
+  PB.logKey = ""; pbLiveButton();
+}
+$("pbLive").onclick = () => pbSetLive(!PB.live);
+function pbClose() {
+  clearInterval(PB.liveTimer); PB.live = false;
+  $("pbView").style.display = "none";
+  pbSetPlaying(false); cancelAnimationFrame(PB.raf);
+  $("pbTiles").querySelectorAll("video").forEach(v => { v.pause(); v.removeAttribute("src"); v.load(); });
+  PB.tl = null;
+  if (location.hash.startsWith("#play=")) history.replaceState(null, "", "#launch");
+}
+$("pbClose").onclick = pbClose;
+$("pbReload").onclick = () => PB.tl && pbOpen(PB.tl.id);
+$("pbView").addEventListener("click", ev => { if (ev.target.id === "pbView") pbClose(); });
+
+function pbBuildTiles() {
+  const box = $("pbTiles"); box.innerHTML = "";
+  for (const e of PB.tl.entries) {
+    const d = document.createElement("div"); d.className = "pb-tile"; d.dataset.idx = e.idx;
+    d.innerHTML = `<div class="pb-tile-h"><b>${esc(e.device_name)}</b><span class="meta">${esc(e.kind_label)}</span></div>
+      <div class="pb-vid"><video muted playsinline preload="auto"></video><img alt=""><span class="pb-age"></span>
+        <div class="pb-ov"></div><span class="spin big pb-spin"></span><div class="pb-hot"></div></div>`;
+    d.onclick = () => pbSelect(e.idx);
+    box.appendChild(d);
+  }
+}
+function pbSelect(idx) {
+  PB.sel = idx; PB.logKey = ""; PB.chunk = null;
+  pbBuildLogTabs();
+  $("pbLabels").querySelectorAll("div").forEach(el => el.classList.toggle("sel", +el.dataset.idx === idx));
+}
+function pbBuildTrack() {
+  const tl = PB.tl, span = Math.max(1, tl.t1 - tl.t0);
+  const pct = t => `${Math.max(0, Math.min(100, (t - tl.t0) / span * 100))}%`;
+  const labels = $("pbLabels"), lanes = $("pbLanes");
+  labels.innerHTML = `<div style="height:16px"></div>`; lanes.innerHTML = "";
+  const axis = document.createElement("div"); axis.className = "pb-row pb-axis";
+  const maxTicks = Math.max(3, Math.min(10, Math.floor((lanes.clientWidth || 600) / 55)));
+  const step = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600].find(s => span / s <= maxTicks) || 7200;
+  for (let s = 0; s <= span; s += step) axis.innerHTML += `<span style="left:${pct(tl.t0 + s)}">${pbFmtRel(s)}</span>`;
+  lanes.appendChild(axis);
+  for (const e of tl.entries) {
+    const lab = document.createElement("div"); lab.dataset.idx = e.idx;
+    lab.textContent = e.device_name; lab.title = `${e.device_name} — ${e.note || e.state}`;
+    lab.className = e.idx === PB.sel ? "sel" : ""; lab.onclick = () => pbSelect(e.idx);
+    labels.appendChild(lab);
+    const row = document.createElement("div"); row.className = "pb-row";
+    let html = "";
+    if (e.launched_at) html += `<div class="pb-alive" style="left:${pct(e.launched_at)}; width:calc(${pct(e.ended_at || tl.t1)} - ${pct(e.launched_at)})"></div>`;
+    for (const g of e.recordings) if (g.started_at && g.ended_at)
+      html += `<div class="pb-seg${g.complete === false ? " bad" : ""}" title="video ${g.n}${g.complete === false ? " (may not play)" : ""}"
+                 style="left:${pct(g.started_at)}; width:calc(${pct(g.ended_at)} - ${pct(g.started_at)})"></div>`;
+    pbMarkers(e).forEach((m, i) => {
+      const w = m.t_end > m.t ? `width:calc(${pct(m.t_end)} - ${pct(m.t)});` : "";
+      html += `<div class="pb-m ${m.kind}" data-i="${(e.markers || []).indexOf(m)}" style="left:${pct(m.t)}; ${w}"
+                 title="${esc(m.kind)}${m.count > 1 ? ` ×${m.count}` : ""} · ${esc(m.head)}"></div>`;
+    });
+    if (e.ended_at && e.state !== "stopped") html += `<div class="pb-m end" style="left:${pct(e.ended_at)}" title="${esc(e.note || e.state)}"></div>`;
+    row.innerHTML = html; row.dataset.idx = e.idx;
+    lanes.appendChild(row);
+  }
+  const head = document.createElement("div"); head.className = "pb-head"; head.id = "pbHead";
+  lanes.appendChild(head);
+}
+function pbBuildLogTabs() {
+  const box = $("pbLogTabs"); box.innerHTML = "";
+  for (const e of PB.tl.entries) {
+    const b = document.createElement("button");
+    b.className = "pb-tab" + (e.idx === PB.sel ? " sel" : ""); b.textContent = e.device_name;
+    b.title = e.log_bytes ? `${fmtBytes(e.log_bytes)} · ${({ sampled: "synced", logcat: "logcat timestamps (device clock)", approx: "approximate times (run from before log sync)" })[e.mode] || "no log"}` : "no log";
+    b.onclick = () => pbSelect(e.idx);
+    box.appendChild(b);
+  }
+}
+
+// Scrubbing: tap / drag anywhere on the lanes; a marker tap also opens it.
+(() => {
+  const lanes = $("pbLanes"); let drag = false;
+  const tAt = ev => { const r = lanes.getBoundingClientRect();
+    return PB.tl.t0 + Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * (PB.tl.t1 - PB.tl.t0); };
+  lanes.addEventListener("pointerdown", ev => {
+    if (!PB.tl) return;
+    const mk = ev.target.closest(".pb-m[data-i]");
+    if (mk) { pbShowMarker(+mk.closest(".pb-row").dataset.idx, +mk.dataset.i, true); return; }
+    drag = true; lanes.setPointerCapture(ev.pointerId); pbSetLive(false); PB.t = tAt(ev); PB.logKey = "";
+  });
+  lanes.addEventListener("pointermove", ev => { if (drag) { PB.t = tAt(ev); } });
+  const end = () => { drag = false; };
+  lanes.addEventListener("pointerup", end); lanes.addEventListener("pointercancel", end);
+})();
+function pbShowMarker(idx, i, seek) {
+  const e = PB.tl.entries.find(x => x.idx === idx); const m = e && e.markers[i]; if (!m) return;
+  PB.mkSel = { idx, i };
+  $("pbLanes").querySelectorAll(".pb-m.sel").forEach(el => el.classList.remove("sel"));
+  const el = $("pbLanes").querySelector(`.pb-row[data-idx="${idx}"] .pb-m[data-i="${i}"]`); if (el) el.classList.add("sel");
+  const box = $("pbMk"); box.style.display = "block";
+  box.innerHTML = `<b>${esc(e.device_name)}</b> · ${esc(m.kind)} · ${pbFmtT(m.t)} (${pbFmtRel(m.t - PB.tl.t0)})`
+    + (m.count > 1 ? ` · <b>×${m.count}</b> until ${pbFmtT(m.t_end)}` : "") + `\n${esc((m.lines || [m.head]).join("\n"))}`;
+  if (seek) { pbSetLive(false); PB.t = Math.max(PB.tl.t0, m.t - 1.5); PB.logKey = ""; if (idx !== PB.sel) pbSelect(idx); }
+}
+function pbJump(dir) {
+  if (!PB.tl) return;
+  const all = [];
+  for (const e of PB.tl.entries) for (const m of pbMarkers(e)) all.push([m.t, e.idx, e.markers.indexOf(m)]);
+  all.sort((a, b) => a[0] - b[0]);
+  const here = PB.t + 1.5;                       // markers are shown 1.5 s ahead
+  const hit = dir > 0 ? all.find(x => x[0] > here + 0.05) : [...all].reverse().find(x => x[0] < here - 0.05);
+  if (hit) pbShowMarker(hit[1], hit[2], true);
+}
+$("pbPrev").onclick = () => pbJump(-1);
+$("pbNext").onclick = () => pbJump(1);
+function pbSetPlaying(on) {
+  if (on && PB.live) { PB.live = false; pbLiveButton(); }
+  PB.playing = on && !!PB.tl;
+  if (PB.playing && PB.t >= PB.tl.t1 - 0.05) PB.t = PB.tl.t0;
+  $("pbPlay").textContent = PB.playing ? "❚❚" : "▶";
+}
+$("pbPlay").onclick = () => pbSetPlaying(!PB.playing);
+$("pbRate").onchange = () => { PB.rate = parseFloat($("pbRate").value) || 1; };
+$("pbWarn").onchange = () => { pbBuildTrack(); };
+$("pbHide").oninput = () => {
+  try { localStorage.setItem("ubs_pb_hide", $("pbHide").value); } catch(e) {}
+  clearTimeout(PB.hideT); PB.hideT = setTimeout(() => { pbBuildTrack(); PB.logKey = ""; }, 250);
+};
+try { $("pbHide").value = localStorage.getItem("ubs_pb_hide") || ""; } catch(e) {}
+document.addEventListener("keydown", ev => {
+  if ($("pbView").style.display === "none" || /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  if (ev.key === " ") { ev.preventDefault(); pbSetPlaying(!PB.playing); }
+  else if (ev.key === ",") pbJump(-1);
+  else if (ev.key === ".") pbJump(1);
+  else if (ev.key.startsWith("Arrow") && PB.live) { pbSetLive(false); }
+  if (ev.key === "ArrowLeft") { PB.t = Math.max(PB.tl.t0, PB.t - (ev.shiftKey ? 1 : 5)); PB.logKey = ""; }
+  else if (ev.key === "ArrowRight") { PB.t = Math.min(PB.tl.t1, PB.t + (ev.shiftKey ? 1 : 5)); PB.logKey = ""; }
+  else if (ev.key === "Escape") pbClose();
+});
+
+// The frame loop: advance the clock, line up every video, move the playhead.
+function pbFrame(now) {
+  if (!PB.tl) return;
+  const dt = Math.min(0.25, (now - PB.last) / 1000); PB.last = now;
+  if (PB.live) {                                    // follow the clock; lanes grow on refresh
+    PB.t = Date.now() / 1000 + (PB.skew || 0);
+    if (PB.t > PB.tl.t1) PB.tl.t1 = PB.t;
+  } else if (PB.playing) {
+    PB.t += dt * PB.rate;
+    if (PB.t >= PB.tl.t1) { PB.t = PB.tl.t1; pbSetPlaying(false); }
+  }
+  pbSyncVideos();
+  const tl = PB.tl, head = $("pbHead");
+  if (head) head.style.left = `${(PB.t - tl.t0) / Math.max(1, tl.t1 - tl.t0) * 100}%`;
+  $("pbTime").textContent = PB.live ? `● ${pbFmtT(PB.t)} · ${pbFmtRel(PB.t - tl.t0)} into the run`
+    : `${pbFmtT(PB.t)} · ${pbFmtRel(PB.t - tl.t0)} / ${pbFmtRel(tl.t1 - tl.t0)}`;
+  if (head) head.style.left = `${Math.min(100, (PB.t - tl.t0) / Math.max(1, tl.t1 - tl.t0) * 100)}%`;
+  pbLogTick();
+  PB.raf = requestAnimationFrame(pbFrame);
+}
+const PB_LIVE_EVERY = 2500;
+function pbLiveTile(tile, e) {
+  const v = tile.querySelector("video"), img = tile.querySelector("img"), ov = tile.querySelector(".pb-ov");
+  const age = tile.querySelector(".pb-age"), spin = tile.querySelector(".pb-spin");
+  if (!v.paused) v.pause();
+  v.style.display = "none"; img.style.display = "block";
+  const running = ["pending", "deploying", "running"].includes(e.state);
+  let msg = "";
+  if (e.platform === "ios" && e.kind !== "ios-sim") msg = "live screen isn't available for physical iOS devices — the log below is live";
+  else if (!running) msg = `${e.note || e.state} — scrub back to watch the recording`;
+  else if (tile.dataset.err) msg = tile.dataset.err;
+  ov.textContent = msg; ov.style.display = msg ? "flex" : "none";
+  const shotAge = tile.dataset.at ? (Date.now() - +tile.dataset.at) / 1000 : null;
+  age.style.display = shotAge != null && !msg ? "block" : "none";
+  age.textContent = shotAge == null ? "" : shotAge < 4 ? "● live" : `${Math.round(shotAge)} s ago`;
+  spin.style.display = !tile.dataset.at && !msg && tile.dataset.busy ? "block" : "none";
+  if (!running || (e.platform === "ios" && e.kind !== "ios-sim") || tile.dataset.busy) return;
+  if (shotAge != null && shotAge * 1000 < PB_LIVE_EVERY) return;
+  if (tile.dataset.errAt && Date.now() - +tile.dataset.errAt < 8000) return;
+  tile.dataset.busy = "1";
+  fetch(`/api/devices/${encodeURIComponent(e.device)}/screenshot?t=${Date.now()}`)
+    .then(async r => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status); return r.blob(); })
+    .then(b => { const old = img.dataset.url; img.src = img.dataset.url = URL.createObjectURL(b); if (old) URL.revokeObjectURL(old);
+                 tile.dataset.at = Date.now(); delete tile.dataset.err; delete tile.dataset.errAt; })
+    .catch(err => { tile.dataset.err = `live screen: ${err.message}`; tile.dataset.errAt = Date.now(); })
+    .finally(() => { delete tile.dataset.busy; });
+}
+function pbSyncVideos() {
+  const t = PB.t;
+  for (const tile of $("pbTiles").children) {
+    const e = PB.tl.entries.find(x => x.idx === +tile.dataset.idx); if (!e) continue;
+    const v = tile.querySelector("video"), ov = tile.querySelector(".pb-ov");
+    if (PB.live) { pbLiveTile(tile, e); pbHotTile(tile, e, t); continue; }
+    v.style.display = ""; tile.querySelector("img").style.display = "none"; tile.querySelector(".pb-age").style.display = "none";
+    const seg = e.recordings.find(g => g.started_at && g.started_at <= t && t < (g.ended_at || 0) + 0.5);
+    let msg = "";
+    if (!e.recordings.length) msg = e.rec_skipped ? `not recorded — ${e.rec_skipped}`
+      : PB.tl.record_screens ? "no recording"
+      : PB.tl.origin === "deploy" ? "screen not recorded — deploy runs after a build only record with \"deploy_record_screens\": true in config.json"
+      : "screen not recorded — tick “Record each device's screen” in the plan's run settings";
+    else if (!seg) {
+      const next = e.recordings.find(g => g.started_at > t);
+      msg = next ? `no video yet — starts at ${pbFmtRel(next.started_at - PB.tl.t0)}` : "no video at this time";
+    } else if (seg.live) msg = "still recording — this part plays once it stops; ● Live shows the screen now";
+    if (msg || !seg) {
+      if (!v.paused) v.pause();
+      ov.textContent = msg; ov.style.display = "flex";
+      tile.querySelector(".pb-spin").style.display = "none"; delete tile.dataset.loading;
+    } else {
+      const src = `/api/launch-runs/${PB.tl.id}/recordings/${e.idx}/${seg.n}`;
+      if (v.dataset.src !== src) { v.dataset.src = src; v.src = src; }
+      const want = t - seg.started_at;
+      const past = v.duration && want > v.duration + 0.25;
+      ov.style.display = past ? "flex" : "none";
+      ov.textContent = past ? "(no new frames — the screen didn't change)" : "";
+      if (v.readyState >= 1 && !v.seeking && !past) {
+        const drift = Math.abs(v.currentTime - want);
+        if (drift > (PB.playing ? 0.4 : 0.04)) { try { v.currentTime = want; } catch(err) {} }
+      }
+      if (v.playbackRate !== PB.rate) v.playbackRate = PB.rate;
+      if (PB.playing && !past && v.paused && v.readyState >= 2) v.play().catch(() => {});
+      if ((!PB.playing || past) && !v.paused) v.pause();
+      // Spinner while the video loads / seeks (only if it takes a moment, no flicker).
+      const loading = !past && !v.error && (v.readyState < 2 || v.seeking);
+      if (loading && !tile.dataset.loading) tile.dataset.loading = performance.now();
+      if (!loading) delete tile.dataset.loading;
+      tile.querySelector(".pb-spin").style.display =
+        loading && performance.now() - tile.dataset.loading > 200 ? "block" : "none";
+      if (v.error) { ov.style.display = "flex"; ov.textContent = "this video can't be played (the recorder may not have finished it)"; }
+    }
+    pbHotTile(tile, e, t);
+  }
+}
+function pbHotTile(tile, e, t) {
+  {
+    // Light the tile up around a marker; name the newest one.
+    let hot = null;
+    for (const m of pbMarkers(e)) {
+      if (m.t - 0.5 <= t && t <= m.t_end + 1.5 && (!hot || PB_SEV[m.kind] > PB_SEV[hot.kind])) hot = m;
+      if (m.t > t + 1) break;
+    }
+    tile.classList.toggle("hot", !!hot && hot.kind !== "warning");
+    tile.querySelector(".pb-hot").textContent = hot ? `${hot.kind}${hot.count > 1 ? ` ×${hot.count}` : ""}: ${hot.head}` : "";
+  }
+}
+
+// The log panel: the selected device's log around PB.t, fetched in windows
+// (byte ranges) so a 100 MB log is no problem.
+const PB_BEFORE = 49152, PB_AFTER = 16384;
+function pbLogTick() {
+  const e = PB.tl.entries.find(x => x.idx === PB.sel);
+  if (!e || !e.log_bytes) { if (PB.logKey !== "none") { PB.logKey = "none"; $("pbLog").textContent = "(no device log)"; $("pbLogState").textContent = ""; } return; }
+  const off = pbOffsetAt(e, PB.t);
+  const key = `${e.idx}:${off}:${$("pbFollow").checked}`;
+  if (key === PB.logKey) return;
+  const c = PB.chunk;
+  if (c && c.idx === e.idx && off >= c.start + 4096 && (off <= c.end - 2048 || c.end >= e.log_bytes)) {
+    PB.logKey = key; pbRenderLog(e, off); return;
+  }
+  if (PB.chunkBusy) return;
+  PB.chunkBusy = true;
+  const spinT = setTimeout(() => { $("pbLogState").innerHTML = '<span class="spin"></span> loading log…'; }, 200);
+  const start = Math.max(0, off - PB_BEFORE), end = Math.min(e.log_bytes, off + PB_AFTER) - 1;
+  fetch(`/api/launch-runs/${PB.tl.id}/logs/${e.idx}/raw?kind=device&download=1`, { headers: { Range: `bytes=${start}-${Math.max(start, end)}` } })
+    .then(r => r.arrayBuffer()).then(buf => {
+      PB.chunk = { idx: e.idx, start, end: start + buf.byteLength, bytes: new Uint8Array(buf) };
+      PB.logKey = key; pbRenderLog(e, off);
+    }).catch(err => { $("pbLogState").textContent = "couldn't load the log: " + err.message; })
+    .finally(() => { PB.chunkBusy = false; clearTimeout(spinT); });
+}
+function pbRenderLog(e, off) {
+  const c = PB.chunk, b = c.bytes, dec = new TextDecoder();
+  const lines = []; let s = 0;
+  for (let i = 0; i <= b.length; i++) {
+    if (i === b.length || b[i] === 10) {
+      if (!(s === 0 && c.start > 0) || i === b.length) lines.push([c.start + s, dec.decode(b.subarray(s, i))]);
+      s = i + 1;
+    }
+  }
+  // Entries = blank-line separated blocks, so "hide" drops a whole entry.
+  const blocks = []; let cur = [];
+  for (const ln of lines) {
+    if (!ln[1].trim()) { if (cur.length) blocks.push(cur); cur = []; blocks.push([ln]); }
+    else cur.push(ln);
+  }
+  if (cur.length) blocks.push(cur);
+  const kind = t => /SIGABRT|EXC_BAD|FATAL|Terminating app|Crashed:/i.test(t) ? "k-crash"
+    : /Exception\b/.test(t) ? "k-exc" : /error|fail|not inside|invalid/i.test(t) || / E\//.test(t) ? "k-err" : "";
+  let html = "", hidden = 0, nowSet = false;
+  for (const blk of blocks) {
+    if (blk.length > 1 || blk[0][1].trim()) {
+      if (pbHidden(blk.map(l => l[1]))) { hidden++; continue; }
+    }
+    if (hidden) { html += `<div class="hid">… ${hidden} hidden entr${hidden > 1 ? "ies" : "y"}</div>`; hidden = 0; }
+    for (const [o, txt] of blk) {
+      let cls = kind(txt);
+      if (o >= off) cls += " fut";
+      if (!nowSet && o >= off) { nowSet = true; html += `<div id="pbNow" style="min-height:0"></div>`; }
+      html += `<div data-o="${o}" class="${cls}">${esc(txt) || " "}</div>`;
+    }
+  }
+  if (hidden) html += `<div class="hid">… ${hidden} hidden entr${hidden > 1 ? "ies" : "y"}</div>`;
+  if (!nowSet) html += `<div id="pbNow" style="min-height:0"></div>`;
+  const pre = $("pbLog"); pre.innerHTML = html;
+  $("pbLogState").textContent = e.mode === "approx" ? "times approximate" : e.mode === "logcat" ? "device-clock times" : "";
+  if ($("pbFollow").checked) {
+    const mark = $("pbNow"); if (mark) pre.scrollTop = Math.max(0, mark.offsetTop - pre.clientHeight * 0.7);
+  }
+}
+$("pbLog").addEventListener("click", ev => {
+  const d = ev.target.closest("div[data-o]"); if (!d || !PB.tl) return;
+  const e = PB.tl.entries.find(x => x.idx === PB.sel);
+  const t = e && pbTimeOf(e, +d.dataset.o + 1);
+  if (t != null) { PB.t = Math.max(PB.tl.t0, Math.min(PB.tl.t1, t)); PB.logKey = ""; }
+});
+$("pbFollow").onchange = () => { PB.logKey = ""; };
+window.addEventListener("resize", () => { if (PB.tl) { clearTimeout(PB.rsT); PB.rsT = setTimeout(pbBuildTrack, 200); } });
+
+// ---- Settings: config.json from the UI (app/settings.py) ------------------- //
+// Rendered from the server's schema. Secrets never come back from the server
+// (only whether they're set): typing in one replaces it, Clear empties it.
+const ST = { data: null, ks: [] };
+const stGen = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), b => b.toString(16).padStart(2, "0")).join("");
+async function stLoad() {
+  try { ST.data = await api("GET", "/api/settings"); }
+  catch(e) { $("stForm").innerHTML = `<div class="card meta">Couldn't load settings: ${esc(e.message)}${
+      /401|token/i.test(e.message) ? " — enter the access token at the top of the page." : ""}</div>`; return; }
+  ST.ks = JSON.parse(JSON.stringify(ST.data.values.android_keystores || [])).map(r => ({ ...r, was: r.path }));
+  $("stPath").textContent = ST.data.config_exists ? ST.data.config_path : `${ST.data.config_path} (created when you save)`;
+  stRender(); stBanner();
+}
+function stField(f) {
+  const v = ST.data.values[f.key], det = ST.data.detected || {};
+  const id = `st_${f.key}`;
+  const tag = f.live ? "" : `<span class="st-tag" title="Applies after the server restarts">restart</span>`;
+  const help = f.help ? `<small class="hint">${esc(f.help)}</small>` : "";
+  const auto = { adb_path: det.adb, scrcpy_path: det.scrcpy, java_home: det.java_home }[f.key];
+  const ph = esc(auto ? `found: ${auto}` : f.placeholder || (f.default != null && typeof f.default !== "object" ? String(f.default) : ""));
+  const lab = `<label for="${id}">${esc(f.label)} ${tag}<span class="st-tag dirty" data-dirty style="display:none">changed</span></label>`;
+  if (f.type === "bool")
+    return `<div class="st-check"><input type="checkbox" id="${id}" data-k="${f.key}" ${v ? "checked" : ""}>
+      <div><label for="${id}" style="margin:0">${esc(f.label)} ${tag}<span class="st-tag dirty" data-dirty style="display:none">changed</span></label>${help}</div></div>`;
+  if (f.type === "secret") {
+    let note = "";
+    if (f.key === "unity_service_account_id" || f.key === "unity_service_account_secret")
+      note = det.env_unity_account ? " (the service's environment also has one)" : "";
+    return `<div class="st-field">${lab.replace("</label>", ` <span class="st-tag ${v.set ? "set" : ""}">${v.set ? "set" : "not set"}</span></label>`)}
+      <div class="row"><input type="password" id="${id}" data-k="${f.key}" autocomplete="new-password"
+          placeholder="${v.set ? "•••••••• (leave empty to keep)" : "not set"}">
+        ${f.generate ? `<button class="sec" data-gen="${id}">Generate</button>` : ""}
+        <button class="sec" data-show="${id}" title="Show what you typed">👁</button>
+        ${v.set && f.key !== "build_token" ? `<button class="sec" data-clear="${f.key}">Clear</button>` : ""}</div>${help}${note ? `<small class="hint">${esc(note)}</small>` : ""}</div>`;
+  }
+  if (f.type === "select")
+    return `<div class="st-field">${lab}<select id="${id}" data-k="${f.key}">${f.options.map(o =>
+      `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>${help}</div>`;
+  if (f.type === "int" || f.type === "number")
+    return `<div class="st-field">${lab}<input type="number" id="${id}" data-k="${f.key}" value="${v ?? ""}"
+      ${f.min != null ? `min="${f.min}"` : ""} ${f.max != null ? `max="${f.max}"` : ""} step="${f.type === "int" ? 1 : "any"}" placeholder="${ph}">${help}</div>`;
+  if (f.type === "keyfile")
+    return `<div class="st-field">${lab}<div class="row"><input type="text" id="${id}" data-k="${f.key}" value="${esc(v || "")}" placeholder="${ph}">
+      <button class="sec" data-up="${id}" data-accept="${esc(f.accept || "")}">⤒ Upload</button></div>${help}</div>`;
+  if (f.type === "keystores")
+    return `<div class="st-field"><label>${esc(f.label)} <span class="st-tag dirty" data-dirty style="display:none">changed</span></label>${help}
+      <div id="stKs"></div><button class="sec" id="stKsAdd" style="margin-top:6px; padding:6px 10px; font-size:13px">+ Add a keystore</button></div>`;
+  const val = f.type === "list" ? (v || []).join(" ") : (v ?? "");
+  return `<div class="st-field">${lab}<input type="text" id="${id}" data-k="${f.key}" value="${esc(String(val))}" placeholder="${ph}" autocomplete="off">${help}</div>`;
+}
+function stRender() {
+  const d = ST.data, box = $("stForm");
+  let open = {}; try { open = JSON.parse(localStorage.getItem("ubs_st_open") || "{}"); } catch(e) {}
+  box.innerHTML = d.groups.map((g, i) => `<details class="card st-group" data-g="${esc(g)}" ${open[g] ?? i < 2 ? "open" : ""}>
+      <summary>${esc(g)}</summary>${d.schema.filter(f => f.group === g).map(stField).join("")}</details>`).join("");
+  box.querySelectorAll("details").forEach(el => el.addEventListener("toggle", () => {
+    open[el.dataset.g] = el.open; try { localStorage.setItem("ubs_st_open", JSON.stringify(open)); } catch(e) {} }));
+  box.querySelectorAll("[data-k]").forEach(el => el.addEventListener("input", stDirty));
+  box.querySelectorAll("[data-k]").forEach(el => el.addEventListener("change", stDirty));
+  box.querySelectorAll("[data-gen]").forEach(b => b.onclick = () => { const i = $(b.dataset.gen); i.value = stGen(); i.type = "text"; stDirty(); });
+  box.querySelectorAll("[data-show]").forEach(b => b.onclick = () => { const i = $(b.dataset.show); i.type = i.type === "password" ? "text" : "password"; });
+  box.querySelectorAll("[data-clear]").forEach(b => b.onclick = () => {
+    const k = b.dataset.clear;
+    ST.clear = ST.clear || {}; ST.clear[k] = !ST.clear[k];
+    b.textContent = ST.clear[k] ? "Undo clear" : "Clear"; stDirty();
+  });
+  box.querySelectorAll("[data-up]").forEach(b => b.onclick = () => stUpload(b.dataset.accept, path => { $(b.dataset.up).value = path; stDirty(); }));
+  if ($("stKs")) { stRenderKs(); $("stKsAdd").onclick = () => { ST.ks.push({ path: "", store_pass_set: false, key_pass_set: false }); stRenderKs(); stDirty(); }; }
+  ST.clear = {};
+  stDirty();
+}
+function stRenderKs() {
+  const box = $("stKs");
+  box.innerHTML = ST.ks.map((r, i) => `<div class="st-ks" data-i="${i}">
+      <input class="st-ks-path" type="text" data-ks="path" value="${esc(r.path)}" placeholder="~/keys/game.keystore or default">
+      <input type="password" data-ks="store_pass" autocomplete="new-password" placeholder="${r.store_pass_set ? "store pw (set)" : "store password"}">
+      <input type="password" data-ks="key_pass" autocomplete="new-password" placeholder="${r.key_pass_set ? "key pw (set)" : "key pw (= store)"}">
+      <button class="sec" data-ksup title="Upload the keystore file to this Mac">⤒</button>
+      <button class="sec" data-ksrm title="Remove">✕</button></div>`).join("")
+    || `<div class="meta">No keystores yet — only needed for release-signed Android builds.</div>`;
+  box.querySelectorAll(".st-ks").forEach(row => {
+    const r = ST.ks[+row.dataset.i];
+    row.querySelectorAll("[data-ks]").forEach(inp => inp.oninput = () => { r[inp.dataset.ks] = inp.value; stDirty(); });
+    row.querySelector("[data-ksrm]").onclick = () => { ST.ks.splice(+row.dataset.i, 1); stRenderKs(); stDirty(); };
+    row.querySelector("[data-ksup]").onclick = () => stUpload("", path => {
+      r.path = path; row.querySelector('[data-ks="path"]').value = path; stDirty();
+      alert(`Uploaded to ${path}.\nUse this exact path as the project's “Keystore path”.`);
+    });
+  });
+}
+function stUpload(accept, done) {
+  const inp = document.createElement("input"); inp.type = "file"; if (accept) inp.accept = accept;
+  inp.onchange = async () => {
+    const file = inp.files[0]; if (!file) return;
+    $("stMsg").innerHTML = '<span class="spin"></span> uploading…';
+    try {
+      const r = await fetch(`/api/settings/keyfile?name=${encodeURIComponent(file.name)}`,
+        { method: "PUT", headers: { "x-build-token": token() }, body: file });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
+      done((await r.json()).path); $("stMsg").textContent = `uploaded ${file.name} — Save to use it`;
+    } catch(e) { $("stMsg").textContent = "upload failed: " + e.message; }
+  };
+  inp.click();
+}
+function stChanges() {
+  const out = {}, d = ST.data;
+  for (const f of d.schema) {
+    const el = $(`st_${f.key}`), v = d.values[f.key];
+    if (f.type === "keystores") {
+      const cur = JSON.stringify((v || []).map(r => r.path));
+      const now = ST.ks.filter(r => (r.path || "").trim());
+      if (JSON.stringify(now.map(r => r.path.trim())) !== cur || now.some(r => r.store_pass || r.key_pass))
+        out[f.key] = now.map(r => ({ path: r.path.trim(), was: r.was, store_pass: r.store_pass || "", key_pass: r.key_pass || "" }));
+      continue;
+    }
+    if (!el) continue;
+    if (f.type === "secret") {
+      if (ST.clear && ST.clear[f.key]) out[f.key] = { clear: true };
+      else if (el.value.trim()) out[f.key] = { set: el.value.trim() };
+      continue;
+    }
+    let nv = f.type === "bool" ? el.checked : el.value.trim();
+    if (f.type === "list") { if (nv !== (v || []).join(" ")) out[f.key] = nv.split(/\s+/).filter(Boolean); continue; }
+    if (f.type === "int" || f.type === "number") { if (nv === "" && v == null) continue; if (nv !== "" && +nv === v) continue; out[f.key] = nv; continue; }
+    if (nv !== (f.type === "bool" ? !!v : (v ?? ""))) out[f.key] = nv;
+  }
+  return out;
+}
+function stDirty() {
+  if (!ST.data) return;
+  const ch = stChanges(), n = Object.keys(ch).length;
+  $("stSave").disabled = !n; $("stDiscard").disabled = !n;
+  $("stSave").textContent = n ? `Save ${n} change${n > 1 ? "s" : ""}` : "Save";
+  for (const f of ST.data.schema) {
+    const el = f.type === "keystores" ? $("stKs") : $(`st_${f.key}`);
+    const wrap = el && el.closest(".st-field, .st-check");
+    const tag = wrap && wrap.querySelector("[data-dirty]");
+    if (tag) tag.style.display = f.key in ch ? "inline" : "none";
+  }
+}
+$("stDiscard").onclick = () => { stRender(); ST.ks = JSON.parse(JSON.stringify(ST.data.values.android_keystores || [])).map(r => ({ ...r, was: r.path })); stRenderKs && $("stKs") && stRenderKs(); stDirty(); $("stMsg").textContent = ""; };
+$("stSave").onclick = async () => {
+  const ch = stChanges(); if (!Object.keys(ch).length) return;
+  $("stSave").disabled = true; $("stMsg").innerHTML = '<span class="spin"></span> saving…';
+  try {
+    const r = await api("PUT", "/api/settings", ch);
+    if (ch.build_token && ch.build_token.set) {        // keep this browser signed in
+      $("token").value = ch.build_token.set; localStorage.setItem("ubs_token", ch.build_token.set);
+    }
+    const live = r.changed.filter(k => !r.restart_pending.includes(k)).length;
+    $("stMsg").textContent = `✓ Saved${live ? ` · ${live} applied now` : ""}${r.restart_pending.length ? " · some need a restart (above)" : ""}`;
+    await stLoad();
+  } catch(e) { $("stMsg").textContent = "✕ " + e.message; $("stSave").disabled = false; }
+};
+function stBanner() {
+  const d = ST.data, b = $("stRestart"), pend = d.restart_pending || [];
+  $("mtSettingsBadge").style.display = pend.length ? "inline" : "none";
+  if (!pend.length) { b.style.display = "none"; return; }
+  const names = pend.map(k => (d.schema.find(f => f.key === k) || { label: k }).label);
+  b.style.display = "block";
+  b.innerHTML = `Restart the server to apply: <b>${esc(names.join(", "))}</b>.${d.busy
+      ? " A build or launch run is going — it carries on through the restart." : ""}
+    <button id="stRestartBtn">Restart now</button>`;
+  $("stRestartBtn").onclick = stRestart;
+}
+async function stRestart() {
+  const b = $("stRestart");
+  try { await api("POST", "/api/server/restart"); }
+  catch(e) { alert("Couldn't restart: " + e.message); return; }
+  b.innerHTML = '<span class="spin"></span> Restarting… the page reloads when the server is back.';
+  const until = Date.now() + 60000;
+  await new Promise(r => setTimeout(r, 1500));
+  while (Date.now() < until) {
+    try {
+      const s = await (await fetch("/api/settings", { headers: hdr() })).json();
+      if (s && Array.isArray(s.restart_pending) && !s.restart_pending.length) { location.reload(); return; }
+    } catch(e) {}
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  b.innerHTML = "The server hasn't come back after a minute. Check it on the Mac (dev/service.sh status).";
+}
+// First run: no access token yet.
+$("setupGen").onclick = () => { $("setupToken").value = stGen(); };
+$("setupSave").onclick = async () => {
+  const t = $("setupToken").value.trim();
+  if (t.length < 8) { $("setupMsg").textContent = "Use at least 8 characters (Generate makes a good one)."; return; }
+  $("setupSave").disabled = true;
+  try {
+    await api("PUT", "/api/settings", { build_token: { set: t } });
+    $("token").value = t; localStorage.setItem("ubs_token", t);
+    $("setupCard").style.display = "none";
+    $("setupMsg").textContent = "";
+    window.UBS_SETUP = false;
+    location.reload();                               // load everything with the new token
+  } catch(e) { $("setupMsg").textContent = "✕ " + e.message; }
+  finally { $("setupSave").disabled = false; }
+};
+async function stCheckSetup() {
+  try {
+    const s = await (await fetch("/api/server/status")).json();
+    if (s.needs_setup) {
+      window.UBS_SETUP = true;
+      $("setupCard").style.display = "block"; $("setupToken").value = stGen();
+      document.querySelectorAll("#paneSettings > :not(#setupCard)").forEach(el => el.style.display = "none");
+      switchMain("settings");
+    }
+  } catch(e) {}
+}
+stCheckSetup();
 </script>
 </body>
 </html>

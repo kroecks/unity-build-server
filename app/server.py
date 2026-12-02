@@ -35,8 +35,10 @@ Endpoints
   POST /api/launch-runs               run a plan (saved or not)
   GET  /api/launch-runs[/{id}]        active + recent runs
   POST /api/launch-runs/{id}/stop | /extend
-  GET  /api/launch-runs/{id}/logs/{n}[/raw]?kind=device|deploy|crash
-  GET  /api/launch-runs/{id}/zip      every log of a run, zipped
+  GET  /api/launch-runs/{id}/logs/{n}[/raw]?kind=device|deploy|crash|record
+  GET  /api/launch-runs/{id}/zip      every log of a run, zipped (no videos)
+  GET  /api/launch-runs/{id}/recordings/{n}/{seg}   one screen recording (mp4)
+  GET  /api/launch-runs/{id}/timeline  recordings + log markers per device (playback)
   GET  /api/hostdisk          what fills the disks: toolchains, caches, logs,
                               projects; who needs each; capacity estimate
   POST /api/hostdisk/scan     re-measure (?force=1 re-walks big installs too)
@@ -83,6 +85,7 @@ from . import hoststats
 from . import launchruns
 from . import hostdisk
 from . import virtual as virtmod
+from . import settings as settingsmod
 from .ui import INDEX_HTML
 
 # --------------------------------------------------------------------------- #
@@ -90,8 +93,10 @@ from .ui import INDEX_HTML
 # --------------------------------------------------------------------------- #
 
 CONFIG_PATH = Path(os.environ.get("UBS_CONFIG", Path(__file__).parent.parent / "config" / "config.json"))
-with open(CONFIG_PATH) as f:
-    CFG = json.load(f)
+# The file's values over the defaults (app/settings.py). No file is fine: a
+# fresh clone starts with defaults and the Settings page writes config.json.
+CFG = settingsmod.load(CONFIG_PATH)
+STARTUP_CFG = json.loads(json.dumps(CFG))      # what this process started with
 
 BUILD_SCRIPT = str(Path(CFG["build_script"]).expanduser())
 LOG_DIR = Path(CFG["log_dir"]).expanduser()
@@ -110,6 +115,9 @@ KEEP_BUILDS_PER_PROJECT = int(CFG.get("keep_builds_per_project", 10))
 # the app exits or the device disconnects — at most deploy_log_minutes.
 DEPLOY_CAPTURE_LOGS = bool(CFG.get("deploy_capture_logs", True))
 DEPLOY_LOG_MINUTES = max(1, min(12 * 60, int(CFG.get("deploy_log_minutes", 120))))
+# ...and records their screens too (simulators / Android; off by default: a
+# deploy run can last deploy_log_minutes).
+DEPLOY_RECORD_SCREENS = bool(CFG.get("deploy_record_screens", False))
 
 BUILD_TOKEN = CFG.get("build_token", "")
 GITEA_WEBHOOK_SECRET = CFG.get("gitea_webhook_secret", "").encode()
@@ -177,6 +185,15 @@ def _adb_path() -> str:
         if hits:
             return str(hits[0])
     return "adb"   # let it fail with a clear "command not found"
+
+def _scrcpy_path() -> str:
+    """scrcpy for recording Android screens ("" = not installed). launchd's
+    PATH has no Homebrew, so look there explicitly."""
+    if CFG.get("scrcpy_path"):
+        p = str(Path(CFG["scrcpy_path"]).expanduser())
+        return p if Path(p).exists() else ""
+    return shutil.which("scrcpy", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")) or ""
+
 
 def _java_home() -> str:
     """JDK for avdmanager: config java_home, else the OpenJDK bundled with a
@@ -865,6 +882,13 @@ async def run_build(build: Build, project: Project) -> None:
         "UBS_ASC_ISSUER_ID": ASC_ISSUER_ID,
         "UBS_ASC_KEY_PATH": ASC_KEY_PATH,
     })
+    # Unity / UGS service accounts from Settings (else the service's own env).
+    for key, var in (("unity_service_account_id", "UNITY_SERVICE_ACCOUNT_ID"),
+                     ("unity_service_account_secret", "UNITY_SERVICE_ACCOUNT_SECRET"),
+                     ("ugs_cli_service_key_id", "UGS_CLI_SERVICE_KEY_ID"),
+                     ("ugs_cli_service_key_secret", "UGS_CLI_SERVICE_KEY_SECRET")):
+        if CFG.get(key):
+            env[var] = str(CFG[key])
     # Run a snapshot of scripts/, not the live copy: bash reads a script as it
     # goes, so editing/pulling build.sh mid-build could otherwise change (or
     # break) a build that's already running. The snapshot lives with the output.
@@ -1066,7 +1090,8 @@ async def start_deploy_log(build: Build, project: Project) -> None:
                          "keep_awake_minutes": (by_target.get(d) or {}).get("keep_awake_minutes")}
                         for d in [d for d, _t in pairs] + virt],
             "timeout_minutes": DEPLOY_LOG_MINUTES, "install": False, "capture_logs": True,
-            "stop_apps": False, "end_on_disconnect": True}
+            "stop_apps": False, "end_on_disconnect": True,
+            "record_screens": bool(getattr(project, "record_deploys", False) or DEPLOY_RECORD_SCREENS)}
     try:
         await _retire_deploy_logs([d for d, _t in pairs] + virt, build.id)
         try:
@@ -1471,6 +1496,11 @@ _lctx.log_max_bytes = int(float(CFG.get("launch_log_max_mb", 100)) * 1024 * 1024
 _lctx.keep_runs = int(CFG.get("keep_launch_runs", 30))
 _lctx.parallel = int(CFG.get("launch_parallel_deploys", 4))
 _lctx.virtual = VIRTUAL
+_lctx.scrcpy = _scrcpy_path
+_lctx.record = {"max_size": max(240, min(4096, int(CFG.get("record_max_size", 1280)))),
+                "max_fps": max(1, min(60, int(CFG.get("record_max_fps", 15)))),
+                "bit_rate": str(CFG.get("record_bit_rate", "2M"))}
+_lctx.record_max_bytes = int(float(CFG.get("record_max_mb", 2000)) * 1024 * 1024)
 
 
 def _deploy_progress(run: dict, e: dict, text: str) -> None:
@@ -1811,7 +1841,7 @@ def _run_log(run_id: str, idx: int, kind: str) -> tuple[dict, Path]:
     try:
         return run, LAUNCH_RUNS.log_path(run_id, idx, kind)
     except KeyError:
-        raise HTTPException(status_code=400, detail="kind must be device, deploy or crash")
+        raise HTTPException(status_code=400, detail="kind must be device, deploy, crash or record")
 
 
 LOG_FILTER_MAX_LINES = 5000
@@ -1920,12 +1950,171 @@ async def api_launch_run_log_stream(run_id: str, idx: int, request: Request, kin
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.get("/api/launch-runs/{run_id}/recordings/{idx}/{seg}")
+async def api_launch_run_recording(run_id: str, idx: int, seg: int, download: bool = False):
+    """One screen-recording segment of a device in a run (mp4, h264).
+    Its start time (for lining it up with other devices) is in the run's
+    entries[].recordings[].started_at."""
+    run = _run_or_404(run_id)
+    ent = next((e for e in run["entries"] if e["idx"] == idx), None)
+    rec = next((r for r in (ent or {}).get("recordings") or [] if r.get("n") == seg), None)
+    if not rec:
+        raise HTTPException(status_code=404, detail="no such recording")
+    path = LAUNCH_RUNS.run_dir(run_id) / rec["file"]
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="recording file is gone")
+    if download:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{run.get('name') or 'run'}-{ent.get('device_name') or idx}"
+                                               f"-{seg:02d}").strip("-")
+        return FileResponse(str(path), media_type="video/mp4", filename=f"{safe[:80]}.mp4")
+    return FileResponse(str(path), media_type="video/mp4")
+
+
+@app.get("/api/launch-runs/{run_id}/timeline")
+async def api_launch_run_timeline(run_id: str):
+    """The playback view's data: the run's time span and, per device, its
+    recording segments and its log's markers + offset<->time clock."""
+    _run_or_404(run_id)
+    try:
+        return await asyncio.to_thread(LAUNCH_RUNS.timeline, run_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no such launch run")
+
+
 @app.get("/api/launch-runs/{run_id}/zip")
 async def api_launch_run_zip(run_id: str):
     """Every log of a run (and its manifest / run.json) as one download."""
     _run_or_404(run_id)
     path = await asyncio.to_thread(LAUNCH_RUNS.zip, run_id)
     return FileResponse(str(path), filename=path.name, media_type="application/zip")
+
+
+# --------------------------------------------------------------------------- #
+# Settings (config.json from the UI) — see app/settings.py
+# --------------------------------------------------------------------------- #
+
+def _apply_live(cfg: dict) -> None:
+    """Put the settings that don't need a restart into effect now."""
+    global CFG, BUILD_TOKEN, GITEA_WEBHOOK_SECRET, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH
+    global ANDROID_KEYSTORES, ADB_CFG, KEEP_BUILDS_PER_PROJECT, BROWSE_ROOT, REPO_STATUS_TTL
+    global DEPLOY_CAPTURE_LOGS, DEPLOY_LOG_MINUTES, DEPLOY_RECORD_SCREENS
+    CFG = cfg
+    BUILD_TOKEN = cfg.get("build_token", "")
+    GITEA_WEBHOOK_SECRET = cfg.get("gitea_webhook_secret", "").encode()
+    ASC_KEY_ID = cfg.get("asc_key_id", "")
+    ASC_ISSUER_ID = cfg.get("asc_issuer_id", "")
+    ASC_KEY_PATH = str(Path(cfg["asc_key_path"]).expanduser()) if cfg.get("asc_key_path") else ""
+    ANDROID_KEYSTORES = cfg.get("android_keystores", {}) or {}
+    ADB_CFG = str(Path(cfg["adb_path"]).expanduser()) if cfg.get("adb_path") else ""
+    KEEP_BUILDS_PER_PROJECT = int(cfg.get("keep_builds_per_project", 10))
+    BROWSE_ROOT = Path(cfg.get("browse_root") or str(Path.home())).expanduser()
+    REPO_STATUS_TTL = float(cfg.get("repo_status_ttl_s", 120))
+    DEPLOY_CAPTURE_LOGS = bool(cfg.get("deploy_capture_logs", True))
+    DEPLOY_LOG_MINUTES = max(1, min(12 * 60, int(cfg.get("deploy_log_minutes", 120))))
+    DEPLOY_RECORD_SCREENS = bool(cfg.get("deploy_record_screens", False))
+    _lctx.log_max_bytes = int(float(cfg.get("launch_log_max_mb", 100)) * 1024 * 1024)
+    _lctx.keep_runs = int(cfg.get("keep_launch_runs", 30))
+    if int(cfg.get("launch_parallel_deploys", 4)) != _lctx.parallel:
+        _lctx.parallel = int(cfg.get("launch_parallel_deploys", 4))
+        LAUNCH_RUNS._sem = None                    # the next run makes one this size
+    _lctx.record = {"max_size": int(cfg.get("record_max_size", 1280)),
+                    "max_fps": int(cfg.get("record_max_fps", 15)),
+                    "bit_rate": str(cfg.get("record_bit_rate", "2M"))}
+    _lctx.record_max_bytes = int(float(cfg.get("record_max_mb", 2000)) * 1024 * 1024)
+    vc = VIRTUAL.cfg
+    vc.max_running = int(cfg.get("virtual_max_running", 2))
+    vc.slots_during_build = int(cfg.get("virtual_slots_during_build", 1))
+    vc.min_free_bytes = int(float(cfg.get("virtual_min_free_gb", 2.5)) * virtmod.GB)
+    vc.idle_minutes = int(cfg.get("virtual_idle_minutes", 30))
+    vc.boot_timeout_s = int(cfg.get("virtual_boot_timeout_s", 300))
+    vc.emulator_args = [str(a) for a in cfg.get("android_emulator_args", ["-gpu", "auto"])]
+
+
+def _restart_pending() -> list:
+    """Settings saved since this process started that only a restart applies."""
+    return [f["key"] for f in settingsmod.SCHEMA
+            if not f["live"] and CFG.get(f["key"]) != STARTUP_CFG.get(f["key"])]
+
+
+def _check_settings_token(token: str) -> None:
+    """Settings need the token — except on a fresh install with none set yet,
+    so the first visit can choose one."""
+    if BUILD_TOKEN:
+        _check_token(token)
+
+
+@app.get("/api/server/status")
+async def api_server_status():
+    """No token needed: is this server set up yet (for the first-run screen),
+    and is it up (polled while it restarts)."""
+    return {"ok": True, "needs_setup": not BUILD_TOKEN, "pid": os.getpid(),
+            "config_exists": CONFIG_PATH.exists()}
+
+
+@app.get("/api/settings")
+async def api_settings_get(x_build_token: str = Header(default="")):
+    _check_settings_token(x_build_token)
+    return {"schema": settingsmod.SCHEMA, "groups": settingsmod.GROUPS,
+            "values": settingsmod.public(CFG), "restart_pending": _restart_pending(),
+            "config_path": str(CONFIG_PATH), "config_exists": CONFIG_PATH.exists(),
+            "detected": {"adb": _adb_path() if os.path.isabs(_adb_path()) else "",
+                         "scrcpy": _scrcpy_path(), "java_home": _java_home(),
+                         "env_unity_account": bool(os.environ.get("UNITY_SERVICE_ACCOUNT_ID")),
+                         "env_ugs_key": bool(os.environ.get("UGS_CLI_SERVICE_KEY_ID"))},
+            "busy": bool(CURRENT and CURRENT.state == "running") or bool(LAUNCH_RUNS.active)}
+
+
+@app.put("/api/settings")
+async def api_settings_put(request: Request, x_build_token: str = Header(default="")):
+    """{key: value, ...} for the settings that changed. Secrets: {"set": "x"}
+    or {"clear": true}. Live settings apply at once; the rest are listed in
+    restart_pending until the server restarts."""
+    _check_settings_token(x_build_token)
+    body = await _json_body(request)
+    try:
+        cfg, changed = await asyncio.to_thread(settingsmod.save, CONFIG_PATH, body)
+    except settingsmod.SettingsError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"couldn't write {CONFIG_PATH}: {e}")
+    _apply_live(cfg)
+    return {"changed": changed, "restart_pending": _restart_pending(), "values": settingsmod.public(CFG)}
+
+
+@app.put("/api/settings/keyfile")
+async def api_settings_keyfile(request: Request, name: str = "", x_build_token: str = Header(default="")):
+    """Upload a key file (App Store Connect .p8, Android keystore) as the raw
+    request body; it's kept in config/keys/ (readable only by this user).
+    Returns its path, for the setting / project field that points at it."""
+    _check_settings_token(x_build_token)
+    data = await request.body()
+    try:
+        dest = await asyncio.to_thread(settingsmod.save_keyfile, CONFIG_PATH, name, data)
+    except settingsmod.SettingsError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"path": str(dest)}
+
+
+@app.post("/api/server/restart")
+async def api_server_restart(x_build_token: str = Header(default="")):
+    """Restart this server in place (same process id, so launchd is fine with
+    it). Builds and launch runs carry on: they run detached and the new
+    process picks them up, as after any restart."""
+    _check_token(x_build_token)
+
+    def _reexec():
+        print("[settings] restarting to apply settings", flush=True)
+        try:
+            sys.stdout.flush(); sys.stderr.flush()
+        except Exception:
+            pass
+        argv = sys.argv[:]
+        if argv and argv[0].endswith("__main__.py"):          # started as python -m uvicorn
+            argv = ["-m", Path(argv[0]).parent.name] + argv[1:]
+        os.execv(sys.executable, [sys.executable] + argv)
+
+    asyncio.get_running_loop().call_later(0.5, _reexec)
+    return {"restarting": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -2076,7 +2265,7 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
     _check_token(x_build_token)
     body = await request.json()
     allowed = {"name", "branch", "development_team", "bundle_id", "device_udid",
-               "webhook_deploys", "reclaim_disk", "clean_ignored", "pre_build_steps",
+               "webhook_deploys", "record_deploys", "reclaim_disk", "clean_ignored", "pre_build_steps",
                "ccd_project_id", "ccd_environment", "ccd_bucket",
                "addressables_profile", "remote_build_path", "scripting_defines",
                "merge_from", "auto_distribute",
@@ -2644,11 +2833,41 @@ async def api_virtual_delete(dev_id: str, x_build_token: str = Header(default=""
     return {"removed": True}
 
 
+_SHOT_LOCKS: dict = {}
+
+
+async def _android_screenshot(d: dict) -> bytes:
+    """PNG of a physical Android device's (or Quest's) screen via adb. One at a
+    time per device, so several viewers don't pile work onto an old phone."""
+    if not d.get("online") or not d.get("transport"):
+        raise HTTPException(status_code=409, detail="device is offline")
+    lock = _SHOT_LOCKS.setdefault(d["id"], asyncio.Lock())
+    async with lock:
+        try:
+            r = await asyncio.to_thread(subprocess.run, [_adb_path(), "-s", d["transport"], "exec-out",
+                                                         "screencap", "-p"], capture_output=True, timeout=20)
+        except Exception as e:
+            raise HTTPException(status_code=409, detail=f"screenshot failed: {e!r}"[:200])
+    if r.returncode != 0 or not r.stdout.startswith(b"\x89PNG"):
+        raise HTTPException(status_code=409, detail="screenshot failed: "
+                            + (r.stderr.decode(errors="replace").strip() or "no image (screen off or locked?)")[:200])
+    return r.stdout
+
+
 @app.get("/api/devices/{dev_id}/screenshot")
 async def api_virtual_screenshot(dev_id: str, display: str = ""):
-    """PNG of a booted simulator / emulator's screen (they run headless).
-    Multi-display simulators: display= picks the screen; the response headers
-    X-Displays (JSON [[id, label], …]) and X-Display say which exist / was shot."""
+    """PNG of a device's screen: a booted simulator / emulator (they run
+    headless), or a physical Android device / Quest over adb. Physical iOS
+    devices can't be captured. Multi-display simulators: display= picks the
+    screen; the response headers X-Displays (JSON [[id, label], …]) and
+    X-Display say which exist / was shot."""
+    from fastapi import Response
+    d = DEVICES.get(dev_id)
+    if d and d.get("kind") not in devmod.VIRTUAL_KINDS:
+        if d.get("platform") != "android":
+            raise HTTPException(status_code=409, detail="live screens aren't available for physical iOS devices")
+        return Response(content=await _android_screenshot(d), media_type="image/png",
+                        headers={"Cache-Control": "no-store", "X-Display": "", "X-Displays": "[]"})
     _virtual_or_404(dev_id)
     import tempfile
     fd, tmp = tempfile.mkstemp(suffix=".png", prefix="ubs-shot-")

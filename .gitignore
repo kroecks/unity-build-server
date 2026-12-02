@@ -1,6 +1,9 @@
 # --- Local config & secrets (NEVER commit these) --------------------------- #
 # config.json holds your build token and Gitea webhook secret.
 config/config.json
+config/config.json.tmp
+# Key files uploaded from Settings (App Store Connect .p8, Android keystores).
+config/keys/
 # The project registry the service writes — contains per-project paths/IDs.
 config/projects.json
 config/devices.json

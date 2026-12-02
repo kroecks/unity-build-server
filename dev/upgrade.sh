@@ -76,6 +76,7 @@ else
   rsync -a --delete \
     --exclude 'config/config.json' \
     --exclude 'config/projects.json' \
+    --exclude 'config/keys/' \
     --exclude '.venv/' \
     --exclude 'logs/' \
     --exclude 'dev/server.pid' \
