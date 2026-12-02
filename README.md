@@ -203,6 +203,13 @@ or **Duplicate…** on a target card) opens one form:
   folder (same build target only; iOS ⇄ Android is refused), or its own clone.
   Give targets that share a folder their own Addressables output path.
 
+**Renaming.** A target's name is only a label: Edit → Name (**Suggest**
+fills in `<project>_<branch>_<platform>_<kind>`). Builds, logs, output
+folders, webhooks, launch plans and devices are keyed by the target's id, so
+they all follow a rename, and its build history shows the new name. The clone
+folder keeps the name it was cloned under (the 📁 badge). Rename a project in
+⚙ Project.
+
 **+ New project** is only for a repo the server doesn't have yet; typing the
 URL of a known repo there points you at + Target instead.
 

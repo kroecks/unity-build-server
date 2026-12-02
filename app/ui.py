@@ -507,8 +507,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div id="clonePane">
-      <label>First target's name</label>
-      <input id="cloneName" type="text" placeholder="MyGame_ios">
+      <label>Project name <small class="hint">(the repo's section; defaults to the repo's name, rename any time in ⚙ Project)</small></label>
+      <input id="cloneProject" type="text" placeholder="MyGame">
+      <label>First target's name <small class="hint">(also names its clone folder; the target can be renamed later, the folder stays)</small></label>
+      <input id="cloneName" type="text" placeholder="MyGame_main_ios" data-auto="1">
       <label>Repo URL</label>
       <input id="cloneUrl" type="text" placeholder="http://terronas:3000/etc/game.git">
       <div class="meta" id="cloneKnown" style="display:none; color:#fbbf24"></div>
@@ -2571,6 +2573,11 @@ function toggleEdit(el, p) {
       shared value (⚙ Project changes it for every target); untick one to set it just here.</div>` : ""}
 
     <div class="ed-sec">Build configuration</div>
+    <label>Name <small class="hint">(just a label: builds, logs, launch plans and the clone folder follow the target, not its name)</small></label>
+    <div class="row">
+      <input type="text" data-f="name" value="${esc(p.name)}" style="flex:1">
+      <button class="sec" data-s="suggest" style="flex:0 0 auto" title="Project, branch, platform and kind">Suggest</button>
+    </div>
     <div class="row">
       <div><label>Kind <small class="hint">(release: refuses the project's debug-only defines)</small></label>
         <select data-f="channel">
@@ -2658,6 +2665,22 @@ function toggleEdit(el, p) {
       <button class="sec" data-s="verify">Re-verify</button>
       <button class="danger" data-s="del">Remove</button>
     </div>`;
+
+  // ---- Suggest: <project>_<branch>_<platform>[_<kind>], unique.
+  area.querySelector('[data-s="suggest"]').onclick = () => {
+    const plat = area.querySelector('[data-f="platform"]').value;
+    const kinds = (p.target_kinds || []);
+    const platName = plat === "ios" ? "ios" : (kinds.length === 1 && kinds[0] === "quest" ? "quest" : "android");
+    const br = area.querySelector('[data-f="branch"]').value || p.branch;
+    const ch = area.querySelector('[data-f="channel"]').value;
+    const parts = [pg ? pg.name : p.name.split("_")[0]];
+    if (br && br !== platName) parts.push(br);
+    parts.push(platName); if (ch) parts.push(ch);
+    const stem = parts.join("_");
+    let n = stem, i = 2;
+    while (PROJS.some(o => o.id !== p.id && o.name.toLowerCase() === n.toLowerCase())) n = `${stem}_${i++}`;
+    area.querySelector('[data-f="name"]').value = n;
+  };
 
   // ---- live check: a release target must not carry a debug-only define.
   const defNote = () => {
@@ -2795,7 +2818,10 @@ function toggleEdit(el, p) {
     Object.assign(fields, area._getTargeting());
     Object.assign(fields, area._getLaunch());
     if (area._getInherit) fields.inherit = area._getInherit();
-    try { await api("PATCH", `/api/projects/${p.id}`, fields); await loadProjects(); }
+    try {
+      await api("PATCH", `/api/projects/${p.id}`, fields); await loadProjects();
+      if (fields.name !== p.name) { loadAllBuilds(true); if (typeof lnRenderPlans === "function") lnRenderPlans(); }
+    }
     catch(e){ alert("Save failed: " + e.message); }
   };
   area._getInherit = wireInherit(area, p, stepsEd);
@@ -2841,8 +2867,23 @@ $("cloneUrl").addEventListener("input", () => {
   };
 });
 
+// Target name follows project / branch / platform until it's typed in.
+const cloneAutoName = () => {
+  const repo = normRepo($("cloneUrl").value).split(/[\/:]/).pop() || "";
+  if ($("cloneProject").dataset.typed !== "1") $("cloneProject").value = repo;
+  if ($("cloneName").dataset.auto !== "1") return;
+  const proj = $("cloneProject").value.trim() || repo, br = $("cloneBranch").value.trim() || "main";
+  const plat = $("clonePlatform").value;
+  $("cloneName").value = proj ? [proj, br === plat ? "" : br, plat].filter(Boolean).join("_") : "";
+};
+$("cloneProject").addEventListener("input", () => { $("cloneProject").dataset.typed = "1"; cloneAutoName(); });
+$("cloneName").addEventListener("input", () => { $("cloneName").dataset.auto = "0"; });
+for (const id of ["cloneUrl", "cloneBranch"]) $(id).addEventListener("input", cloneAutoName);
+$("clonePlatform").addEventListener("change", cloneAutoName);
+
 $("cloneGo").onclick = async () => {
-  const body = { name:$("cloneName").value, repo_url:$("cloneUrl").value, branch:$("cloneBranch").value || "main", platform:$("clonePlatform").value };
+  const body = { name:$("cloneName").value, repo_url:$("cloneUrl").value, branch:$("cloneBranch").value || "main",
+                 platform:$("clonePlatform").value, project_name:$("cloneProject").value.trim() };
   if (!body.name || !body.repo_url) { alert("Name and repo URL required"); return; }
   $("cloneGo").disabled = true; $("cloneGo").textContent = "Starting clone…";
   // Returns within a few seconds: bad URLs / auth / branches fail here, a real
@@ -2850,7 +2891,8 @@ $("cloneGo").onclick = async () => {
   try {
     await api("POST","/api/projects/clone", body);
     $("addPanel").style.display="none";
-    $("cloneName").value = ""; $("cloneUrl").value = "";
+    $("cloneName").value = ""; $("cloneUrl").value = ""; $("cloneProject").value = "";
+    $("cloneName").dataset.auto = "1"; $("cloneProject").dataset.typed = "";
     await loadProjects();
   }
   catch(e){ alert("Onboard failed: " + e.message); }

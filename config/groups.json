@@ -37,6 +37,7 @@
       "00008130-001125843C93803A",
       "91QY17RFD",
       "2G0YC1ZF8G0JQR"
-    ]
+    ],
+    "debug_defines": "AUTO_PLAY_CAPABILITY"
   }
 }

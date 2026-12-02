@@ -266,6 +266,20 @@ async def _registry_write_error(request, exc):
 # --------------------------------------------------------------------------- #
 
 
+_NAMES_CACHE = {"t": 0.0, "names": {}}
+
+
+def _target_names() -> dict:
+    """{target id: current name}, cached for 2 s (build lists call this per row)."""
+    if time.time() - _NAMES_CACHE["t"] > 2:
+        try:
+            _NAMES_CACHE["names"] = {r["id"]: r.get("name", "") for r in reg.list_raw()}
+        except Exception:
+            pass
+        _NAMES_CACHE["t"] = time.time()
+    return _NAMES_CACHE["names"]
+
+
 @dataclass
 class Build:
     id: str
@@ -336,6 +350,11 @@ class Build:
 
     def public(self) -> dict:
         d = asdict(self)
+        # The name as it is now (a renamed target renames its history); the
+        # name at build time stays in the log header. Builds are keyed by id.
+        cur = _target_names().get(self.project_id)
+        if cur:
+            d["project_name"] = cur
         d["log_url"] = f"/logs/{self.id}"
         d["created_iso"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.created_at))
         started = self.started_at if self.started_at is not None else self.created_at
@@ -2238,7 +2257,7 @@ async def api_clone(request: Request, x_build_token: str = Header(default="")):
         local_path=str(dest), platform=platform,
         onboard_state="cloning", onboard_started_at=time.time()))
     proj = _assign_group(proj.id, body.get("group_id") or "", body.get("base") or "",
-                         bool(body.get("duplicate")))
+                         bool(body.get("duplicate")), str(body.get("project_name") or ""))
     task = _start_onboarding(proj.id)
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=CLONE_FAST_FAIL_S)
@@ -2367,6 +2386,14 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
     cur = reg.get(project_id)
     if not cur:
         raise HTTPException(status_code=404, detail="no such project")
+    if "name" in fields:
+        # Only the label changes: builds, logs, output dirs, webhooks and
+        # launch plans are keyed by id, and the clone keeps its folder.
+        fields["name"] = str(fields["name"] or "").strip()[:80]
+        if not fields["name"]:
+            raise HTTPException(status_code=400, detail="name can't be empty")
+        if any(o.id != project_id and o.name.lower() == fields["name"].lower() for o in reg.list()):
+            raise HTTPException(status_code=400, detail=f"there's already a target named {fields['name']!r}")
     plat = fields.get("platform", cur.platform)
     if "target_kinds" in fields:
         tk = fields["target_kinds"]
@@ -2378,6 +2405,7 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
         future = Project.from_record({**cur.public(), **fields})
         fields["deploy_devices"] = validate_device_ids(future, fields["deploy_devices"])
     proj = reg.update(project_id, **fields)
+    _NAMES_CACHE["t"] = 0.0
     if "branch" in fields or "merge_from" in fields:
         REPO_STATUS.pop(project_id, None)      # compared against the wrong branches now
         schedule_repo_status(project_id, force=True)
@@ -2400,7 +2428,7 @@ _DUP_SAME_PLATFORM = {"target_kinds", "deploy_devices", "default_launches", "scr
 
 
 def _assign_group(project_id: str, group_id: str = "", base_id: str = "",
-                  duplicate: bool = False) -> Project:
+                  duplicate: bool = False, new_group_name: str = "") -> Project:
     """Put a new project in its repo's group (made if it's the repo's first),
     inheriting every setting the group has. base_id: a sibling whose own
     values of the other inheritable settings are copied, so a new branch
@@ -2410,8 +2438,8 @@ def _assign_group(project_id: str, group_id: str = "", base_id: str = "",
     raw = reg.get_raw(project_id) or {}
     g = GROUPS.get(group_id) if group_id else None
     if not g and norm_repo_url(raw.get("repo_url", "")):
-        g = GROUPS.by_repo(raw["repo_url"]) or GROUPS.add(repo_display_name(raw["repo_url"]),
-                                                          raw["repo_url"])
+        g = GROUPS.by_repo(raw["repo_url"]) or GROUPS.add(
+            new_group_name.strip() or repo_display_name(raw["repo_url"]), raw["repo_url"])
     if not g:
         return reg.get(project_id)
     upd = {"group": g["id"], "inherit": [k for k in INHERITABLE_KEYS if k in (g.get("settings") or {})]}
