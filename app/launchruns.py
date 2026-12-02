@@ -277,6 +277,49 @@ class PlanStore:
 # Runs
 # --------------------------------------------------------------------------- #
 
+async def ios_lock_state(udid: str) -> str:
+    """"locked" / "unlocked" / "unknown" from `devicectl device info lockState`
+    (passcodeRequired is true while the device is locked). "unknown" — an old
+    Xcode, an unreachable device, a format we don't recognise — never blocks."""
+    fd, tmp = tempfile.mkstemp(suffix=".json", prefix="devicectl-lock-")
+    os.close(fd)
+    try:
+        await devmod._run(["xcrun", "devicectl", "device", "info", "lockState", "--device", udid,
+                           "--json-output", tmp], timeout=20)
+        try:
+            data = json.loads(Path(tmp).read_text() or "null")
+        except (OSError, ValueError):
+            return "unknown"
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+    def find(x):
+        if isinstance(x, dict):
+            if isinstance(x.get("passcodeRequired"), bool):
+                return x["passcodeRequired"]
+            for v in x.values():
+                r = find(v)
+                if r is not None:
+                    return r
+        elif isinstance(x, list):
+            for v in x:
+                r = find(v)
+                if r is not None:
+                    return r
+        return None
+    r = find(data.get("result", data) if isinstance(data, dict) else data)
+    return "unknown" if r is None else ("locked" if r else "unlocked")
+
+
+def read_waits(path: Path) -> list:
+    """The runner's <id>.waits.json (what build.sh is waiting on a person for)."""
+    try:
+        w = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    return [x for x in w if isinstance(x, dict)] if isinstance(w, list) else []
+
+
 class Ctx:
     """What the run engine needs from the server (set in server.py)."""
     adb: Callable[[], str]
@@ -296,6 +339,9 @@ class Ctx:
     scrcpy: Callable[[], str] = staticmethod(lambda: "")
     record: dict = {"max_size": 1280, "max_fps": 15, "bit_rate": "2M"}
     record_max_bytes: int = 2000 * 1024 * 1024
+    # iOS launches wait this long for a locked device to be unlocked (0 = don't
+    # wait) — shown in the UI as a countdown banner (see waits()).
+    unlock_wait_s: int = 120
 
 
 def _now() -> float:
@@ -740,6 +786,7 @@ class LaunchRuns:
             # (wake, keep-awake, args via am start) — the tail is already running.
             "UBS_SKIP_LAUNCH": "0" if android else "1",
             "UBS_LAUNCH_PLAN": plan_file,
+            "UBS_UNLOCK_WAIT_SECS": str(int(self.ctx.unlock_wait_s or 0)),
             "UBS_QUEST_SERIALS": transport if e.get("kind") == "quest" else "",
             "UBS_HELD_AWAKE": " ".join(self.ctx.held_awake()) if android else "",
             # Launch runs put exactly the chosen build on every device: if the
@@ -969,19 +1016,20 @@ class LaunchRuns:
             args = shlex.split(e.get("args") or "")
         except ValueError:
             args = (e.get("args") or "").split()
-        # devicectl parses anything dash-prefixed after the bundle id as its OWN
-        # options (-DLevel=… → "-D -L -e …"), so app args must follow "--".
-        if args:
-            args = ["--", *args]
         base = ["xcrun", "devicectl", "device", "process", "launch", "--terminate-existing",
                 "--device", udid]
         if not e.get("bundle_id"):
             self._end_entry(run, e, "failed", "project has no bundle id to launch")
             return False
+        # A locked iPhone refuses to launch apps: wait for someone to unlock it.
+        if not await self._wait_unlock(run, e, udid, "launch"):
+            return False
         # "--" ends devicectl's own options: without it, app arguments such as
         # -APAutoPlayMode are read as devicectl flags (-A -P … -t <seconds>).
         if run["settings"]["capture_logs"]:
             cmd = base[:5] + ["--console"] + base[5:] + ["--", e["bundle_id"], *args]
+            _append(self.log_path(rid, idx, "deploy"),
+                    f"\n$ {' '.join(shlex.quote(c) for c in cmd)}\n")
             dev_log = self.log_path(rid, idx, "device")
             _append(dev_log, f"=== {e['device_name']} · {e['bundle_id']} · console from {time.ctime()} ===\n"
                              f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
@@ -995,8 +1043,10 @@ class LaunchRuns:
             e["tail_pid"] = p.pid
             self._procs[(rid, idx, "tail")] = p
             return True
-        rc, out = await devmod._run(base + ["--", e["bundle_id"], *args], timeout=60)
-        _append(self.log_path(rid, idx, "deploy"), f"\n$ devicectl process launch\n{out}\n")
+        cmd = base + ["--", e["bundle_id"], *args]
+        rc, out = await devmod._run(cmd, timeout=60)
+        _append(self.log_path(rid, idx, "deploy"),
+                f"\n$ {' '.join(shlex.quote(c) for c in cmd)}\n{out}\n")
         if rc != 0:
             self._end_entry(run, e, "failed", "launch failed — see the deploy log")
             return False
@@ -1064,7 +1114,67 @@ class LaunchRuns:
             except Exception:
                 pass
 
+    async def _wait_unlock(self, run: dict, e: dict, udid: str, what: str) -> bool:
+        """Wait (up to ctx.unlock_wait_s) for a locked iOS device to be unlocked.
+        While waiting, e["wait"] is set: waits() reports it and the UI shows a
+        countdown banner. False = the entry ended (locked out, or stopped)."""
+        if await ios_lock_state(udid) != "locked":
+            return True
+        rid, idx = run["id"], e["idx"]
+        dlog = self.log_path(rid, idx, "deploy")
+        secs = int(self.ctx.unlock_wait_s or 0)
+        if secs <= 0:
+            _append(dlog, f"\n=== {e['device_name']} is locked (unlock_wait_s = 0: not waiting) ===\n")
+            self._end_entry(run, e, "failed", f"{e['device_name']} is locked — unlock it and launch again")
+            return False
+        start = _now()
+        deadline = start + secs
+        e["wait"] = {"key": f"unlock-{udid}", "device": udid, "reason": f"Unlock to {what}",
+                     "started": start, "deadline": deadline}
+        e["note"] = "waiting for unlock"
+        self._save(run)
+        _append(dlog, f"\n[{time.strftime('%H:%M:%S')}] {e['device_name']} is locked — "
+                      f"waiting up to {secs}s for it to be unlocked\n")
+        self._progress(run, e, f"locked — waiting up to {secs}s for an unlock")
+        try:
+            while _now() < deadline:
+                await asyncio.sleep(2)
+                if run.get("stop_requested") or e["state"] != "deploying":
+                    if e["state"] == "deploying":
+                        self._end_entry(run, e, "stopped", "stopped while waiting for unlock")
+                    return False
+                if await ios_lock_state(udid) != "locked":
+                    _append(dlog, f"[{time.strftime('%H:%M:%S')}] unlocked after "
+                                  f"{_now() - start:.0f}s — launching\n")
+                    self._progress(run, e, "unlocked — launching")
+                    return True
+        finally:
+            e.pop("wait", None)
+            self._save(run)
+        _append(dlog, f"\n=== locked out: {e['device_name']} stayed locked for {secs}s ===\n")
+        self._end_entry(run, e, "failed", f"locked out — {e['device_name']} stayed locked for {secs}s")
+        return False
+
+    def waits(self) -> list:
+        """Everything active runs are waiting on a person for right now: the
+        server's own iOS launch waits (e["wait"]) and build.sh's install waits
+        (dev<idx>.waits.json from the runner)."""
+        out = []
+        for run in list(self.active.values()):
+            for e in run["entries"]:
+                if e["state"] != "deploying":
+                    continue
+                ws = [e["wait"]] if e.get("wait") else []
+                ws += read_waits(self.run_dir(run["id"]) / f"dev{e['idx']:02d}.waits.json")
+                for w in ws:
+                    out.append({**w, "device_name": e.get("device_name") or w.get("device"),
+                                "what": e.get("project_name") or "",
+                                "source": "launch", "run_id": run["id"],
+                                "link": f"#run={run['id']}"})
+        return out
+
     def _end_entry(self, run: dict, e: dict, state: str, note: str) -> None:
+        e.pop("wait", None)
         e["state"] = state
         e["note"] = note
         e["ended_at"] = e.get("ended_at") or _now()

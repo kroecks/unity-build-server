@@ -118,6 +118,9 @@ DEPLOY_LOG_MINUTES = max(1, min(12 * 60, int(CFG.get("deploy_log_minutes", 120))
 # ...and records their screens too (simulators / Android; off by default: a
 # deploy run can last deploy_log_minutes).
 DEPLOY_RECORD_SCREENS = bool(CFG.get("deploy_record_screens", False))
+# How long an install / launch waits for someone to unlock a locked device
+# before giving up (0 = don't wait). The UI shows a countdown banner meanwhile.
+UNLOCK_WAIT_S = max(0, min(30 * 60, int(CFG.get("unlock_wait_s", 120))))
 
 BUILD_TOKEN = CFG.get("build_token", "")
 GITEA_WEBHOOK_SECRET = CFG.get("gitea_webhook_secret", "").encode()
@@ -434,6 +437,23 @@ def _phases_path(b: Build) -> Path:
 
 def _exit_path(b: Build) -> Path:
     return LOG_DIR / f"{b.id}.exit.json"
+
+
+def _waits_path(b: Build) -> Path:
+    """What the build is waiting on a person for right now (app/runner.py)."""
+    return LOG_DIR / f"{b.id}.waits.json"
+
+
+def _build_waits(b: Build) -> list:
+    """The running build's waits, with device names for the UI banner."""
+    out = []
+    for w in launchruns.read_waits(_waits_path(b)):
+        dev = w.get("device", "")
+        name = next((_device_name(i) for i in (b.deployed_to or b.devices)
+                     if dev and dev in (_live_transport(i), (DEVICES.get(i) or {}).get("udid"))), dev)
+        out.append({**w, "device_name": name, "what": b.project_name, "source": "build",
+                    "build_id": b.id, "link": f"#build={b.id}"})
+    return out
 
 
 def _read_exit(b: Build) -> Optional[dict]:
@@ -849,6 +869,8 @@ async def run_build(build: Build, project: Project) -> None:
         "UBS_LAUNCH_PLAN": launch_plan_file,
         # Install only; the server launches afterwards with the log attached.
         "UBS_SKIP_LAUNCH": "1" if build.capture_logs else "0",
+        # Wait this long for a locked device to be unlocked (banner in the UI).
+        "UBS_UNLOCK_WAIT_SECS": str(UNLOCK_WAIT_S),
         # Android targets that are Quests (keep-awake = proximity override;
         # other Android = "stay awake while charging"), and targets held awake
         # from the device panel — build.sh leaves their keep-awake alone.
@@ -905,7 +927,7 @@ async def run_build(build: Build, project: Project) -> None:
             logf.write("=== deploy targets ===\n")
             for n in target_notes:
                 logf.write(f"    {n}\n")
-    for stale in (_phases_path(build), _exit_path(build)):
+    for stale in (_phases_path(build), _exit_path(build), _waits_path(build)):
         stale.unlink(missing_ok=True)
     if build.state == "cancelled":       # cancelled while devices were scanned
         finalize_build(build, project, None)
@@ -1001,7 +1023,7 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
     if dur is not None:
         with open(build.log_path, "a") as lf:
             lf.write(f"=== duration: {dur:.0f}s ===\n")
-    for f in (_phases_path(build), _exit_path(build)):
+    for f in (_phases_path(build), _exit_path(build), _waits_path(build)):
         f.unlink(missing_ok=True)
     platform = build.platform if build.platform in PLATFORMS else "ios"
     # Find the artifact the build produced (ipa > archive > app on iOS; apk > aab on Android).
@@ -1495,6 +1517,7 @@ _lctx.runner = str(RUNNER)
 _lctx.log_max_bytes = int(float(CFG.get("launch_log_max_mb", 100)) * 1024 * 1024)
 _lctx.keep_runs = int(CFG.get("keep_launch_runs", 30))
 _lctx.parallel = int(CFG.get("launch_parallel_deploys", 4))
+_lctx.unlock_wait_s = UNLOCK_WAIT_S
 _lctx.virtual = VIRTUAL
 _lctx.scrcpy = _scrcpy_path
 _lctx.record = {"max_size": max(240, min(4096, int(CFG.get("record_max_size", 1280)))),
@@ -1997,7 +2020,7 @@ def _apply_live(cfg: dict) -> None:
     """Put the settings that don't need a restart into effect now."""
     global CFG, BUILD_TOKEN, GITEA_WEBHOOK_SECRET, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH
     global ANDROID_KEYSTORES, ADB_CFG, KEEP_BUILDS_PER_PROJECT, BROWSE_ROOT, REPO_STATUS_TTL
-    global DEPLOY_CAPTURE_LOGS, DEPLOY_LOG_MINUTES, DEPLOY_RECORD_SCREENS
+    global DEPLOY_CAPTURE_LOGS, DEPLOY_LOG_MINUTES, DEPLOY_RECORD_SCREENS, UNLOCK_WAIT_S
     CFG = cfg
     BUILD_TOKEN = cfg.get("build_token", "")
     GITEA_WEBHOOK_SECRET = cfg.get("gitea_webhook_secret", "").encode()
@@ -2012,6 +2035,8 @@ def _apply_live(cfg: dict) -> None:
     DEPLOY_CAPTURE_LOGS = bool(cfg.get("deploy_capture_logs", True))
     DEPLOY_LOG_MINUTES = max(1, min(12 * 60, int(cfg.get("deploy_log_minutes", 120))))
     DEPLOY_RECORD_SCREENS = bool(cfg.get("deploy_record_screens", False))
+    UNLOCK_WAIT_S = max(0, min(30 * 60, int(cfg.get("unlock_wait_s", 120))))
+    _lctx.unlock_wait_s = UNLOCK_WAIT_S
     _lctx.log_max_bytes = int(float(cfg.get("launch_log_max_mb", 100)) * 1024 * 1024)
     _lctx.keep_runs = int(cfg.get("keep_launch_runs", 30))
     if int(cfg.get("launch_parallel_deploys", 4)) != _lctx.parallel:
@@ -3427,7 +3452,12 @@ async def status():
         cur["avg_duration"] = avg_duration(CURRENT.project_id)   # for ETA/progress
     # Free space where build outputs land, so the UI can warn before it fills.
     free = _disk_free_gb(OUTPUT_ROOT)
+    # Deploys blocked on a person (locked devices), for the countdown banner.
+    waits = _build_waits(CURRENT) if CURRENT and CURRENT.state == "running" else []
+    waits += LAUNCH_RUNS.waits()
     return {
+        "now": time.time(),          # the UI's countdown uses server time (no clock skew)
+        "waits": waits,
         "current": cur,
         "queued": [b.public() for b in QUEUE],
         "history": [b.public() for b in list(HISTORY)[:10]],

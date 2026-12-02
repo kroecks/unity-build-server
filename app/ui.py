@@ -337,9 +337,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pb-log .k-err { color:#fdba74; } .pb-log .k-exc { color:#fca5a5; } .pb-log .k-crash { color:#ff6b81; font-weight:700; }
   .pb-log .hid { color:#6b7280; font-style:italic; }
   @media (max-width:700px){ .pb-vid { height:30vh; } pre.pb-log { height:18vh; } .pb-tiles { grid-template-columns:repeat(2, 1fr); } }
+  /* "Unlock the device" countdown: pinned to the bottom of the screen while a
+     deploy waits for a locked device; the bar drains to the lockout. */
+  .unlock-wrap { position:fixed; left:0; right:0; bottom:12px; z-index:900; display:flex;
+                 flex-direction:column; align-items:center; gap:8px; padding:0 12px; pointer-events:none; }
+  .unlock { pointer-events:auto; display:block; width:100%; max-width:696px; text-decoration:none;
+            background:#3b2a06; border:1px solid #b45309; color:#fde68a; border-radius:12px;
+            padding:10px 12px; box-shadow:0 6px 24px rgba(0,0,0,.55); }
+  .unlock .ul-top { display:flex; justify-content:space-between; align-items:baseline; gap:10px; }
+  .unlock .ul-title { font-weight:600; font-size:14px; overflow-wrap:anywhere; }
+  .unlock .ul-time { font-size:20px; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .unlock .ul-sub { font-size:12px; opacity:.8; margin-top:2px; }
+  .unlock .ul-bar { height:6px; margin-top:8px; border-radius:4px; overflow:hidden; background:rgba(0,0,0,.4); }
+  .unlock .ul-bar > div { height:100%; width:100%; border-radius:4px; background:#f59e0b; }
+  .unlock.urgent { background:#450a0a; border-color:#dc2626; color:#fecaca; animation:ulpulse 1s infinite; }
+  .unlock.urgent .ul-bar > div { background:#ef4444; }
+  @keyframes ulpulse { 50% { box-shadow:0 0 0 4px rgba(239,68,68,.35), 0 6px 24px rgba(0,0,0,.55); } }
+  body.has-unlock { padding-bottom:120px; }
 </style>
 </head>
 <body>
+  <div id="unlockWrap" class="unlock-wrap" aria-live="polite"></div>
   <h1>Unity build machine</h1>
 
   <div id="hostBar" class="hostbar" role="button" tabindex="0" aria-expanded="false"
@@ -2809,9 +2827,70 @@ async function viewLog(b) {
 // ---- status / history panel --------------------------------------------- //
 const ICON = { success:"✓", failed:"✕", running:"●", queued:"…",
                interrupted:"⚠", cancelled:"⊘" };
+// ---- "unlock the device" countdown banner -------------------------------- //
+// /status lists deploys waiting on a locked device ({reason, device_name, what,
+// started, deadline, link}). One banner each, with a bar that drains to the
+// lockout; the tab title counts down too, so it shows from another tab.
+const UNLOCK = { waits: [], skew: 0, timer: 0, fast: 0, baseTitle: document.title };
+function setUnlockWaits(st) {
+  if (st.now) UNLOCK.skew = st.now * 1000 - Date.now();      // server clock, not ours
+  UNLOCK.waits = st.waits || [];
+  const wrap = $("unlockWrap");
+  const sig = UNLOCK.waits.map(w => `${w.build_id || w.run_id || ""}|${w.key}|${w.deadline}`).join(",");
+  if (wrap.dataset.sig !== sig) {
+    wrap.dataset.sig = sig;
+    wrap.innerHTML = "";
+    for (const w of UNLOCK.waits) {
+      const a = document.createElement("a");
+      a.className = "unlock";
+      a.href = w.link || "#";
+      a.title = "Open the log";
+      a.innerHTML = '<div class="ul-top"><span class="ul-title"></span><span class="ul-time"></span></div>'
+                  + '<div class="ul-sub"></div><div class="ul-bar"><div></div></div>';
+      a.querySelector(".ul-title").textContent = `🔒 ${w.reason || "Unlock"}: ${w.device_name || w.device}`;
+      a.querySelector(".ul-sub").textContent = (w.what ? w.what + " · " : "")
+        + "time left before the deploy stops waiting for the unlock";
+      wrap.appendChild(a);
+    }
+  }
+  document.body.classList.toggle("has-unlock", UNLOCK.waits.length > 0);
+  if (UNLOCK.waits.length) {
+    if (!UNLOCK.timer) UNLOCK.timer = setInterval(tickUnlock, 200);
+    // Poll faster while something waits, so the banner goes as soon as it's unlocked.
+    if (!UNLOCK.fast) UNLOCK.fast = setInterval(async () => {
+      try { setUnlockWaits(await (await fetch("/status")).json()); } catch(e) {}
+    }, 1000);
+    tickUnlock();
+  } else {
+    clearInterval(UNLOCK.timer); clearInterval(UNLOCK.fast);
+    UNLOCK.timer = UNLOCK.fast = 0;
+    document.title = UNLOCK.baseTitle;
+  }
+}
+function fmtLeft(s) {
+  s = Math.max(0, Math.ceil(s));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+function tickUnlock() {
+  const wrap = $("unlockWrap"), now = (Date.now() + UNLOCK.skew) / 1000;
+  let minLeft = Infinity;
+  UNLOCK.waits.forEach((w, i) => {
+    const el = wrap.children[i];
+    if (!el) return;
+    const total = Math.max(1, (w.deadline || 0) - (w.started || 0));
+    const left = Math.max(0, (w.deadline || 0) - now);
+    el.querySelector(".ul-time").textContent = left > 0 ? fmtLeft(left) : "timing out…";
+    el.querySelector(".ul-bar > div").style.width = (100 * left / total).toFixed(2) + "%";
+    el.classList.toggle("urgent", left <= 20);
+    minLeft = Math.min(minLeft, left);
+  });
+  if (minLeft !== Infinity) document.title = `🔒 ${fmtLeft(minLeft)} · ${UNLOCK.baseTitle}`;
+}
+
 async function refreshStatus() {
   let st;
   try { st = await (await fetch("/status")).json(); } catch(e){ return; }
+  setUnlockWaits(st);
   // Disk-space banner: warn before writes start failing.
   const dw = $("diskWarn");
   if (st.disk_free_gb != null && st.disk_low) {

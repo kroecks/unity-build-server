@@ -216,6 +216,96 @@ wake_android() {
 # Is this serial in a space-separated list?
 _in_list() { [[ " ${2:-} " == *" $1 "* ]]; }
 
+# --- Waiting for someone to unlock a device -------------------------------- #
+# A deploy that needs the device unlocked waits up to UBS_UNLOCK_WAIT_SECS
+# (default 120; 0 = don't wait) for someone to unlock it. While it waits it
+# prints "@@ubs-wait {json}" / "@@ubs-wait-end {json}" lines: the runner turns
+# them into <id>.waits.json and the UI shows a banner with a draining countdown.
+# Keys / devices / reasons are plain ASCII (UDIDs, serials, our own text), so
+# printf is enough to build the JSON.
+UNLOCK_WAIT_SECS="${UBS_UNLOCK_WAIT_SECS:-120}"
+[[ "$UNLOCK_WAIT_SECS" =~ ^[0-9]+$ ]] || UNLOCK_WAIT_SECS=120
+
+wait_begin() {   # <key> <device> <reason> <deadline epoch>
+  printf '@@ubs-wait {"key":"%s","device":"%s","reason":"%s","deadline":%s}\n' "$1" "$2" "$3" "$4"
+}
+wait_end() { printf '@@ubs-wait-end {"key":"%s"}\n' "$1"; }
+
+# locked / unlocked / unknown. "unknown" (old Xcode, device unreachable, an
+# output format we don't recognise) never blocks a deploy.
+ios_lock_state() {
+  local udid="$1" tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/lockstate.XXXXXX")"
+  xcrun devicectl device info lockState --device "$udid" --json-output "$tmp" >/dev/null 2>&1 || true
+  python3 -I - "$tmp" <<'PY' || echo unknown
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    print("unknown"); sys.exit(0)
+def find(x):
+    # passcodeRequired: true while the device is locked (needs the passcode).
+    if isinstance(x, dict):
+        if isinstance(x.get("passcodeRequired"), bool):
+            return x["passcodeRequired"]
+        for v in x.values():
+            r = find(v)
+            if r is not None:
+                return r
+    elif isinstance(x, list):
+        for v in x:
+            r = find(v)
+            if r is not None:
+                return r
+    return None
+r = find(data.get("result", data) if isinstance(data, dict) else data)
+print("unknown" if r is None else ("locked" if r else "unlocked"))
+PY
+  rm -f "$tmp"
+}
+
+# Android: is the keyguard (lock screen) showing? Run after wake_android, which
+# already dismissed a swipe-only lock, so "locked" here means PIN / pattern.
+android_lock_state() {
+  local out
+  out="$("$ADB" -s "$1" shell "dumpsys window policy 2>/dev/null | grep -m1 -oE 'isKeyguardShowing=(true|false)|mShowingLockscreen=(true|false)'; dumpsys activity activities 2>/dev/null | grep -m1 -oE 'mKeyguardShowing=(true|false)'" 2>/dev/null || true)"
+  case "$out" in
+    *=true*)  echo locked ;;
+    *=false*) echo unlocked ;;
+    *)        echo unknown ;;
+  esac
+}
+
+# Wait (up to UNLOCK_WAIT_SECS) for a device to be unlocked.
+#   wait_for_unlock <ios|android> <udid/serial> <what, e.g. "install">
+# 0 = unlocked (or the state can't be read: don't hold the deploy up),
+# 1 = still locked when time ran out.
+wait_for_unlock() {
+  local plat="$1" dev="$2" what="$3" state deadline key
+  state="$("${plat}_lock_state" "$dev")"
+  [[ "$state" == "locked" ]] || return 0
+  if (( UNLOCK_WAIT_SECS == 0 )); then
+    echo "  $dev is locked (UBS_UNLOCK_WAIT_SECS=0: not waiting)." >&2
+    return 1
+  fi
+  deadline=$(( $(date +%s) + UNLOCK_WAIT_SECS ))
+  key="unlock-$dev"
+  log "Waiting for unlock: $dev is locked — unlock it within ${UNLOCK_WAIT_SECS}s to $what"
+  wait_begin "$key" "$dev" "Unlock to $what" "$deadline"
+  while (( $(date +%s) < deadline )); do
+    sleep 2
+    state="$("${plat}_lock_state" "$dev")"
+    if [[ "$state" != "locked" ]]; then
+      wait_end "$key"
+      log "Unlocked — continuing ($what on $dev)"
+      return 0
+    fi
+  done
+  wait_end "$key"
+  log "LOCKED OUT: $dev stayed locked for ${UNLOCK_WAIT_SECS}s"
+  return 1
+}
+
 # Launch setting "keep awake N min" (from the launch plan; 0 = off):
 #   Quest   act as if it's on someone's head for N minutes, so the display
 #           stays on and the app isn't paused while the headset sits on the
@@ -307,6 +397,12 @@ launch_android_app() {
   local serial="$1"
   read_launch_plan "$serial"
   wake_android "$serial"
+  # A PIN / pattern lock can't be dismissed over adb: give someone time to
+  # unlock it. Launching anyway after a lockout is fine (the app just waits
+  # behind the lock screen). Quest's keyguard state means nothing off-head.
+  if ! _in_list "$serial" "${UBS_QUEST_SERIALS:-}"; then
+    wait_for_unlock android "$serial" "launch"       || echo "  Launching anyway — the app stays paused behind the lock screen until it's unlocked." >&2
+  fi
   keep_awake_android "$serial" "$PLAN_AWAKE"
   [[ -n "${UBS_BUNDLE_ID:-}" ]] || { log "No package name set — not launching."; return 0; }
   if [[ -n "$PLAN_ARGS" ]]; then
@@ -389,6 +485,11 @@ install_app_to_device() {
   log "Installing $app to $udid"
   while (( attempt < 3 )); do
     attempt=$((attempt + 1))
+    if ! wait_for_unlock ios "$udid" "install"; then
+      log "INSTALL FAILED: $udid stayed locked (waited ${UNLOCK_WAIT_SECS}s)."
+      echo "  Unlock the phone (keep it awake) and tap Install on this build in the UI." >&2
+      return 1
+    fi
     # Capture output so we can read the REAL reason (devicectl buries it inside
     # a generic 3002). tee keeps it visible in the live log too.
     out="$(xcrun devicectl device install app --device "$udid" "$app" 2>&1)"
@@ -507,6 +608,7 @@ if [[ "${UBS_INSTALL_ONLY:-0}" == "1" ]]; then
       INSTALLED+=("$udid")
       if [[ "$SKIP_LAUNCH" != "1" ]]; then
         log "Installed on $udid. Launching…"
+        wait_for_unlock ios "$udid" "launch" || true
         xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
       fi
     else
@@ -1141,6 +1243,7 @@ if [[ "$DEPLOY" == "1" && ${#AVAIL[@]} -gt 0 ]]; then
         log "Installed on $udid (the server launches it and saves its console log)."
       else
         log "Installed on $udid. Launching…"
+        wait_for_unlock ios "$udid" "launch" || true
         xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
       fi
     else

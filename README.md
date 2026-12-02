@@ -59,6 +59,14 @@ the console closes), or after `deploy_log_minutes` (default 120; **+15 min** /
 retires the previous deploy's run. The build's log notes the run id, and the
 run links back to its build.
 
+**Locked devices.** If an iPhone / iPad is locked when the server needs to
+install or launch on it (or an Android device has a PIN / pattern lock at
+launch), the deploy waits up to `unlock_wait_s` (default 120) for someone to
+unlock it. Meanwhile the web UI pins a banner to the bottom of the page with the
+device name and a draining countdown bar (and counts down in the tab title).
+It turns red for the last 20 s. iOS gives up when the time runs out ("locked
+out"); Android launches anyway and the app waits behind the lock screen.
+
 If a target is already in a Launch-tab run, that build launches the old way
 without a saved log (the log says so). `"deploy_capture_logs": false` turns the
 whole thing off.

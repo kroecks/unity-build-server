@@ -79,6 +79,11 @@ SCHEMA = [
     {"key": "deploy_record_screens", "group": "Launch & deploy",
      "label": "Record screens after every project's deploys", "type": "bool", "default": False, "live": True,
      "help": "Per project: “Record device screens after a deploy” in its Edit panel. This turns it on for all."},
+    {"key": "unlock_wait_s", "group": "Launch & deploy", "label": "Wait for a locked device to be unlocked (seconds)",
+     "type": "int", "default": 120, "min": 0, "max": 1800, "live": True,
+     "help": "Installs / launches on a locked iPhone or iPad (or an Android device with a PIN / pattern) wait "
+             "this long, with a countdown banner on this page. iOS gives up after it; Android launches anyway "
+             "(the app waits behind the lock screen). 0 = don't wait."},
     {"key": "launch_parallel_deploys", "group": "Launch & deploy", "label": "Devices installed to at once",
      "type": "int", "default": 4, "min": 1, "max": 32, "live": True},
     {"key": "launch_log_max_mb", "group": "Launch & deploy", "label": "Cap each device log at (MB)",

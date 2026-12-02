@@ -12,6 +12,9 @@ session and goes back to watching files. The runner:
   * appends that output to the build log,
   * timestamps each ">>> phase" header into <id>.phases.jsonl (the log has no
     timestamps, and the server may be down when a phase starts),
+  * keeps <id>.waits.json current: what the build is blocked on a PERSON for
+    right now (e.g. "unlock the iPhone"), from build.sh's "@@ubs-wait" lines,
+    so the UI can show a countdown (see wait_begin in build.sh),
   * writes <id>.exit.json {"rc", "finished_at"} when the command exits.
 
 The server (or a restarted server) follows the log, phases and exit files, so
@@ -37,6 +40,30 @@ def _phase_header(line: bytes) -> str:
     if not ln.startswith(b">>> "):
         return ""
     return ln[4:].strip().decode(errors="replace")[:160]
+
+
+_WAIT_RE = re.compile(rb"^@@ubs-wait(-end)?\s+(\{.*\})\s*$")
+
+
+def _wait_line(line: bytes):
+    """("begin"|"end", dict) for a build.sh wait marker line, else None.
+    begin: {"key", "device", "reason", "deadline" (epoch s)}; end: {"key"}."""
+    m = _WAIT_RE.match(_ANSI_RE.sub(b"", line).strip())
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(2).decode(errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or not obj.get("key"):
+        return None
+    return ("end" if m.group(1) else "begin", obj)
+
+
+def _waits_path(phases_path: str) -> str:
+    """<id>.phases.jsonl -> <id>.waits.json (next to it; the server derives the same)."""
+    base = phases_path[:-len(".phases.jsonl")] if phases_path.endswith(".phases.jsonl") else phases_path
+    return base + ".waits.json"
 
 
 def _write_json_atomic(path: str, obj) -> None:
@@ -72,6 +99,16 @@ def main(argv: list[str]) -> int:
         _write_json_atomic(exit_path, {"rc": 127, "finished_at": time.time()})
         return 1
 
+    waits_path = _waits_path(phases_path)
+    waits: dict = {}
+
+    def save_waits() -> None:
+        try:
+            _write_json_atomic(waits_path, list(waits.values()))
+        except OSError:
+            pass
+    save_waits()                         # clear anything left from an earlier run
+
     pending = b""
     log = open(log_path, "ab", buffering=0)
     phases = open(phases_path, "a", buffering=1)
@@ -96,6 +133,22 @@ def main(argv: list[str]) -> int:
         if len(pending) > 65536:
             pending = b""   # giant unterminated line (IL2CPP); not a header
         for ln in lines:
+            w = _wait_line(ln)
+            if w:
+                kind, obj = w
+                key = str(obj["key"])[:80]
+                if kind == "begin":
+                    try:
+                        deadline = float(obj.get("deadline") or 0)
+                    except (TypeError, ValueError):
+                        deadline = 0.0
+                    waits[key] = {"key": key, "device": str(obj.get("device") or "")[:120],
+                                  "reason": str(obj.get("reason") or "")[:160],
+                                  "started": time.time(), "deadline": deadline}
+                else:
+                    waits.pop(key, None)
+                save_waits()
+                continue
             name = _phase_header(ln)
             if name:
                 try:
@@ -103,6 +156,9 @@ def main(argv: list[str]) -> int:
                 except OSError:
                     pass
     rc = child.wait()
+    if waits:                            # killed mid-wait: nothing is waiting any more
+        waits.clear()
+        save_waits()
     try:
         log.close(); phases.close()
     except OSError:

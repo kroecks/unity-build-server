@@ -46,6 +46,8 @@
   "record_bit_rate": "2M",
   "record_max_mb": 2000,
   "deploy_record_screens": false,
+  "_comment_unlock_wait": "How long an install / launch waits for a locked device (iPhone / iPad passcode, Android PIN or pattern) to be unlocked. The web UI shows a banner with a draining countdown meanwhile. iOS gives up when it runs out; Android launches anyway (the app waits behind the lock screen). 0 = don't wait.",
+  "unlock_wait_s": 120,
   "launch_parallel_deploys": 4,
 
   "_comment_virtual": "Simulators / emulators (optional; see README). Paths default to ubs-simulators/ and android-sdk/ next to output_root (run dev/setup-android-emulator.sh for Android). Each booted one holds 1.5-3 GB of RAM: at most virtual_max_running run at once (virtual_slots_during_build while a Unity build runs), and none boot below virtual_min_free_gb of free memory. Hand-booted ones shut down after virtual_idle_minutes idle (0 = never).",
