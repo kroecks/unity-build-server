@@ -76,7 +76,8 @@ from fastapi.responses import (HTMLResponse, JSONResponse, StreamingResponse,
                                PlainTextResponse, FileResponse)
 
 from .registry import (Registry, Project, RegistryWriteError, LaunchProfiles, clean_profile,
-                       GroupStore, INHERITABLE, INHERITABLE_KEYS, norm_repo_url, repo_display_name)
+                       GroupStore, INHERITABLE, INHERITABLE_KEYS, norm_repo_url, repo_display_name,
+                       migrate_per_target, split_defines, CHANNELS)
 from . import onboarding
 from . import devices as devmod
 from . import devicepower
@@ -892,6 +893,11 @@ async def run_build(build: Build, project: Project) -> None:
         "UBS_REMOTE_BUILD_PATH": project.remote_build_path,
         "UBS_SCRIPTING_DEFINES": project.scripting_defines,
         "UBS_MERGE_FROM": project.merge_from,
+        "UBS_MERGE_PUSH": "1" if project.push_merge else "0",
+        # Release targets: build.sh fails if any of these ends up in the final
+        # scripting defines (the target's own or ones committed to the repo).
+        "UBS_FORBIDDEN_DEFINES": ";".join(forbidden_defines(project)),
+        "UBS_CHANNEL": project.channel,
         # Build number to stamp into PlayerSettings (empty for install/distribute).
         "UBS_BUILD_NUMBER": build.build_number,
         # Install-only run (from the UI "Install" button): push an existing
@@ -1294,10 +1300,32 @@ def _require_ready(proj: Project) -> None:
         raise HTTPException(status_code=409, detail=f"{proj.name} is {what}")
 
 
+def forbidden_defines(proj: Project) -> list:
+    """The debug-only defines a release target must not ship (its project's
+    list); [] for any other target."""
+    if proj.channel != "release":
+        return []
+    g = GROUPS.get(proj.group) if proj.group else None
+    return split_defines((g or {}).get("debug_defines", ""))
+
+
+def release_block(proj: Project) -> str:
+    """Why this target can't build right now ("" = it can): a release target
+    whose own scripting defines include a debug-only one. build.sh checks the
+    final ProjectSettings too (defines committed to the repo)."""
+    bad = [d for d in split_defines(proj.scripting_defines) if d in set(forbidden_defines(proj))]
+    if bad:
+        return (f"{proj.name} is a release target but its scripting defines include debug-only "
+                f"{', '.join(bad)}. Remove them from the target, or untick 'release'.")
+    return ""
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     try:
         for note in GROUPS.migrate(reg):
+            print(f"[groups] {note}", flush=True)
+        for note in migrate_per_target(GROUPS, reg):
             print(f"[groups] {note}", flush=True)
     except Exception as e:
         print(f"[groups] migration skipped: {e!r}", flush=True)
@@ -2209,7 +2237,8 @@ async def api_clone(request: Request, x_build_token: str = Header(default="")):
         id=Registry.new_id(), name=name, repo_url=repo_url, branch=branch,
         local_path=str(dest), platform=platform,
         onboard_state="cloning", onboard_started_at=time.time()))
-    proj = _assign_group(proj.id, body.get("group_id") or "", body.get("base") or "")
+    proj = _assign_group(proj.id, body.get("group_id") or "", body.get("base") or "",
+                         bool(body.get("duplicate")))
     task = _start_onboarding(proj.id)
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=CLONE_FAST_FAIL_S)
@@ -2299,7 +2328,8 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
                "platform", "android_build_aab", "keystore_path", "keystore_alias",
                "target_kinds", "deploy_devices",
                "bump_version_from_devices", "uninstall_on_conflict",
-               "default_launch_profile", "default_launches", "inherit", "group"}
+               "default_launch_profile", "default_launches", "inherit", "group",
+               "auto_build", "push_merge", "channel"}
     fields = {k: v for k, v in body.items() if k in allowed}
     if "inherit" in fields:
         inh = fields["inherit"]
@@ -2312,6 +2342,13 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
             raise HTTPException(status_code=400, detail="no such group")
     if "platform" in fields:
         fields["platform"] = _check_platform(fields["platform"])
+    for k in ("auto_build", "push_merge"):
+        if k in fields:
+            fields[k] = bool(fields[k])
+    if "channel" in fields:
+        fields["channel"] = str(fields["channel"] or "").strip().lower()
+        if fields["channel"] not in CHANNELS:
+            raise HTTPException(status_code=400, detail="channel must be '', 'dev' or 'release'")
     names = {x["name"] for x in LAUNCH_PROFILES.all()}
     if "default_launch_profile" in fields:
         d = str(fields["default_launch_profile"] or "")
@@ -2352,11 +2389,24 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
 # --------------------------------------------------------------------------- #
 
 
-def _assign_group(project_id: str, group_id: str = "", base_id: str = "") -> Project:
+# What "duplicate" leaves out: identity, where it lives, lifecycle, legacy.
+_DUP_SKIP = {"id", "name", "repo_url", "branch", "local_path", "unity_version", "platform",
+             "build_script_installed", "onboard_state", "onboard_error", "onboard_started_at",
+             "group", "device_udid", "launch_profiles", "keep_awake_after_deploy", "keep_awake_minutes"}
+# Only copied between targets of the same platform.
+_DUP_SAME_PLATFORM = {"target_kinds", "deploy_devices", "default_launches", "scripting_defines",
+                      "remote_build_path", "development_team", "auto_distribute", "android_build_aab",
+                      "keystore_path", "keystore_alias"}
+
+
+def _assign_group(project_id: str, group_id: str = "", base_id: str = "",
+                  duplicate: bool = False) -> Project:
     """Put a new project in its repo's group (made if it's the repo's first),
     inheriting every setting the group has. base_id: a sibling whose own
     values of the other inheritable settings are copied, so a new branch
-    starts out configured like it."""
+    starts out configured like it. duplicate: copy ALL of base's target
+    settings instead (defines, Addressables, devices, launch, what it inherits
+    …) — a new target that starts as a copy of an existing one."""
     raw = reg.get_raw(project_id) or {}
     g = GROUPS.get(group_id) if group_id else None
     if not g and norm_repo_url(raw.get("repo_url", "")):
@@ -2365,6 +2415,16 @@ def _assign_group(project_id: str, group_id: str = "", base_id: str = "") -> Pro
     if not g:
         return reg.get(project_id)
     upd = {"group": g["id"], "inherit": [k for k in INHERITABLE_KEYS if k in (g.get("settings") or {})]}
+    base_raw = reg.get_raw(base_id) if (base_id and duplicate) else None
+    if base_raw and base_raw.get("group") == g["id"]:
+        same = (base_raw.get("platform") or "ios") == (raw.get("platform") or "ios")
+        for k, v in base_raw.items():
+            if k in _DUP_SKIP or (not same and k in _DUP_SAME_PLATFORM):
+                continue
+            upd[k] = v
+        upd["group"] = g["id"]
+        upd["inherit"] = [k for k in (base_raw.get("inherit") or []) if k in (g.get("settings") or {})]
+        return reg.update(project_id, **upd)
     base = reg.get(base_id) if base_id else None
     if base:
         for k in INHERITABLE_KEYS:
@@ -2388,7 +2448,8 @@ async def api_groups():
 
 @app.patch("/api/groups/{group_id}")
 async def api_group_edit(group_id: str, request: Request, x_build_token: str = Header(default="")):
-    """{"name", "settings": {inheritable key: value}, "devices": [ids]}. A
+    """{"name", "settings": {inheritable key: value}, "devices": [ids],
+    "debug_defines": "A;B"}. A
     setting newly added to the group is inherited by the group's projects that
     don't set it themselves (add_inherit: true, the default)."""
     _check_token(x_build_token)
@@ -2412,6 +2473,8 @@ async def api_group_edit(group_id: str, request: Request, x_build_token: str = H
         if not isinstance(devs, list) or any(not DEVICES.get(str(x)) for x in devs):
             raise HTTPException(status_code=400, detail="devices must be known device ids")
         fields["devices"] = devs
+    if "debug_defines" in body:
+        fields["debug_defines"] = str(body["debug_defines"] or "")
     before = set((g.get("settings") or {}))
     g = GROUPS.update(group_id, **fields)
     added = [k for k in INHERITABLE_KEYS if k in (g.get("settings") or {}) and k not in before]
@@ -2444,10 +2507,13 @@ async def _branch_unity_version(folder: str, branch: str) -> tuple:
 
 @app.post("/api/groups/{group_id}/projects")
 async def api_group_add_branch(group_id: str, request: Request, x_build_token: str = Header(default="")):
-    """Add a branch to a group as a new project:
+    """Add a target (a build configuration of a branch) to a group:
       {"name", "branch", "platform", "base": project id to copy settings from,
+       "duplicate": copy ALL of base's target settings (not just shareable ones),
        "share_with": project id whose folder (clone + Library) to build in, or "",
        "force": build in a shared folder despite a Unity version mismatch}
+    A second target on the same branch sharing the folder costs no disk and
+    no branch switch: dev / release / quest variants of one checkout.
     Without share_with it gets its own clone (the usual onboarding). Sharing
     is only offered between projects with the same Unity build target (iOS vs
     Android — Quest is Android) — anything else re-imports the whole Library
@@ -2469,7 +2535,7 @@ async def api_group_add_branch(group_id: str, request: Request, x_build_token: s
     if not share:
         # Own clone: the normal onboarding, in this group.
         req = {"name": name, "repo_url": g["repo_url"], "branch": branch, "platform": platform,
-               "group_id": group_id, "base": base}
+               "group_id": group_id, "base": base, "duplicate": bool(body.get("duplicate"))}
         class _R:                                   # api_clone reads request.json()
             async def json(self_inner):
                 return req
@@ -2494,7 +2560,7 @@ async def api_group_add_branch(group_id: str, request: Request, x_build_token: s
     proj = reg.add(Project(id=Registry.new_id(), name=name, repo_url=sp.repo_url, branch=branch,
                            local_path=sp.local_path, platform=platform, unity_version=ver,
                            build_script_installed=True))
-    proj = _assign_group(proj.id, group_id, base or sp.id)
+    proj = _assign_group(proj.id, group_id, base or sp.id, bool(body.get("duplicate")) and bool(base))
     schedule_repo_status(proj.id, force=True)
     return proj.public()
 
@@ -2980,6 +3046,9 @@ async def trigger_build(project_id: str, request: Request, x_build_token: str = 
     if not proj:
         raise HTTPException(status_code=404, detail="no such project")
     _require_ready(proj)
+    why = release_block(proj)
+    if why:
+        raise HTTPException(status_code=400, detail=why)
     do_deploy = True if deploy is None else deploy
     # Optional body {"devices": [...]} — "Build to…" in the UI. Omitted = defaults.
     body = await _json_body(request)
@@ -3080,14 +3149,24 @@ def _webhook_for_project(proj: Project, branch: str) -> dict:
     #    second build (a ripple). So a human push to main builds; the machine's
     #    merge-back push to ios does not.
     #  - If merge_from is NOT set, trigger on the build branch as before.
-    if proj.merge_from:
+    #  - With push_merge off the merge is never pushed, so there's no ripple:
+    #    pushes to either branch build.
+    if not proj.auto_build:
+        return {"project": proj.name, "skipped": True,
+                "reason": "auto-build is off for this target (manual builds only)"}
+    if proj.merge_from and proj.push_merge:
         triggers = {proj.merge_from}
+    elif proj.merge_from:
+        triggers = {proj.merge_from, proj.branch}
     else:
         triggers = {proj.branch}
     if branch and branch not in triggers:
         return {"project": proj.name, "skipped": True,
                 "reason": f"push to '{branch}', this project builds on "
                           + ("/".join(sorted(triggers)))}
+    why = release_block(proj)
+    if why:
+        return {"project": proj.name, "skipped": True, "reason": why}
     # Coalesce rapid pushes: don't stack redundant builds for the same project.
     b = enqueue(proj, "gitea", proj.webhook_deploys, coalesce=True)
     if b is None:

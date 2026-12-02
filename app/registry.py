@@ -6,6 +6,7 @@ everything the build needs lives here and is managed through the web UI.
 
 import json
 import os
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field, asdict, fields
@@ -143,6 +144,19 @@ class Project:
     # own value is kept underneath, unused, until the field is overridden).
     group: str = ""
     inherit: list = field(default_factory=list)
+    # Target behaviour (a "target" in the UI is one of these records: a build
+    # configuration of a branch — dev / release / quest …):
+    # auto_build  -- a git push to the trigger branch builds this target. Off =
+    #                manual builds only (e.g. a release target).
+    # push_merge  -- after a clean merge_from merge, push the merged branch back
+    #                to origin. Off = merge locally for this build only.
+    # channel     -- "dev" | "release" | "" (just a label). A release target
+    #                refuses to build with any of its project's debug-only
+    #                defines (GroupStore "debug_defines"), both in its own
+    #                scripting defines and in the final ProjectSettings.
+    auto_build: bool = True
+    push_merge: bool = True
+    channel: str = ""
 
     @property
     def ready(self) -> bool:
@@ -194,7 +208,6 @@ INHERITABLE = [
     ("pre_build_steps", "Pre-build steps", "steps", ""),
     ("merge_from", "Auto-merge from", "text", ""),
     ("ccd_project_id", "CCD project id", "text", ""),
-    ("ccd_environment", "CCD environment", "text", ""),
     ("ccd_bucket", "CCD bucket", "text", ""),
     ("keystore_path", "Keystore path", "text", "android"),
     ("keystore_alias", "Key alias", "text", "android"),
@@ -202,13 +215,23 @@ INHERITABLE = [
     ("bump_version_from_devices", "Bump build number past the devices' versionCode", "bool", "android"),
     ("uninstall_on_conflict", "Uninstall & reinstall on conflict (wipes app data)", "bool", "android"),
     ("default_launch_profile", "Default launch profile", "profile", ""),
-    ("webhook_deploys", "Deploy to default targets on git push", "bool", ""),
+    ("webhook_deploys", "Install to default devices after git-push builds", "bool", ""),
     ("record_deploys", "Record device screens after a deploy", "bool", ""),
     ("reclaim_disk", "Uninstall other Unity versions to save space", "bool", ""),
     ("clean_ignored", "git clean -fdx (nukes Library/)", "bool", ""),
     ("auto_distribute", "Auto-upload webhook builds to TestFlight", "bool", "ios"),
 ]
 INHERITABLE_KEYS = [k for k, *_ in INHERITABLE]
+# Settings that used to be shareable and are now per target (a dev and a
+# release target of one branch differ in exactly these). On startup a project
+# that inherited one gets the group's value as its own.
+NO_LONGER_INHERITABLE = ["ccd_environment"]
+CHANNELS = ("", "dev", "release")
+
+
+def split_defines(s: str) -> list:
+    """'A; B,C' -> ['A', 'B', 'C'] (the separators CIBuild.SetScriptingDefines accepts)."""
+    return [t for t in (x.strip() for x in re.split(r"[;,\s]+", s or "")) if t]
 
 
 def norm_repo_url(u: str) -> str:
@@ -239,8 +262,10 @@ def clean_group_settings(x: dict) -> dict:
 
 class GroupStore:
     """groups.json next to projects.json: id -> {id, name, repo_url, settings,
-    devices}. settings holds INHERITABLE values; devices is the group's device
-    list (shown with a badge and sorted first; nothing is hidden)."""
+    devices, debug_defines}. settings holds INHERITABLE values; devices is the
+    group's device list (shown with a badge and sorted first; nothing is
+    hidden); debug_defines lists symbols a release target may never ship.
+    (The UI calls a group a "project" and a project record a "target".)"""
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -282,7 +307,7 @@ class GroupStore:
             data = self._read()
             g = {"id": uuid.uuid4().hex[:12], "name": name.strip()[:60] or repo_display_name(repo_url),
                  "repo_url": repo_url.strip(), "settings": clean_group_settings(settings or {}),
-                 "devices": list(devices or [])}
+                 "devices": list(devices or []), "debug_defines": ""}
             data[g["id"]] = g
             self._write(data)
         return g
@@ -299,6 +324,8 @@ class GroupStore:
                 g["settings"] = clean_group_settings(fields["settings"])
             if "devices" in fields:
                 g["devices"] = [str(x) for x in fields["devices"] or []]
+            if "debug_defines" in fields:
+                g["debug_defines"] = ";".join(split_defines(str(fields["debug_defines"] or "")))
             self._write(data)
             return g
 
@@ -362,6 +389,33 @@ class GroupStore:
                        and json.dumps(m.get(k), sort_keys=True) == json.dumps(g["settings"][k], sort_keys=True)]
                 registry.update(m["id"], group=g["id"], inherit=inh)
         return notes
+
+
+def migrate_per_target(groups: "GroupStore", registry: "Registry") -> list:
+    """Settings in NO_LONGER_INHERITABLE: every project that inherited one gets
+    the group's value as its own, and the group stops holding it."""
+    notes = []
+    data = groups._read()
+    changed = False
+    for g in data.values():
+        st = g.get("settings") or {}
+        for k in NO_LONGER_INHERITABLE:
+            if k not in st:
+                continue
+            val = st.pop(k)
+            changed = True
+            for p in registry.list_raw():
+                if p.get("group") != g["id"]:
+                    continue
+                inh = list(p.get("inherit") or [])
+                if k in inh:
+                    inh.remove(k)
+                    registry.update(p["id"], **{k: val, "inherit": inh})
+                    notes.append(f"{p.get('name')}: {k} is per target now (kept {val!r} from group '{g.get('name')}')")
+    if changed:
+        with groups._lock:
+            groups._write(data)
+    return notes
 
 
 def clean_profile(x: dict) -> dict:
@@ -582,9 +636,19 @@ class Registry:
             data = self._read()
             if project_id not in data:
                 return 0
-            n = int(data[project_id].get("next_build_number", 1) or 1)
+            # Targets that ship the same app (same platform + bundle id, e.g. a
+            # dev and a release target) share one counter: the store / device
+            # sees one app, so two targets must never hand out the same number.
+            me = self._effective(data[project_id])
+            peers = [project_id]
+            if me.bundle_id:
+                peers += [pid for pid, r in data.items() if pid != project_id
+                          and (r.get("platform") or "ios") == (me.platform or "ios")
+                          and self._effective(r).bundle_id == me.bundle_id]
+            n = max(int(data[pid].get("next_build_number", 1) or 1) for pid in peers)
             n = max(n, int(at_least or 0))
-            data[project_id]["next_build_number"] = n + 1
+            for pid in peers:
+                data[pid]["next_build_number"] = n + 1
             self._write(data)
             return n
 

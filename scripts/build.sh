@@ -776,8 +776,11 @@ if [[ -n "${UBS_MERGE_FROM:-}" && "$UBS_MERGE_FROM" != "$BRANCH" ]]; then
   fi
   # If already up to date (nothing to merge), this is a no-op and succeeds.
   if git merge --no-edit --no-ff "origin/$MF"; then
-    # Did the merge actually add commits? If so, push it back so it persists.
-    if [[ -n "$(git rev-list "origin/$BRANCH..HEAD" 2>/dev/null)" ]]; then
+    # Did the merge actually add commits? If so, push it back so it persists
+    # (unless the target says not to: then this build uses the merge locally).
+    if [[ -n "$(git rev-list "origin/$BRANCH..HEAD" 2>/dev/null)" && "${UBS_MERGE_PUSH:-1}" != "1" ]]; then
+      log "Merge clean — building the merged tree; not pushing it (push after merge is off for this target)"
+    elif [[ -n "$(git rev-list "origin/$BRANCH..HEAD" 2>/dev/null)" ]]; then
       log "Merge clean — pushing updated $BRANCH back to origin"
       if ! git push origin "$BRANCH"; then
         log "WARNING: merge succeeded locally but push to origin/$BRANCH failed."
@@ -993,6 +996,49 @@ if [[ "$step_count" != "0" ]]; then
     log "Pre-build step $((i+1)) OK"
   done
   log "All pre-build steps succeeded"
+fi
+
+# --- 2c. Release guard: no debug-only defines in a release target ---------- #
+# UBS_FORBIDDEN_DEFINES is set only for release targets (the project's
+# debug-only list). Checked after the pre-build steps, so it sees what Unity
+# will compile with: the target's own defines AND whatever ProjectSettings
+# holds for this platform (a debug define committed to the repo counts too).
+if [[ -n "${UBS_FORBIDDEN_DEFINES:-}" ]]; then
+  bad_defines="$(python3 -I - "$PROJECT_DIR/ProjectSettings/ProjectSettings.asset" "$PLATFORM" <<'PY'
+import os, re, sys
+path, plat = sys.argv[1], sys.argv[2]
+split = lambda v: {t for t in re.split(r"[;,\s]+", v or "") if t}
+forbidden = split(os.environ.get("UBS_FORBIDDEN_DEFINES"))
+found = split(os.environ.get("UBS_SCRIPTING_DEFINES"))
+# scriptingDefineSymbols keys: build target group names (newer Unity) or numbers.
+keys = {"android": {"Android", "7"}, "ios": {"iPhone", "iOS", "4"}}.get(plat, set())
+try:
+    lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+except OSError:
+    lines = []
+inside, indent = False, None
+for ln in lines:
+    if re.match(r"^\s*scriptingDefineSymbols:\s*$", ln):
+        inside, indent = True, None
+        continue
+    if inside:
+        m = re.match(r"^(\s+)([^:]+):\s*(.*)$", ln)
+        if not m or (indent is not None and len(m.group(1)) != indent):
+            inside = False
+            continue
+        indent = len(m.group(1))
+        if m.group(2).strip() in keys:
+            found |= split(m.group(3))
+print(" ".join(sorted(found & forbidden)))
+PY
+)"
+  if [[ -n "$bad_defines" ]]; then
+    log "ERROR: release target would ship debug-only define(s): $bad_defines"
+    echo "  Remove them from the target's scripting defines, or from ProjectSettings in the repo." >&2
+    echo "  (The project's debug-only defines are listed in its ⚙ Project settings.)" >&2
+    exit 1
+  fi
+  log "Release guard: none of the debug-only defines (${UBS_FORBIDDEN_DEFINES}) are set"
 fi
 
 # --- 3. Unity batchmode build -> Xcode project (iOS) / APK|AAB (Android) --- #

@@ -138,6 +138,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .badge.bad { background:#7f1d1d; color:#fecaca; }
   .badge.run { background:#1e3a8a; color:#bfdbfe; }
   .badge.amber { background:#78350f; color:#fde68a; }
+  /* Project (repo) -> Branch -> Target hierarchy */
+  .proj-section { border:1px solid #2a2f3a; border-radius:14px; margin:12px 0; padding:8px 10px 4px;
+                  background:#14171d; }
+  .sec-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .sec-head .collapser { font-size:17px; font-weight:700; padding:4px 2px; }
+  .sec-tools { display:flex; gap:6px; }
+  .sec-repo { margin:0 0 4px 22px; font-size:12px; }
+  .branch { margin:6px 0 10px 8px; padding-left:10px; border-left:2px solid #2f3646; }
+  .branch-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:14px; margin:4px 0 2px; }
+  .branch-head .bname { font-family:ui-monospace,Menlo,monospace; font-weight:600; }
+  .branch-head button { padding:3px 9px; font-size:12px; margin-left:auto; }
+  .branch > .card { margin:6px 0; }
+  .badge.def { font-family:ui-monospace,Menlo,monospace; background:#1f2937; color:#d1d5db; }
+  .badge.def.amber { background:#78350f; color:#fde68a; }
+  .badge.def.bad { background:#7f1d1d; color:#fecaca; }
+  .badge.folder { background:#1c2433; color:#9fb3d1; }
+  .badge.folder.shared { background:#123044; color:#7dd3fc; }
+  .ed-sec { font-weight:700; font-size:13px; text-transform:uppercase; letter-spacing:.04em; opacity:.7;
+            margin:18px 0 2px; padding-top:8px; border-top:1px solid #2a2f3a; }
+  .ed-sec:first-of-type { border-top:0; }
   .st-alert { margin-top:6px; padding:7px 9px; border-radius:8px; font-size:12px;
               background:#3b2a0b; color:#fde68a; }
   .st-alert.red { background:#3f1212; color:#fecaca; }
@@ -381,9 +401,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="diskWarn" style="display:none; background:#7c2d12; color:#fed7aa;
        border-radius:10px; padding:10px 12px; margin-bottom:12px; font-size:14px"></div>
 
-  <div class="card">
-    <label for="token">Access token <small class="hint">(stored on this device only; set or change it in ⚙ Settings)</small></label>
-    <input id="token" type="password" placeholder="token" autocomplete="off">
+  <div class="card" id="tokenNag" style="display:none; border-color:#b45309">
+    <b>Access token needed.</b> <span class="meta">This browser has no (or a wrong) token, so it can't start builds or change anything.</span>
+    <button class="sec" id="tokenNagGo" style="margin-left:6px">Enter it in ⚙ Settings</button>
   </div>
 
   <div class="logbar" style="margin-top:4px">
@@ -459,11 +479,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="logbar" id="groupBar" style="margin-top:8px; gap:8px; flex-wrap:wrap">
-    <select id="groupSel" aria-label="Group" style="flex:1; min-width:180px"></select>
-    <span style="display:flex; gap:6px">
-      <button class="sec" id="groupSettingsBtn" title="Settings every project of this group shares, and its devices">⚙ Group</button>
-      <button class="sec" id="groupBranchBtn" title="Add another branch of this repo as a project">+ Branch</button>
-    </span>
+    <select id="groupSel" aria-label="Project" style="flex:1; min-width:180px"
+      title="Show one project: its targets, builds, launch plans and runs"></select>
   </div>
   <div class="card" id="groupPanel" style="display:none"></div>
   <div class="card" id="branchPanel" style="display:none"></div>
@@ -478,20 +495,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div id="paneBuilds">
   <div id="projects"></div>
 
-  <button class="full sec" id="toggleAdd">+ Onboard a project</button>
+  <button class="full sec" id="toggleAdd" title="Clone a repo the server doesn't have yet. For another build of a repo you already have, use + Target on its project.">+ New project (another repo)</button>
 
   <div class="card" id="addPanel" style="display:none">
-    <h2>Onboard a new project</h2>
+    <h2>New project</h2>
+    <div class="meta">A project is one repo. Adding a dev / release / Quest build of a repo that's already here?
+      Use <b>+ Target</b> on that project instead: it can build in the existing folder, no new clone.</div>
     <div class="tabs">
       <button id="tabClone" class="active">Clone from Gitea</button>
       <button id="tabBrowse">Browse the Mac</button>
     </div>
 
     <div id="clonePane">
-      <label>Project name</label>
-      <input id="cloneName" type="text" placeholder="My Game">
+      <label>First target's name</label>
+      <input id="cloneName" type="text" placeholder="MyGame_ios">
       <label>Repo URL</label>
       <input id="cloneUrl" type="text" placeholder="http://terronas:3000/etc/game.git">
+      <div class="meta" id="cloneKnown" style="display:none; color:#fbbf24"></div>
       <label>Branch</label>
       <input id="cloneBranch" type="text" value="main">
       <label>Platform</label>
@@ -556,7 +576,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </span>
   </div>
   <div class="row" id="buildFilters" style="margin-bottom:8px">
-    <select id="fProject" aria-label="Filter by project"><option value="">All projects</option></select>
+    <select id="fProject" aria-label="Filter by target"><option value="">All targets</option></select>
     <select id="fState" aria-label="Filter by result">
       <option value="">All results</option>
       <option value="success">✓ Successful</option>
@@ -682,6 +702,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button class="full" id="setupSave">Save and continue</button>
     <div class="meta" id="setupMsg"></div>
   </div>
+  <div class="card" id="tokenCard">
+    <label for="token" style="margin-top:0">This browser's access token
+      <small class="hint">(stored on this device only; it must match the server's token, “Access token” under Access below)</small></label>
+    <div class="row">
+      <input id="token" type="password" placeholder="token" autocomplete="off">
+      <button class="sec" id="tokenShow" style="flex:0 0 auto">Show</button>
+      <button id="tokenApply" style="flex:0 0 auto">Use</button>
+    </div>
+    <div class="meta" id="tokenMsg"></div>
+  </div>
   <div class="st-banner" id="stRestart" style="display:none"></div>
   <div class="logbar" style="margin-top:0">
     <h2 style="margin:0">Settings</h2>
@@ -718,7 +748,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
     <label id="lmDevLabel">Devices</label>
     <div id="lmDevices"></div>
-    <label for="lmProject">Project</label>
+    <label for="lmProject">Target</label>
     <select id="lmProject"></select>
     <div class="meta" id="lmProjNote"></div>
     <label for="lmBuild">Build</label>
@@ -857,7 +887,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="dp-sec">Install</div>
     <div class="meta" id="diBlocked"></div>
     <div id="diForm">
-    <label for="diProject">Project</label>
+    <label for="diProject">Target</label>
     <select id="diProject"></select>
     <label for="diBuild">Build</label>
     <select id="diBuild"></select>
@@ -882,6 +912,29 @@ const $ = id => document.getElementById(id);
 const token = () => $("token").value;
 $("token").value = localStorage.getItem("ubs_token") || "";
 $("token").addEventListener("change", e => localStorage.setItem("ubs_token", e.target.value));
+// The token lives on the Settings tab; anything that's refused for want of it
+// shows a nag at the top that leads there.
+function tokenNag(on) { $("tokenNag").style.display = on && !window.UBS_SETUP ? "block" : "none"; }
+$("tokenNagGo").onclick = () => {
+  history.replaceState(null, "", "#settings"); switchMain("settings");
+  $("token").focus(); $("tokenCard").scrollIntoView({ block: "center" });
+};
+$("tokenShow").onclick = () => {
+  const t = $("token"); t.type = t.type === "password" ? "text" : "password";
+  $("tokenShow").textContent = t.type === "password" ? "Show" : "Hide";
+};
+$("tokenApply").onclick = async () => {
+  localStorage.setItem("ubs_token", token());
+  $("tokenMsg").style.color = ""; $("tokenMsg").textContent = "Checking…";
+  try {
+    const r = await fetch("/api/settings", { headers: hdr() });
+    if (r.status === 401) throw new Error("the server doesn't accept this token");
+    $("tokenMsg").style.color = "#86efac"; $("tokenMsg").textContent = "✓ Accepted — this browser is signed in.";
+    tokenNag(false); stLoad();
+  } catch(e) { $("tokenMsg").style.color = "#fca5a5"; $("tokenMsg").textContent = "✕ " + e.message; tokenNag(true); }
+};
+$("token").addEventListener("keydown", e => { if (e.key === "Enter") $("tokenApply").click(); });
+if (!$("token").value) setTimeout(() => tokenNag(true), 0);
 
 const hdr = () => ({ "x-build-token": token(), "content-type": "application/json" });
 
@@ -904,6 +957,7 @@ async function api(method, url, body) {
   const busy = busyStart();
   try {
     const r = await fetch(url, opt);
+    if (r.status === 401) tokenNag(true);
     if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status);
     return await r.json();
   } finally { if (busy) busyEnd(); }
@@ -1774,7 +1828,7 @@ function setupInstall(d) {
 function chipsHtml(p) {
   const ids = defaultIds(p);
   const kinds = allowedKinds(p).map(k => KIND_LABEL[k] || k).join(" / ");
-  if (!ids.length) return `<span class="meta">Targets ${esc(kinds)} · no default — Build won't install; use “Build to…”</span>`;
+  if (!ids.length) return `<span class="meta">Installs onto ${esc(kinds)} · no default device — Build won't install; use “Build to…”</span>`;
   return `<span class="meta">Deploys to:</span> ` + ids.map(id => {
     const d = devById(id);
     return d ? `<span class="chip"><span class="${dotCls(d)}"></span>${esc(d.name)}</span>`
@@ -1787,26 +1841,121 @@ function renderAllChips() {
   });
 }
 
-// ---- project list -------------------------------------------------------- //
+// ---- project list: Project (repo) → Branch → Target ---------------------- //
+// What the server calls a "group" (one repo) is a PROJECT on this page, and
+// each record the server calls a project is a TARGET: one build configuration
+// of a branch (dev / release / Quest …). Targets of one branch can build in
+// the same folder, so a dev and a release build cost one clone.
+const secOpen = k => { try { return localStorage.getItem("ubs_sec_" + k) !== "0"; } catch(e) { return true; } };
+const splitDefs = s => String(s || "").split(/[;,\s]+/).map(x => x.trim()).filter(Boolean);
+const debugDefsOf = p => splitDefs((groupById(p.group) || {}).debug_defines);
+const releaseClash = p => p.channel === "release" ? splitDefs(p.scripting_defines).filter(d => debugDefsOf(p).includes(d)) : [];
+const baseName = path => String(path || "").replace(/\/+$/, "").split("/").pop() || path;
+
 async function loadProjects() {
   let projs = [];
   try { projs = await (await fetch("/api/projects")).json(); } catch(e){}
   PROJS = projs;
-  const wrap = $("projects"); wrap.innerHTML = "";
-  if (!projs.length) { wrap.innerHTML = '<div class="card meta">No projects yet. Onboard one below.</div>'; return; }
-  const shown = projs.filter(inCurGroup);
-  if (!shown.length) wrap.innerHTML = `<div class="card meta">No projects in this group yet — + Branch adds one.</div>`;
-  for (const p of shown) wrap.appendChild(p.onboard_state ? onboardingCard(p) : projectCard(p));
+  const wrap = $("projects");
+  // The ⚙ Project / + Target panels live inside a section; park them while the
+  // sections are rebuilt, then put an open one back (with what was typed in it).
+  const panels = [$("groupPanel"), $("branchPanel")];
+  const openPanel = panels.find(pn => pn.style.display !== "none");
+  $("groupBar").after(...panels);
+  wrap.innerHTML = "";
+  if (!projs.length) {
+    wrap.innerHTML = '<div class="card meta">No projects yet. “+ New project” below clones a repo.</div>';
+  } else {
+    const secs = GROUPS.filter(g => !CUR_GROUP || g.id === CUR_GROUP).map(g => [g, projs.filter(p => p.group === g.id)]);
+    const loose = projs.filter(p => !groupById(p.group));
+    if (!CUR_GROUP && loose.length) secs.push([null, loose]);
+    for (const [g, items] of secs) wrap.appendChild(projectSection(g, items));
+    if (openPanel) {
+      const slot = wrap.querySelector(`[data-section="${openPanel.dataset.gid}"] [data-slot]`);
+      if (slot) slot.appendChild(openPanel); else openPanel.style.display = "none";
+    }
+  }
   renderGroupBar();
   renderDevices();   // refresh the "default for" lines
   fillProjectFilter();
   scheduleOnboardPoll();
 }
 
-// ---- groups (one per repo) ------------------------------------------------ //
-// Projects of one repo share settings (a field "from group" takes the group's
-// value) and a device list (badged + sorted first in lists and pickers). The
-// group picker narrows projects, builds, launch plans and runs to one group.
+function projectSection(g, items) {
+  const key = g ? g.id : "_loose";
+  const sec = document.createElement("div"); sec.className = "proj-section"; sec.dataset.section = key;
+  const branches = [...new Set(items.map(p => p.branch || "?"))]
+    .sort((a, b) => (b === "main") - (a === "main") || a.localeCompare(b));
+  const nb = branches.length;
+  sec.innerHTML = `
+    <div class="sec-head">
+      <button class="sec collapser" data-act="sec" aria-expanded="true">
+        <span class="caret">▸</span> ${esc(g ? g.name : "Other targets")}
+        <span class="hint" style="font-weight:400">${plural(items.length, "target")} · ${nb} branch${nb === 1 ? "" : "es"}</span></button>
+      ${g ? `<span class="sec-tools">
+        <button class="sec" data-act="gset" title="Settings its targets share, debug-only defines, and its devices">⚙ Project</button>
+        <button class="sec" data-act="addt" title="Another build of this repo: a new branch, or another configuration of a branch (dev / release / Quest …)">+ Target</button>
+      </span>` : ""}
+    </div>
+    <div class="meta sec-repo">${g ? esc(g.repo_url) : "Adopted folders without a remote"}</div>
+    <div data-slot></div>
+    <div class="sec-body"></div>`;
+  const body = sec.querySelector(".sec-body");
+  for (const b of branches) {
+    const ts = items.filter(p => (p.branch || "?") === b);
+    const merges = [...new Set(ts.map(p => p.merge_from).filter(Boolean))];
+    const folders = new Set(ts.map(p => p.local_path));
+    const br = document.createElement("div"); br.className = "branch";
+    br.innerHTML = `<div class="branch-head">⎇ <span class="bname">${esc(b)}</span>
+        ${merges.length ? `<span class="hint" title="Before building, merges these branches into ${esc(b)}">⤵ merges ${merges.map(esc).join(", ")}</span>` : ""}
+        <span class="hint">${plural(ts.length, "target")}${ts.length > 1 ? ` · ${plural(folders.size, "folder")}` : ""}</span>
+        ${g ? `<button class="sec" data-addb title="Another configuration of ${esc(b)} (e.g. a release build next to the dev one)">+ Target on ${esc(b)}</button>` : ""}</div>`;
+    for (const p of ts) br.appendChild(p.onboard_state ? onboardingCard(p) : projectCard(p));
+    const add = br.querySelector("[data-addb]");
+    if (add) add.onclick = () => openGroupPanel("target", g, { branch: b });
+    body.appendChild(br);
+  }
+  if (!items.length) body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No targets yet — + Target adds one.</div>`;
+  const tog = sec.querySelector('[data-act="sec"]');
+  const setOpen = open => {
+    body.style.display = open ? "" : "none";
+    tog.setAttribute("aria-expanded", open ? "true" : "false");
+  };
+  tog.onclick = () => {
+    const open = body.style.display === "none";
+    try { localStorage.setItem("ubs_sec_" + key, open ? "1" : "0"); } catch(e) {}
+    setOpen(open);
+  };
+  setOpen(secOpen(key));
+  if (g) {
+    sec.querySelector('[data-act="gset"]').onclick = () => openGroupPanel("settings", g);
+    sec.querySelector('[data-act="addt"]').onclick = () => openGroupPanel("target", g);
+  }
+  return sec;
+}
+
+// Opens ⚙ Project or + Target inside the project's section. Tapping the same
+// button again closes it; a preset (Duplicate, + Target on a branch) reopens it.
+function openGroupPanel(kind, g, preset) {
+  const pn = $(kind === "settings" ? "groupPanel" : "branchPanel");
+  const other = $(kind === "settings" ? "branchPanel" : "groupPanel");
+  other.style.display = "none";
+  if (pn.style.display !== "none" && pn.dataset.gid === g.id && !preset) { pn.style.display = "none"; return; }
+  const sec = document.querySelector(`[data-section="${g.id}"]`);
+  if (!sec) return;
+  // Make sure the section is expanded so the panel is visible.
+  const body = sec.querySelector(".sec-body");
+  if (body.style.display === "none") sec.querySelector('[data-act="sec"]').click();
+  sec.querySelector("[data-slot]").appendChild(pn);
+  pn.dataset.gid = g.id; pn.style.display = "block";
+  kind === "settings" ? renderGroupPanel(g) : renderTargetPanel(g, preset || {});
+  pn.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// ---- groups (= projects, one per repo) ----------------------------------- //
+// A project's targets share settings (a field "from project" takes the
+// project's value) and a device list (badged + sorted first in lists and
+// pickers). The picker narrows targets, builds, launch plans and runs to one.
 let GROUPS = [], INHERITABLE = [];
 let CUR_GROUP = (() => { try { return localStorage.getItem("ubs_group") || ""; } catch(e) { return ""; } })();
 const groupById = id => GROUPS.find(g => g.id === id);
@@ -1816,7 +1965,7 @@ function entriesInGroup(entries) {
   if (!CUR_GROUP || !(entries || []).length) return true;
   return entries.some(e => { const p = PROJS.find(x => x.id === e.project_id); return p && p.group === CUR_GROUP; });
 }
-// A group's devices: its list plus its projects' default targets.
+// A project's devices: its list plus its targets' default devices.
 function groupDeviceSet(g) {
   const s = new Set(g.devices || []);
   for (const p of PROJS) if (p.group === g.id) for (const id of defaultIds(p)) s.add(id);
@@ -1843,11 +1992,10 @@ async function loadGroups() {
 function renderGroupBar() {
   const sel = $("groupSel");
   const count = id => PROJS.filter(p => p.group === id).length;
-  sel.innerHTML = `<option value="">All groups (${PROJS.length} projects)</option>`
-    + GROUPS.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${count(g.id)})</option>`).join("");
+  sel.innerHTML = `<option value="">All projects (${PROJS.length} targets)</option>`
+    + GROUPS.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${plural(count(g.id), "target")})</option>`).join("");
   sel.value = CUR_GROUP;
-  $("groupBar").style.display = GROUPS.length ? "flex" : "none";
-  $("groupSettingsBtn").disabled = $("groupBranchBtn").disabled = !curGroup();
+  $("groupBar").style.display = GROUPS.length > 1 || CUR_GROUP ? "flex" : "none";
 }
 $("groupSel").onchange = () => {
   CUR_GROUP = $("groupSel").value;
@@ -1857,8 +2005,8 @@ $("groupSel").onchange = () => {
   if (typeof lnRenderPlans === "function") { lnRenderPlans(); lnLoadRuns(); }
 };
 
-// Pre-build steps editor (project settings and group settings). lock(on, s)
-// shows s read-only (a project using the group's steps).
+// Pre-build steps editor (target settings and ⚙ Project). lock(on, s)
+// shows s read-only (a target using the project's steps).
 function stepsEditor(wrap, initial, addBtn) {
   let steps = JSON.parse(JSON.stringify(initial || [])), locked = false;
   const render = () => {
@@ -1908,8 +2056,8 @@ function stepsEditor(wrap, initial, addBtn) {
   };
 }
 
-// "from group" toggles on a project's inheritable fields. Returns a getter for
-// the project's inherit list. A ticked field shows the group's value, locked.
+// "from project" toggles on a target's inheritable fields. Returns a getter for
+// the target's inherit list. A ticked field shows the project's value, locked.
 function wireInherit(area, p, stepsEd) {
   const g = groupById(p.group);
   if (!g) return null;
@@ -1927,8 +2075,8 @@ function wireInherit(area, p, stepsEd) {
     }
     if (!el || !anchor) continue;
     const tg = document.createElement("label"); tg.className = "inh";
-    tg.innerHTML = `<input type="checkbox"> from group`;
-    tg.title = `Use ${g.name}'s value — untick to set it for this project only`;
+    tg.innerHTML = `<input type="checkbox"> from project`;
+    tg.title = `Use ${g.name}'s shared value (⚙ Project) — untick to set it for this target only`;
     anchor.parentNode.insertBefore(tg, anchor);
     const cb = tg.querySelector("input"); cb.checked = inh.has(k);
     const apply = () => {
@@ -1945,36 +2093,50 @@ function wireInherit(area, p, stepsEd) {
   return () => [...inh];
 }
 
-// ---- ⚙ Group: shared settings + device list ------------------------------ //
-$("groupSettingsBtn").onclick = () => {
-  const pn = $("groupPanel"); const open = pn.style.display === "none";
-  $("branchPanel").style.display = "none";
-  pn.style.display = open ? "block" : "none";
-  if (open) renderGroupPanel();
-};
-function renderGroupPanel() {
-  const g = curGroup(); if (!g) return;
+// ---- ⚙ Project: shared settings, debug-only defines, device list ---------- //
+function renderGroupPanel(g) {
   const pn = $("groupPanel");
   const st = JSON.parse(JSON.stringify(g.settings || {}));
   const members = PROJS.filter(p => p.group === g.id);
   const PL = { ios: " (iOS)", android: " (Android / Quest)" };
   pn.innerHTML = `
-    <div class="proj-head"><b>Group settings</b><button class="sec" data-g="close" style="padding:6px 10px">✕</button></div>
+    <div class="proj-head"><b>⚙ ${esc(g.name)} — project settings</b><button class="sec" data-g="close" style="padding:6px 10px">✕</button></div>
     <label>Name</label><input type="text" data-g="name" value="${esc(g.name)}">
-    <div class="meta">${esc(g.repo_url)} · ${members.length} project(s): ${members.map(p => esc(p.name)).join(", ") || "—"}</div>
-    <div class="meta" style="margin-top:10px">Shared settings: tick “shared” and every project of the group uses that value
-      (a project can still override one in its own settings). Branch, platform, device kinds / targets, scripting
-      defines and Addressables profile / path stay per project.</div>
+    <div class="meta">${esc(g.repo_url)} · ${plural(members.length, "target")}: ${members.map(p => esc(p.name)).join(", ") || "—"}</div>
+
+    <label style="margin-top:14px">Debug-only defines
+      <small class="hint">(scripting defines that must never ship: a <b>release</b> target refuses to build if its defines,
+      or the repo's ProjectSettings for that platform, contain any of these. Separate with ; or spaces)</small></label>
+    <input type="text" data-g="debugdefs" value="${esc(g.debug_defines || "")}" placeholder="DEBUG_MENU;CHEATS;TK_IOS_DEV">
+    <div class="meta" data-g="dbgnote"></div>
+
+    <div class="meta" style="margin-top:14px">Shared settings: tick “shared” and every target of the project uses that value
+      (a target can still override one in its own settings). What makes a target a target stays per target:
+      branch, platform, scripting defines, Addressables profile / path, CCD environment, devices, auto-build.</div>
     <div class="row" style="align-items:center; margin-top:6px">
-      <select data-g="fillsel" style="flex:2"><option value="">Fill from a project…</option>
+      <select data-g="fillsel" style="flex:2"><option value="">Fill from a target…</option>
         ${members.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("")}</select>
     </div>
     <div data-g="rows"></div>
-    <label style="margin-top:14px">Devices <small class="hint">(this group's devices: badged ★ and listed first everywhere; nothing is hidden. Default targets of its projects count too.)</small></label>
+    <label style="margin-top:14px">Devices <small class="hint">(this project's devices: badged ★ and listed first everywhere; nothing is hidden. Its targets' default devices count too.)</small></label>
     <div data-g="devs"></div>
-    <div class="btn-row" style="margin-top:12px"><button data-g="save">Save group</button></div>
+    <div class="btn-row" style="margin-top:12px"><button data-g="save">Save project</button></div>
     <div class="meta" data-g="err" style="color:#fca5a5"></div>`;
-  const rowsW = pn.querySelector('[data-g="rows"]');
+  const q = k => pn.querySelector(`[data-g="${k}"]`);
+  // Which release targets would be blocked by the list as typed.
+  const dbgNote = () => {
+    const defs = new Set(splitDefs(q("debugdefs").value));
+    const rel = members.filter(p => p.channel === "release");
+    const hit = rel.map(p => [p, splitDefs(p.scripting_defines).filter(d => defs.has(d))]).filter(([, b]) => b.length);
+    const n = q("dbgnote");
+    n.style.color = hit.length ? "#fca5a5" : "";
+    n.textContent = hit.length
+      ? "Would block: " + hit.map(([p, b]) => `${p.name} (${b.join(", ")})`).join("; ")
+      : rel.length ? `Guards ${plural(rel.length, "release target")}: ${rel.map(p => p.name).join(", ")}.`
+                   : "No target is marked release yet (a target's Kind, in its Edit panel).";
+  };
+  q("debugdefs").oninput = dbgNote; dbgNote();
+  const rowsW = q("rows");
   const editors = {};
   const drawRows = () => {
     rowsW.innerHTML = "";
@@ -2008,8 +2170,8 @@ function renderGroupPanel() {
     }
   };
   drawRows();
-  // Fill from a project: its values for every setting, all ticked shared.
-  pn.querySelector('[data-g="fillsel"]').onchange = (e) => {
+  // Fill from a target: its values for every setting, all ticked shared.
+  q("fillsel").onchange = (e) => {
     const p = PROJS.find(x => x.id === e.target.value); if (!p) return;
     for (const spec of INHERITABLE) {
       const v = p[spec.key];
@@ -2020,7 +2182,7 @@ function renderGroupPanel() {
     e.target.value = ""; drawRows();
   };
   const devs = new Set(g.devices || []);
-  const dw = pn.querySelector('[data-g="devs"]');
+  const dw = q("devs");
   for (const d of DEVS) {
     const l = document.createElement("label"); l.className = "pick";
     l.innerHTML = `<input type="checkbox" ${devs.has(d.id) ? "checked" : ""}><span class="${dotCls(d)}"></span>
@@ -2028,125 +2190,194 @@ function renderGroupPanel() {
     l.querySelector("input").onchange = (e) => { e.target.checked ? devs.add(d.id) : devs.delete(d.id); };
     dw.appendChild(l);
   }
-  pn.querySelector('[data-g="close"]').onclick = () => { pn.style.display = "none"; };
-  pn.querySelector('[data-g="save"]').onclick = async () => {
+  q("close").onclick = () => { pn.style.display = "none"; };
+  q("save").onclick = async () => {
     for (const [k, ed] of Object.entries(editors)) if (k in st) st[k] = ed.get();
-    pn.querySelector('[data-g="err"]').textContent = "";
+    q("err").textContent = "";
     try {
-      await api("PATCH", `/api/groups/${g.id}`, { name: pn.querySelector('[data-g="name"]').value, settings: st, devices: [...devs] });
-      await loadGroups(); await loadProjects(); renderDevices();
+      await api("PATCH", `/api/groups/${g.id}`, { name: q("name").value, settings: st, devices: [...devs],
+                                                  debug_defines: q("debugdefs").value });
       pn.style.display = "none";
-    } catch(e) { pn.querySelector('[data-g="err"]').textContent = "Save failed: " + e.message; }
+      await loadGroups(); await loadProjects(); renderDevices();
+    } catch(e) { q("err").textContent = "Save failed: " + e.message; }
   };
 }
 
-// ---- + Branch: another branch of the group's repo as a project ------------ //
-$("groupBranchBtn").onclick = () => {
-  const pn = $("branchPanel"); const open = pn.style.display === "none";
-  $("groupPanel").style.display = "none";
-  pn.style.display = open ? "block" : "none";
-  if (open) renderBranchPanel();
-};
+// ---- + Target: a new build configuration of the project's repo ------------ //
+// preset: {branch, base, platform, share, duplicate} — e.g. from Duplicate on a
+// target card, or "+ Target on <branch>".
 function cloneSizeText(p) {
   const it = (HD && HD.report && HD.report.items || []).find(i => i.id === "proj:clone:" + p.id);
   return it && it.bytes ? fmtBytes(it.bytes) : "";
 }
-function renderBranchPanel() {
-  const g = curGroup(); if (!g) return;
+function renderTargetPanel(g, preset) {
   const pn = $("branchPanel");
   const members = PROJS.filter(p => p.group === g.id && !p.onboard_state);
+  const known = [...new Set(members.map(p => p.branch))].sort();
+  const base0 = preset.base ? PROJS.find(p => p.id === preset.base) : null;
   pn.innerHTML = `
-    <div class="proj-head"><b>Add a branch to ${esc(g.name)}</b><button class="sec" data-b="close" style="padding:6px 10px">✕</button></div>
+    <div class="proj-head"><b>${base0 ? `Duplicate ${esc(base0.name)}` : `Add a target to ${esc(g.name)}`}</b>
+      <button class="sec" data-b="close" style="padding:6px 10px">✕</button></div>
+    <div class="meta">A target is one build of this repo: a branch + platform with its own scripting defines,
+      Addressables profile, CCD environment, devices and triggers. Targets of the same branch can build in the same
+      folder — a dev and a release target cost one clone.</div>
     <div class="row">
       <div style="flex:2"><label>Branch</label>
-        <div class="row"><select data-b="branch" style="flex:1"><option value="">loading branches…</option></select>
+        <div class="row"><select data-b="branch" style="flex:1">
+            <optgroup label="Branches with targets">${known.map(b => `<option value="${esc(b)}">${esc(b)}</option>`).join("")}</optgroup>
+            <optgroup label="Other branches on origin" data-b="remote"><option value="" disabled>loading…</option></optgroup>
+          </select>
           <input type="text" data-b="branchTxt" placeholder="or type a branch" style="flex:1"></div></div>
       <div><label>Platform</label><select data-b="platform">
         <option value="ios">iOS</option><option value="android">Android / Quest</option></select></div>
     </div>
-    <label>Project name</label><input type="text" data-b="name" data-auto="1">
-    <label>Start from <small class="hint">(copies its own values of settings the group doesn't share; group settings are inherited either way)</small></label>
-    <select data-b="base"><option value="">— nothing —</option>${members.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("")}</select>
+    <div class="row">
+      <div style="flex:2"><label>Start as a copy of</label>
+        <select data-b="base"><option value="">— nothing (the project's shared settings only) —</option>
+          ${members.map(p => `<option value="${esc(p.id)}">${esc(p.name)} · ${esc(p.branch)} · ${PLATFORM_LABEL[p.platform || "ios"]}</option>`).join("")}</select></div>
+      <div><label>Kind</label><select data-b="channel">
+        <option value="">—</option><option value="dev">Dev</option><option value="release">Release</option></select></div>
+    </div>
+    <div class="toggle" data-b="dupwrap"><input type="checkbox" data-b="dup" checked><label>Copy all of its settings
+      <small class="hint">(defines, Addressables, CCD environment, devices, launch, triggers — then change what differs.
+      Untick to copy only settings the project can share)</small></label></div>
+    <label>Name</label><input type="text" data-b="name" data-auto="1">
     <label>Folder</label>
     <div data-b="folders"></div>
-    <div class="btn-row" style="margin-top:12px"><button data-b="go">Add branch</button></div>
+    <div class="btn-row" style="margin-top:12px"><button data-b="go">Add target</button></div>
     <div class="meta" data-b="err" style="white-space:pre-wrap"></div>`;
   const q = s => pn.querySelector(`[data-b="${s}"]`);
   const branch = () => q("branchTxt").value.trim() || q("branch").value;
   const taken = n => PROJS.some(p => p.name.toLowerCase() === n.toLowerCase());
   const autoName = () => {
     if (q("name").dataset.auto !== "1") return;
-    let n = branch() ? `${g.name}_${branch()}` : "", i = 2;
-    while (n && taken(n)) n = `${g.name}_${branch()}_${i++}`;
+    const b = branch(); if (!b) { q("name").value = ""; return; }
+    const plat = q("platform").value, ch = q("channel").value;
+    const bp = PROJS.find(p => p.id === q("base").value);
+    if (bp && bp.branch === b && (bp.platform || "ios") === plat) {
+      // A copy on the same branch: named after what it copies, e.g. game_ios -> game_ios_release.
+      const stem = bp.name.replace(/_(dev|release)$/i, "") + (ch ? `_${ch}` : "");
+      let n = stem, i = 2;
+      while (taken(n)) n = `${stem}_${i++}`;
+      q("name").value = n; return;
+    }
+    const multiPlat = members.some(p => p.branch === b && (p.platform || "ios") !== plat) || /^(main|master|develop)$/.test(b);
+    let stem = `${g.name}_${b}` + (multiPlat ? `_${plat}` : "") + (ch ? `_${ch}` : "");
+    let n = stem, i = 2;
+    if (taken(n) && !multiPlat) n = stem = `${g.name}_${b}_${plat}` + (ch ? `_${ch}` : "");
+    while (taken(n)) n = `${stem}_${i++}`;
     q("name").value = n;
   };
   q("name").oninput = () => { q("name").dataset.auto = "0"; };
-  q("branch").onchange = () => { q("branchTxt").value = ""; autoName(); guessPlat(); };
-  q("branchTxt").oninput = () => { autoName(); guessPlat(); };
-  const guessPlat = () => {
-    const b = branch().toLowerCase();
-    if (/ios|iphone|ipad/.test(b)) q("platform").value = "ios";
-    else if (/android|quest|oculus|meta/.test(b)) q("platform").value = "android";
-    drawFolders();
-  };
-  let folder = "";
+  let folder = "", folderTouched = false;
   const drawFolders = () => {
-    const plat = q("platform").value;
+    const plat = q("platform").value, b = branch();
     const same = members.filter(p => (p.platform || "ios") === plat);
+    // One option per folder (several targets can already share one).
+    const byDir = new Map();
+    for (const p of same) { if (!byDir.has(p.local_path)) byDir.set(p.local_path, []); byDir.get(p.local_path).push(p); }
+    const dirs = [...byDir.values()];
+    const onBranch = ts => ts.some(p => p.branch === b);
+    if (!folderTouched) {
+      // Default: share the folder already on this branch (the base's if it is).
+      const pick = (base0 && (base0.platform || "ios") === plat && base0.branch === b && base0)
+        || (dirs.find(onBranch) || [])[0];
+      folder = pick ? pick.id : "";
+    }
+    if (folder && !same.some(p => p.id === folder)) folder = "";
+    // Options are keyed by the first target of each folder.
+    if (folder) { const f = same.find(p => p.id === folder); folder = byDir.get(f.local_path)[0].id; }
     const sizes = members.map(cloneSizeText).filter(Boolean);
     const w = q("folders"); w.innerHTML = "";
     const opt = (val, title, sub) => {
       const l = document.createElement("label"); l.className = "pick";
       l.innerHTML = `<input type="radio" name="bfolder" ${folder === val ? "checked" : ""}>
         <div><b>${title}</b><div class="meta">${sub}</div></div>`;
-      l.querySelector("input").onchange = () => { folder = val; };
+      l.querySelector("input").onchange = () => { folder = val; folderTouched = true; };
       w.appendChild(l);
     };
-    if (!same.some(p => p.id === folder)) folder = "";
-    opt("", "Its own clone (default)", `A fresh clone + Library${sizes.length ? ` — like the others, ~${sizes[0]}` : ""}; fastest when switching branches.`);
-    for (const p of same) {
-      const sz = cloneSizeText(p);
-      opt(p.id, `Share ${esc(p.name)}'s folder`, `Builds in the same clone (${esc(p.branch)} ⇄ this branch)${sz ? `; saves ~${sz}` : ""}.
-        Same build target, so most of the Library is reused; changed settings and symbols still re-import / recompile
-        after each switch. Give each its own Addressables output path.`);
+    for (const ts of dirs.sort((x, y) => onBranch(y) - onBranch(x))) {
+      const p = ts[0], sz = cloneSizeText(p), brs = [...new Set(ts.map(t => t.branch))];
+      const names = ts.map(t => esc(t.name)).join(", ");
+      if (onBranch(ts))
+        opt(p.id, `Same folder as ${names}`, `📁 ${esc(baseName(p.local_path))} — already on ${esc(b)}: no new clone, no branch switch.
+          Only what differs (defines, Addressables profile …) recompiles / re-imports when the two alternate.
+          Give each target its own Addressables output path if both build content.`);
+      else
+        opt(p.id, `Share ${names}'s folder`, `📁 ${esc(baseName(p.local_path))} (${esc(brs.join(", "))} ⇄ ${esc(b || "this branch")})${sz ? `; saves ~${sz}` : ""}.
+          Same build target, so most of the Library is reused; changed files and symbols re-import / recompile on each switch.`);
     }
+    opt("", "Its own clone", `A fresh clone + Library${sizes.length ? ` (~${sizes[0]} like the others)` : ""}. Best for a branch
+      that's built often alongside another one: no switching at all.`);
     if (!same.length) {
       const m = document.createElement("div"); m.className = "meta";
-      m.textContent = `No ${plat === "ios" ? "iOS" : "Android"} project in this group to share a folder with — sharing across iOS and Android would re-import the whole Library on every switch.`;
+      m.textContent = `No ${plat === "ios" ? "iOS" : "Android"} target in this project to share a folder with — sharing across iOS and Android would re-import the whole Library on every switch.`;
       w.appendChild(m);
     }
   };
-  q("platform").onchange = drawFolders;
-  drawFolders();
+  const changed = () => { autoName(); drawFolders(); };
+  q("branch").onchange = () => { q("branchTxt").value = ""; guessPlat(); changed(); };
+  q("branchTxt").oninput = () => { guessPlat(); changed(); };
+  q("platform").onchange = changed;
+  q("channel").onchange = autoName;
+  const guessPlat = () => {
+    if (q("base").value) return;               // a copy keeps its base's platform
+    const b = branch().toLowerCase();
+    if (/ios|iphone|ipad/.test(b)) q("platform").value = "ios";
+    else if (/android|quest|oculus|meta/.test(b)) q("platform").value = "android";
+  };
+  q("base").onchange = () => {
+    const bp = PROJS.find(p => p.id === q("base").value);
+    q("dupwrap").style.display = bp ? "" : "none";
+    if (bp) {
+      q("platform").value = bp.platform || "ios";
+      if (!q("branchTxt").value.trim()) q("branch").value = bp.branch;
+    }
+    changed();
+  };
+  // Preset (Duplicate / + Target on a branch).
+  if (preset.branch) q("branch").value = preset.branch;
+  if (preset.platform) q("platform").value = preset.platform;
+  if (base0) { q("base").value = base0.id; q("platform").value = base0.platform || "ios"; if (!preset.branch) q("branch").value = base0.branch; }
+  else if (!preset.branch && members[0]) { q("branch").value = members[0].branch; q("platform").value = members[0].platform || "ios"; }
+  q("dupwrap").style.display = q("base").value ? "" : "none";
+  if (base0 && base0.channel === "dev") q("channel").value = "release";       // the usual reason to duplicate
+  else if (base0 && base0.channel === "release") q("channel").value = "dev";
+  changed();
   (async () => {
-    const src = members[0];
-    if (!src) { q("branch").innerHTML = "<option value=''>type the branch →</option>"; return; }
+    const src = members[0], grp = q("remote");
+    if (!src) { grp.innerHTML = "<option value='' disabled>type the branch →</option>"; return; }
     try {
       const r = await api("GET", `/api/projects/${src.id}/branches`);
-      const used = new Set(members.map(p => p.branch));
-      q("branch").innerHTML = "<option value=''>pick a branch…</option>" + (r.branches || [])
-        .map(b => `<option value="${esc(b)}">${esc(b)}${used.has(b) ? " (has a project)" : ""}</option>`).join("");
-    } catch(e) { q("branch").innerHTML = "<option value=''>couldn't list branches — type it →</option>"; }
+      const others = (r.branches || []).filter(b => !known.includes(b));
+      grp.innerHTML = others.length ? others.map(b => `<option value="${esc(b)}">${esc(b)}</option>`).join("")
+                                    : "<option value='' disabled>(none)</option>";
+    } catch(e) { grp.innerHTML = "<option value='' disabled>couldn't list branches — type one →</option>"; }
   })();
   q("close").onclick = () => { pn.style.display = "none"; };
   q("go").onclick = async (ev, force) => {
     const body = { name: q("name").value.trim(), branch: branch(), platform: q("platform").value,
-                   base: q("base").value, share_with: folder };
+                   base: q("base").value, duplicate: !!q("base").value && q("dup").checked, share_with: folder };
     if (force) body.force = true;
     q("err").style.color = "#fca5a5"; q("err").textContent = "";
     if (!body.name || !body.branch) { q("err").textContent = "Pick a branch and a name."; return; }
     q("go").disabled = true; q("go").textContent = folder ? "Checking the branch…" : "Starting the clone…";
     try {
-      await api("POST", `/api/groups/${g.id}/projects`, body);
+      const made = await api("POST", `/api/groups/${g.id}/projects`, body);
+      const ch = q("channel").value;
+      if (made && made.id && ch !== (made.channel || "")) await api("PATCH", `/api/projects/${made.id}`, { channel: ch });
       pn.style.display = "none";
+      if (made && made.id) try { localStorage.setItem("ubs_open_" + made.id, "1"); } catch(e) {}
       await loadGroups(); await loadProjects();
+      const card = made && document.querySelector(`[data-card="${made.id}"]`);
+      if (card) card.scrollIntoView({ block: "center", behavior: "smooth" });
     } catch(e) {
       if (!force && /Unity/.test(e.message) && /force/.test(e.message) &&
           confirm(e.message.replace(" Send force to do it anyway.", "") + "\n\nShare the folder anyway?")) {
         q("go").disabled = false; return q("go").onclick(ev, true);
       }
       q("err").textContent = "✕ " + e.message;
-    } finally { q("go").disabled = false; q("go").textContent = "Add branch"; }
+    } finally { q("go").disabled = false; q("go").textContent = "Add target"; }
   };
 }
 
@@ -2226,17 +2457,39 @@ function scheduleOnboardPoll() {
 const isAndroid = p => (p.platform || "ios") === "android";
 const PLATFORM_LABEL = { ios: "iOS", android: "Android / Quest" };
 
+// What sets a target apart, at a glance: kind, defines (debug-only ones
+// highlighted), Addressables profile, CCD environment, triggers, folder.
+function targetBadges(p) {
+  const out = [];
+  if (p.channel === "release") out.push(`<span class="badge ok" title="Release target: refuses to build with the project's debug-only defines">RELEASE</span>`);
+  else if (p.channel === "dev") out.push(`<span class="badge amber" title="Dev target">DEV</span>`);
+  const dbg = new Set(debugDefsOf(p)), clash = releaseClash(p);
+  if (clash.length) out.push(`<span class="badge bad" title="A release target can't build with debug-only defines">⚠ debug define in release</span>`);
+  for (const d of splitDefs(p.scripting_defines))
+    out.push(`<span class="badge def${dbg.has(d) ? (p.channel === "release" ? " bad" : " amber") : ""}" title="${
+      dbg.has(d) ? "Debug-only define (⚙ Project)" : "Scripting define"}">${esc(d)}</span>`);
+  if (p.addressables_profile) out.push(`<span class="badge" title="Addressables profile">📦 ${esc(p.addressables_profile)}</span>`);
+  if (p.ccd_environment) out.push(`<span class="badge" title="CCD environment">☁ ${esc(p.ccd_environment)}</span>`);
+  out.push(p.auto_build === false
+    ? `<span class="badge" title="Git pushes don't build this target; build it by hand">✋ manual</span>`
+    : `<span class="badge" title="A git push to ${esc(p.merge_from && p.push_merge !== false ? p.merge_from : p.branch)} builds this target">⚡ on push</span>`);
+  if (p.merge_from) out.push(`<span class="badge" title="Merges origin/${esc(p.merge_from)} first${
+    p.push_merge === false ? "; the merge is NOT pushed back" : " and pushes the merged branch back"}">⤵ ${esc(p.merge_from)}${p.push_merge === false ? " (local)" : " ↑"}</span>`);
+  const sh = p.shares_folder_with || [];
+  out.push(`<span class="badge folder${sh.length ? " shared" : ""}" title="${esc(p.local_path)}${
+    sh.length ? "\nSame folder as: " + esc(sh.join(", ")) : ""}">📁 ${esc(baseName(p.local_path))}${sh.length ? ` ⇄ ${sh.length}` : ""}</span>`);
+  return out.join(" ");
+}
+
 function projectCard(p) {
-  const el = document.createElement("div"); el.className = "card";
+  const el = document.createElement("div"); el.className = "card"; el.dataset.card = p.id;
   const needs = [];
   // Android needs no Apple bits; signing falls back to the debug keystore.
   if (!isAndroid(p)) {
     if (!p.development_team) needs.push("Team ID");
     if (!p.bundle_id) needs.push("Bundle ID");
   }
-  const platBadge = `<span class="badge">${PLATFORM_LABEL[p.platform||"ios"] || esc(p.platform)}</span>`
-    + (!CUR_GROUP && groupById(p.group) ? ` <span class="badge">${esc(groupById(p.group).name)}</span>` : "")
-    + ((p.shares_folder_with || []).length ? ` <span class="badge" title="Builds in the same folder (clone + Library) as ${esc(p.shares_folder_with.join(", "))}">⇄ shared folder</span>` : "");
+  const platBadge = `<span class="badge">${PLATFORM_LABEL[p.platform||"ios"] || esc(p.platform)}</span> ` + targetBadges(p);
   const versionBadge = p.unity_version
     ? `<span class="badge ok">${p.unity_version}</span>` : `<span class="badge warn">no version</span>`;
   const scriptBadge = p.build_script_installed
@@ -2245,12 +2498,13 @@ function projectCard(p) {
     <div class="proj-head">
       <button class="sec collapser proj-toggle" data-act="toggle" aria-expanded="false" title="Show / hide details">
         <span class="caret">▸</span> <span class="proj-name">${esc(p.name)}</span></button>
-      <button data-act="build" class="build-btn" ${needs.length?"disabled":""}>Build${needs.length?" (configure first)":""}</button>
+      <button data-act="build" class="build-btn" ${needs.length || releaseClash(p).length ?"disabled":""}
+        ${releaseClash(p).length ? `title="Release target with debug-only defines: ${esc(releaseClash(p).join(", "))}"` : ""}>Build${needs.length?" (configure first)":""}</button>
     </div>
     <div class="sum-badges">${platBadge} <span data-sumbadges="${p.id}">${summaryBadges(p)}</span></div>
     <div class="proj-body" style="display:none">
     <div style="margin-top:8px">${versionBadge} ${scriptBadge}</div>
-    <div class="meta">${esc(p.repo_url)} · ${esc(p.branch)}${
+    <div class="meta">⎇ ${esc(p.branch)}${p.bundle_id ? " · " + esc(p.bundle_id) : ""}${
       isAndroid(p) ? " · " + (p.android_build_aab ? "AAB" : "APK")
                    + (p.keystore_path ? " · release-signed" : " · debug-signed") : ""}</div>
     <div class="meta">${esc(p.local_path)}</div>
@@ -2260,6 +2514,7 @@ function projectCard(p) {
     <div class="btn-row">
       <button class="sec" data-act="buildto" ${needs.length?"disabled":""} title="Build and install to devices you pick">Build to…</button>
       <button class="sec" data-act="edit">Edit</button>
+      ${groupById(p.group) ? `<button class="sec" data-act="dup" title="A new target starting as a copy of this one (e.g. a release build next to this dev one)">Duplicate…</button>` : ""}
     </div>
     ${!isAndroid(p) && allowedKinds(p).includes("ios-sim") ? `<div class="btn-row">
       <button class="sec" data-act="buildsim" ${p.bundle_id ? "" : "disabled"}
@@ -2287,6 +2542,8 @@ function projectCard(p) {
     if (ids && ids.length) startBuild(p, ids, Array.isArray(pick) ? null : pick);
   };
   el.querySelector('[data-act="edit"]').onclick = () => toggleEdit(el, p);
+  const dup = el.querySelector('[data-act="dup"]');
+  if (dup) dup.onclick = () => openGroupPanel("target", groupById(p.group), { base: p.id, branch: p.branch });
   const bs = el.querySelector('[data-act="buildsim"]');
   if (bs) bs.onclick = () => startBuild(p, null, null, { simulator: true });
   wireStatus(el, p);
@@ -2310,22 +2567,53 @@ function toggleEdit(el, p) {
   const plat = p.platform || "ios";
   const pg = groupById(p.group);
   area.innerHTML = `
-    ${pg ? `<div class="meta">In group <b>${esc(pg.name)}</b>. Settings marked “from group” use the group's value
-      (⚙ Group to change them for every project); untick one to set it just here.</div>` : ""}
-    <label>Platform <small class="hint">(one project per platform — add a second project on the same repo for the other)</small></label>
-    <select data-f="platform">
-      <option value="ios" ${plat==="ios"?"selected":""}>iOS</option>
-      <option value="android" ${plat==="android"?"selected":""}>Android / Quest</option>
-    </select>
+    ${pg ? `<div class="meta">A target of <b>${esc(pg.name)}</b>. Settings marked “from project” use the project's
+      shared value (⚙ Project changes it for every target); untick one to set it just here.</div>` : ""}
+
+    <div class="ed-sec">Build configuration</div>
+    <div class="row">
+      <div><label>Kind <small class="hint">(release: refuses the project's debug-only defines)</small></label>
+        <select data-f="channel">
+          <option value="" ${!p.channel?"selected":""}>—</option>
+          <option value="dev" ${p.channel==="dev"?"selected":""}>Dev</option>
+          <option value="release" ${p.channel==="release"?"selected":""}>Release</option>
+        </select></div>
+      <div><label>Platform</label>
+        <select data-f="platform">
+          <option value="ios" ${plat==="ios"?"selected":""}>iOS</option>
+          <option value="android" ${plat==="android"?"selected":""}>Android / Quest</option>
+        </select></div>
+    </div>
+    <label>Scripting defines <small class="hint">(semicolon-separated, e.g. TK_IOS_DEV / TK_ANDROID_DEV / TK_QUEST_DEV — needed for CCD auth)</small></label>
+    <input type="text" data-f="scripting_defines" value="${esc(p.scripting_defines)}" placeholder="${plat==="android"?"TK_ANDROID_DEV":"TK_IOS_DEV"}">
+    <div class="meta" data-defnote></div>
+    <div class="row">
+      <div><label>Addressables profile</label><input type="text" data-f="addressables_profile" value="${esc(p.addressables_profile)}" placeholder="Development"></div>
+      <div><label>CCD environment</label><input type="text" data-f="ccd_environment" value="${esc(p.ccd_environment)}" placeholder="production"></div>
+    </div>
+    <label>Remote build path <small class="hint">(where Addressables writes bundles, e.g. ServerData/iOS — targets sharing a folder should each have their own)</small></label>
+    <input type="text" data-f="remote_build_path" value="${esc(p.remote_build_path)}" placeholder="${plat==="android"?"ServerData/Android":"ServerData/iOS"}">
+
+    <div class="ed-sec">Branch &amp; triggers</div>
+    <label>Branch <small class="hint">(pushed platform deltas must live on this branch)</small></label>
+    <div class="row">
+      <select data-f="branch" id="branchSel-${p.id}"><option value="${esc(p.branch)}">${esc(p.branch)}</option></select>
+      <button class="sec" data-s="loadbr" style="flex:0 0 auto">↻ branches</button>
+    </div>
+    <label>Auto-merge from <small class="hint">(merge this branch into the build branch first; e.g. main → ios / android. Conflict aborts.)</small></label>
+    <input type="text" data-f="merge_from" value="${esc(p.merge_from)}" placeholder="main">
+    <div class="toggle"><input type="checkbox" data-f="push_merge" ${p.push_merge!==false?"checked":""}><label>Push the merged branch back to origin <small class="hint">(off: the merge is only used for this build, origin is never written to)</small></label></div>
+    <div class="toggle"><input type="checkbox" data-f="auto_build" ${p.auto_build!==false?"checked":""}><label>Build on git push <small class="hint">(off: manual builds only)</small></label></div>
+    <div class="toggle"><input type="checkbox" data-f="webhook_deploys" ${p.webhook_deploys?"checked":""}><label>…and install to the default devices after a git-push build</label></div>
+    <div class="toggle" data-only="ios"><input type="checkbox" data-f="auto_distribute" ${p.auto_distribute?"checked":""}><label>…and upload successful git-push builds to TestFlight</label></div>
+
+    <div class="ed-sec">App identity &amp; signing</div>
     <div data-only="ios">
       <label>Apple Team ID</label><input type="text" data-f="development_team" value="${esc(p.development_team)}">
     </div>
-    <label><span data-only="ios">Bundle ID</span><span data-only="android">Package name <small class="hint">(applicationId, e.g. com.terro.game — used to launch &amp; read logs)</small></span></label>
+    <label><span data-only="ios">Bundle ID</span><span data-only="android">Package name <small class="hint">(applicationId, e.g. com.terro.game — used to launch &amp; read logs)</small></span>
+      <small class="hint">(targets with the same one share a build-number counter)</small></label>
     <input type="text" data-f="bundle_id" value="${esc(p.bundle_id)}">
-    <label>Device kinds <small class="hint">(what this project may install onto — e.g. only Quest, so it never lands on a phone)</small></label>
-    <div class="kinds" data-kinds></div>
-    <label>Default deploy targets <small class="hint">(Build and git-push deploys install to each one that's online; none = build only)</small></label>
-    <div data-targets></div>
     <div data-only="android">
       <div class="toggle"><input type="checkbox" data-f="android_build_aab" ${p.android_build_aab?"checked":""}><label>Build AAB (Play Store) instead of APK — AABs can't be adb-installed</label></div>
       <div class="row">
@@ -2333,41 +2621,34 @@ function toggleEdit(el, p) {
           <input type="text" data-f="keystore_path" value="${esc(p.keystore_path)}" placeholder="~/keys/game.keystore"></div>
         <div><label>Key alias</label><input type="text" data-f="keystore_alias" value="${esc(p.keystore_alias)}"></div>
       </div>
-      <small class="hint">Passwords are NOT stored here — put them in config.json under "android_keystores".</small>
-      <div class="toggle"><input type="checkbox" data-f="bump_version_from_devices" ${p.bump_version_from_devices!==false?"checked":""}><label>Bump the build number past the versionCode already on the target devices (checked before building)</label></div>
+      <small class="hint">Passwords are NOT stored here — they're under ⚙ Settings → Android keystores.</small>
+      <div class="toggle"><input type="checkbox" data-f="bump_version_from_devices" ${p.bump_version_from_devices!==false?"checked":""}><label>Bump the build number past the versionCode already on the default devices (checked before building)</label></div>
       <div class="toggle"><input type="checkbox" data-f="uninstall_on_conflict" ${p.uninstall_on_conflict?"checked":""}><label>Uninstall &amp; reinstall if the device's copy still blocks the install (newer version / different key) — <b>wipes the app's data on the device</b></label></div>
-      <label style="margin-top:14px">Default launch profile <small class="hint">(how each target starts the app — args, keep awake — after Build / git-push deploys; preselected in Install / Build to… — manage profiles under “Launch profiles”)</small></label>
+    </div>
+
+    <div class="ed-sec">Devices &amp; launch</div>
+    <label>Device kinds <small class="hint">(what this target may install onto — e.g. only Quest, so it never lands on a phone)</small></label>
+    <div class="kinds" data-kinds></div>
+    <label>Default devices <small class="hint">(Build and git-push deploys install to each one that's online; none = build only)</small></label>
+    <div data-targets></div>
+    <div data-only="android">
+      <label style="margin-top:14px">Default launch profile <small class="hint">(how each device starts the app — args, keep awake — after Build / git-push deploys; preselected in Install / Build to… — manage profiles under “Launch profiles”)</small></label>
       <select data-lp-default></select>
-      <label>Per-target override <small class="hint">(a default target can launch something else)</small></label>
+      <label>Per-device override <small class="hint">(a default device can launch something else)</small></label>
       <div data-lp-targets></div>
     </div>
-    <label>Branch <small class="hint">(pushed platform deltas must live on this branch)</small></label>
-    <div class="row">
-      <select data-f="branch" id="branchSel-${p.id}"><option value="${esc(p.branch)}">${esc(p.branch)}</option></select>
-      <button class="sec" data-s="loadbr" style="flex:0 0 auto">↻ branches</button>
-    </div>
-    <div class="toggle"><input type="checkbox" data-f="webhook_deploys" ${p.webhook_deploys?"checked":""}><label>Deploy to the default targets on git push</label></div>
     <div class="toggle"><input type="checkbox" data-f="record_deploys" ${p.record_deploys?"checked":""}><label>Record device screens after a deploy <small class="hint">(the run that follows a build / Install: iOS Simulators and Android; not physical iPhones)</small></label></div>
-    <div class="toggle"><input type="checkbox" data-f="reclaim_disk" ${p.reclaim_disk?"checked":""}><label>Uninstall other Unity versions to save space</label></div>
-    <div class="toggle"><input type="checkbox" data-f="clean_ignored" ${p.clean_ignored?"checked":""}><label>git clean -fdx (nukes Library/, slower builds)</label></div>
 
-    <label style="margin-top:14px">Content / CCD <small class="hint">(per-project; auth is shared on the host)</small></label>
+    <div class="ed-sec">Content / CCD</div>
     <div class="row">
       <div><label>CCD project id</label><input type="text" data-f="ccd_project_id" value="${esc(p.ccd_project_id)}"></div>
-      <div><label>Environment</label><input type="text" data-f="ccd_environment" value="${esc(p.ccd_environment)}" placeholder="production"></div>
-    </div>
-    <div class="row">
       <div><label>CCD bucket</label><input type="text" data-f="ccd_bucket" value="${esc(p.ccd_bucket)}"></div>
-      <div><label>Addressables profile</label><input type="text" data-f="addressables_profile" value="${esc(p.addressables_profile)}" placeholder="Development"></div>
     </div>
-    <label>Remote build path <small class="hint">(where Addressables writes bundles, e.g. ServerData/iOS or ServerData/Android)</small></label>
-    <input type="text" data-f="remote_build_path" value="${esc(p.remote_build_path)}" placeholder="${plat==="android"?"ServerData/Android":"ServerData/iOS"}">
-    <label>Scripting defines <small class="hint">(semicolon-separated, e.g. TK_IOS_DEV / TK_ANDROID_DEV / TK_QUEST_DEV — needed for CCD auth)</small></label>
-    <input type="text" data-f="scripting_defines" value="${esc(p.scripting_defines)}" placeholder="${plat==="android"?"TK_ANDROID_DEV":"TK_IOS_DEV"}">
-    <label>Auto-merge from <small class="hint">(merge this branch into the build branch first; e.g. main → ios / android. Conflict aborts.)</small></label>
-    <input type="text" data-f="merge_from" value="${esc(p.merge_from)}" placeholder="main">
-    <div class="toggle" data-only="ios"><input type="checkbox" data-f="auto_distribute" ${p.auto_distribute?"checked":""}><label>Auto-upload successful webhook builds to TestFlight</label></div>
+    <small class="hint">The CCD service-account auth is shared on the host (⚙ Settings).</small>
 
+    <div class="ed-sec">Build machine</div>
+    <div class="toggle"><input type="checkbox" data-f="reclaim_disk" ${p.reclaim_disk?"checked":""}><label>Uninstall other Unity versions to save space</label></div>
+    <div class="toggle"><input type="checkbox" data-f="clean_ignored" ${p.clean_ignored?"checked":""}><label>git clean -fdx (nukes Library/, slower builds)${(p.shares_folder_with || []).length ? " — also for the targets sharing this folder" : ""}</label></div>
     <label>Pre-build steps <small class="hint">(run in order before the build; first failure aborts)</small></label>
     <div id="steps-${p.id}"></div>
     <button class="sec" data-s="addstep" style="margin-top:6px">+ Add step</button>
@@ -2377,6 +2658,22 @@ function toggleEdit(el, p) {
       <button class="sec" data-s="verify">Re-verify</button>
       <button class="danger" data-s="del">Remove</button>
     </div>`;
+
+  // ---- live check: a release target must not carry a debug-only define.
+  const defNote = () => {
+    const ch = area.querySelector('[data-f="channel"]').value;
+    const dbg = debugDefsOf(p);
+    const hit = splitDefs(area.querySelector('[data-f="scripting_defines"]').value).filter(d => dbg.includes(d));
+    const n = area.querySelector("[data-defnote]");
+    n.style.color = hit.length && ch === "release" ? "#fca5a5" : hit.length ? "#fbbf24" : "";
+    n.textContent = hit.length && ch === "release" ? `✕ Release target with debug-only ${hit.join(", ")} — it won't build.`
+      : hit.length ? `Debug-only: ${hit.join(", ")} (fine for a dev target).`
+      : ch === "release" && !dbg.length ? "Tip: list your debug-only defines in ⚙ Project so release targets are guarded."
+      : "";
+  };
+  area.querySelector('[data-f="channel"]').addEventListener("change", defNote);
+  area.querySelector('[data-f="scripting_defines"]').addEventListener("input", defNote);
+  defNote();
 
   // ---- platform-specific sections: show only the selected platform's fields.
   // Hidden fields still save (they keep their values), so switching back and
@@ -2507,7 +2804,7 @@ function toggleEdit(el, p) {
     catch(e){ alert("Verify failed: " + e.message); }
   };
   area.querySelector('[data-s="del"]').onclick = async () => {
-    if (!confirm("Remove this project from the service? (clone files are kept)"
+    if (!confirm(`Remove the target ${p.name} from the service? (clone files are kept)`
         + ((p.shares_folder_with || []).length ? `\n\nIts folder stays: ${p.shares_folder_with.join(", ")} build in it too.` : ""))) return;
     try { await api("DELETE", `/api/projects/${p.id}`); await loadProjects(); }
     catch(e){ alert("Remove failed: " + e.message); }
@@ -2527,6 +2824,22 @@ function switchTab(clone) {
   $("clonePane").style.display = clone ? "block" : "none";
   $("browsePane").style.display = clone ? "none" : "block";
 }
+
+// A repo that's already a project: point at + Target instead of a second clone.
+const normRepo = u => String(u || "").trim().replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+$("cloneUrl").addEventListener("input", () => {
+  const g = GROUPS.find(x => normRepo(x.repo_url) && normRepo(x.repo_url) === normRepo($("cloneUrl").value));
+  const n = $("cloneKnown");
+  n.style.display = g ? "block" : "none";
+  if (!g) return;
+  n.innerHTML = `This repo is already the project <b>${esc(g.name)}</b>. A new branch or another build of it
+    (dev / release / Quest) is a target there, and can reuse its folder. <button class="sec" style="padding:3px 9px">+ Target on ${esc(g.name)}</button>`;
+  n.querySelector("button").onclick = () => {
+    $("addPanel").style.display = "none";
+    if (CUR_GROUP && CUR_GROUP !== g.id) { $("groupSel").value = g.id; $("groupSel").onchange(); setTimeout(() => openGroupPanel("target", g), 300); }
+    else openGroupPanel("target", g);
+  };
+});
 
 $("cloneGo").onclick = async () => {
   const body = { name:$("cloneName").value, repo_url:$("cloneUrl").value, branch:$("cloneBranch").value || "main", platform:$("clonePlatform").value };
@@ -3035,8 +3348,14 @@ $("loadMore").onclick = () => { allOffset += PAGE; loadAllBuilds(false); };
 function fillProjectFilter() {
   const sel = $("fProject"), shown = sel.value, want = sel.value || (() => { try { return localStorage.getItem("ubs_f_project") || ""; } catch(e) { return ""; } })();
   const ps = PROJS.filter(inCurGroup);
-  sel.innerHTML = `<option value="">${CUR_GROUP ? "All projects in " + esc((curGroup() || {}).name || "group") : "All projects"}</option>` +
-    ps.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  const opts = list => list.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  const gs = GROUPS.filter(g => ps.some(p => p.group === g.id));
+  const loose = ps.filter(p => !groupById(p.group));
+  sel.innerHTML = `<option value="">${CUR_GROUP ? "All targets of " + esc((curGroup() || {}).name || "project") : "All targets"}</option>` +
+    (gs.length > 1 || loose.length
+      ? gs.map(g => `<optgroup label="${esc(g.name)}">${opts(ps.filter(p => p.group === g.id))}</optgroup>`).join("")
+        + (loose.length ? `<optgroup label="Other">${opts(loose)}</optgroup>` : "")
+      : opts(ps));
   sel.value = ps.some(p => p.id === want) ? want : "";
   if (sel.value !== shown) loadAllBuilds(true);
 }
@@ -4968,7 +5287,7 @@ const stGen = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), b => 
 async function stLoad() {
   try { ST.data = await api("GET", "/api/settings"); }
   catch(e) { $("stForm").innerHTML = `<div class="card meta">Couldn't load settings: ${esc(e.message)}${
-      /401|token/i.test(e.message) ? " — enter the access token at the top of the page." : ""}</div>`; return; }
+      /401|token/i.test(e.message) ? " — enter this browser's access token above and tap Use." : ""}</div>`; return; }
   ST.ks = JSON.parse(JSON.stringify(ST.data.values.android_keystores || [])).map(r => ({ ...r, was: r.path }));
   $("stPath").textContent = ST.data.config_exists ? ST.data.config_path : `${ST.data.config_path} (created when you save)`;
   stRender(); stBanner();
@@ -5161,7 +5480,7 @@ async function stCheckSetup() {
   try {
     const s = await (await fetch("/api/server/status")).json();
     if (s.needs_setup) {
-      window.UBS_SETUP = true;
+      window.UBS_SETUP = true; tokenNag(false);
       $("setupCard").style.display = "block"; $("setupToken").value = stGen();
       document.querySelectorAll("#paneSettings > :not(#setupCard)").forEach(el => el.style.display = "none");
       switchMain("settings");

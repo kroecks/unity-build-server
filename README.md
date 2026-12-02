@@ -25,7 +25,11 @@ Open the UI, tap **+ Onboard a project**, and pick one of two ways:
    (under `browse_root`) for a project you've already cloned. Folders that are
    Unity projects are marked ●. Select one, give it a name, onboard.
 
-Then tap **Edit** on the project card and fill the three things the service
+(For another branch or build configuration of a repo that's already here, use
+**+ Target** on its project instead; see [Projects, branches and
+targets](#projects-branches-and-targets).)
+
+Then tap **Edit** on the target card and fill the three things the service
 can't infer: **Apple Team ID**, **Bundle ID**, and optionally which **devices**
 it deploys to (see [Devices](#devices); none = build/archive only). These are
 saved by the service in `config/projects.json` — still no script editing.
@@ -162,58 +166,103 @@ API: `GET /api/devices[?refresh=1]`, `GET /api/projects/{id}/devices`,
 `POST /build/{id}/install/{build}` take an optional `{"devices": [ids]}`; log
 endpoints take `?device=<id>`.
 
-## Groups: projects of one repo
+## Projects, branches and targets
 
-Every project belongs to the **group** of its repo. The ios / android / quest
-projects of one repo form one group; a second repo gets a second group.
-Groups are created automatically, on upgrade and when you onboard a project
-from a new repo.
+The Builds tab is a hierarchy:
 
-**What a group does**
-- **The group picker** (above the Builds / Launch tabs) narrows the page to
-  one group: project cards, the builds list (and its project filter), launch
-  plans and runs. "All groups" shows everything. The queue, Storage and the
-  host bar stay machine-wide.
-- **⚙ Group** holds settings its projects share:
-  - Team ID, bundle ID, pre-build steps, auto-merge branch;
-  - CCD project / environment / bucket, keystore;
-  - default launch profile and the behaviour toggles.
+```
+voxelmage            ← project: one repo           (⚙ Project, + Target)
+  ⎇ ios  ⤵ main      ← branch
+    voxelmage_ios          DEV      TK_IOS_DEV DEBUG_MENU  ☁ beta        ⚡ on push  📁 vm_ios ⇄ 1
+    voxelmage_ios_release  RELEASE  TK_IOS_PROD            ☁ production  ✋ manual   📁 vm_ios ⇄ 1
+  ⎇ android  ⤵ main
+    voxelmage_android  …   📁 vm_android ⇄ 1
+    voxelmage_quest    …   📁 vm_android ⇄ 1
+```
 
-  A project shows each shared field as **from group** (locked, the group's
-  value). Untick it to set that field for this project only. What differs
-  between branches stays per project: branch, platform, device kinds and
-  targets, scripting defines, Addressables profile and remote build path.
-  **Fill from a project…** copies a project's values into the group form.
-- **The group's devices** are badged **★ group** and listed first in the
-  Devices list and every picker. Nothing is hidden. A group's default
-  targets count as its devices too.
-- **+ Branch** adds another branch of the repo as a project. It inherits the
-  group's settings and can start from an existing project ("Start from"
-  copies that project's own values of the other shareable settings).
+- A **project** is one repo. Every target of it sits in its section, so it's
+  obvious which builds come from the same repo.
+- A **target** is one build configuration: branch + platform + its own
+  scripting defines, Addressables profile / remote path, CCD environment,
+  devices, launch defaults and triggers. Its badges show all of that at a
+  glance; 📁 is its folder, and ⇄ N means N other targets build in it.
+- Internally (API, JSON files) a project is still a *group* and a target is
+  still a *project*, so existing scripts and URLs keep working.
 
-**Folders for a new branch**
-- **Its own clone** is the default. It gets its own Library, so switching
-  between branches stays fast.
-- **Share an existing project's folder** builds in the same clone and saves a
-  whole clone + Library. It's offered only for projects with the same build
-  target (Android and Quest are both Android). iOS ⇄ Android sharing would
-  re-import the whole Library on every switch, so it's refused.
-  - The branch's Unity version is read from the repo first. A mismatch
-    asks before sharing, since it would upgrade the Library on every switch.
-  - Expect changed settings and symbols to re-import / recompile after each
-    switch.
-  - Give each project its own Addressables output path.
+**Adding a target.** **+ Target** on a project (or **+ Target on <branch>**,
+or **Duplicate…** on a target card) opens one form:
+- *Branch*: one that already has targets, another branch on origin, or typed.
+- *Start as a copy of*: with “Copy all of its settings” the new target starts
+  as an exact copy (defines, Addressables, environment, devices, launch,
+  triggers, what it inherits), and you change what differs. Unticked, it only
+  copies the settings the project can share.
+- *Kind*: dev / release (see below).
+- *Folder*: when a target of the same platform is already on that branch, the
+  default is **its folder**: no new clone and no branch switch, only the
+  changed defines / settings recompile. Otherwise: share another branch's
+  folder (same build target only; iOS ⇄ Android is refused), or its own clone.
+  Give targets that share a folder their own Addressables output path.
 
-Shared folders show **⇄ shared folder** on the card. A project removed with
-"delete files" keeps the folder while another project still builds in it. The
-background repo-status fetch waits while *any* project of the folder builds.
+**+ New project** is only for a repo the server doesn't have yet; typing the
+URL of a known repo there points you at + Target instead.
+
+**Triggers, per target** (Edit → Branch & triggers):
+- **Build on git push** (`auto_build`, default on). Off = manual builds only,
+  e.g. for a release target.
+- **Push the merged branch back** (`push_merge`, default on). With
+  *Auto-merge from* set, the merge is pushed to origin and only pushes to the
+  merge source trigger a build (avoiding a ripple). Off = the merge is used
+  for that build only, origin is never written to, and pushes to either
+  branch trigger.
+- Install to the default devices / upload to TestFlight after git-push builds.
+
+**Dev and release, and debug-only defines.** List the defines that must never
+ship in **⚙ Project → Debug-only defines** (e.g. `DEBUG_MENU;CHEATS`), and
+set a target's **Kind** to *Release*. A release target then refuses to build
+if:
+- its own scripting defines contain one (checked when you tap Build or a push
+  arrives; the card shows ⚠ and Build is disabled), or
+- after the pre-build steps, the repo's `ProjectSettings.asset` has one for
+  that platform (a debug define committed by accident). build.sh stops before
+  the player build.
+
+Debug-only defines are highlighted amber on dev targets and red on release
+targets.
+
+**Build numbers.** Targets with the same platform and bundle ID (a dev and a
+release build of one app) share one counter, so they never hand out the same
+build number / versionCode.
+
+**⚙ Project** holds what its targets share:
+- Team ID, bundle ID, pre-build steps, auto-merge branch, CCD project / bucket,
+  keystore, default launch profile and the behaviour toggles. A target shows
+  each shared field as **from project** (locked); untick it to set that field
+  for this target only. **Fill from a target…** copies a target's values in.
+- The debug-only defines.
+- The project's devices, badged **★** and listed first everywhere (its
+  targets' default devices count too). Nothing is hidden.
+
+What makes a target a target stays per target: branch, platform, scripting
+defines, Addressables profile / path, **CCD environment** (moved from the
+project on upgrade: every target that used the project's value keeps it as its
+own), devices and triggers.
+
+The picker above the tabs narrows the page to one project: its targets,
+builds, launch plans and runs. The queue, Storage and the host bar stay
+machine-wide.
+
+**Shared folders.** A target removed with "delete files" keeps the folder
+while another target still builds in it. The background repo-status fetch
+waits while *any* target of the folder builds. When sharing across branches,
+the branch's Unity version is read from the repo first; a mismatch asks
+before sharing.
 
 Groups live in `groups.json` next to `projects.json` (`groups_path` to
-override). Each project stores its own values too, so taking a field off
-"from group" brings back an editable copy. API: `GET /api/groups`,
-`PATCH /api/groups/{id}` `{name, settings, devices}`,
-`POST /api/groups/{id}/projects` `{name, branch, platform, base, share_with, force}`,
-`PATCH /api/projects/{id}` takes `inherit: [setting names]`,
+override). API: `GET /api/groups`,
+`PATCH /api/groups/{id}` `{name, settings, devices, debug_defines}`,
+`POST /api/groups/{id}/projects` `{name, branch, platform, base, duplicate, share_with, force}`,
+`PATCH /api/projects/{id}` takes `inherit: [setting names]`, `channel`
+(`""` / `dev` / `release`), `auto_build`, `push_merge`;
 `GET /api/builds?group_id=`.
 
 ## Simulators and emulators
@@ -574,7 +623,9 @@ pip3 install -r requirements.txt
 ```
 
 No config file to write. Open `http://<mini-lan-ip>:8712/` and the first
-visit asks you to choose an **access token** (Generate makes one). Then set the
+visit asks you to choose an **access token** (Generate makes one). Other
+browsers enter it once at the top of the **⚙ Settings** tab (“This browser's
+access token”); until they do, a banner leads there. Then set the
 rest on the **⚙ Settings** tab:
 
 - **Unity service account.** The ID and secret, for unattended CLI sign-in

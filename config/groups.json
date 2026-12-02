@@ -26,7 +26,6 @@
       ],
       "merge_from": "main",
       "ccd_project_id": "6d3cff3a-b1dd-45dd-b46d-1145bf3bf8e0",
-      "ccd_environment": "beta",
       "android_build_aab": false,
       "bump_version_from_devices": true,
       "webhook_deploys": true,
