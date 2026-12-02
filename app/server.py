@@ -815,7 +815,9 @@ async def run_build(build: Build, project: Project) -> None:
             target_notes.append(f"device log: after install the server launches the app and saves its "
                                 f"log until it exits or the device disconnects (max {DEPLOY_LOG_MINUTES} min)")
     launch_plan_file = ""
-    if platform == "android" and build.deploy and transports:
+    # build.sh launches Android always, and iOS when the server doesn't (no log
+    # capture): it reads each target's args (and Android keep-awake) from here.
+    if build.deploy and transports and (platform == "android" or not build.capture_logs):
         build.launches = resolve_launch_plan(build, project, build.deployed_to)
         save_active()
         target_notes.extend(launch_plan_notes(build.launches))

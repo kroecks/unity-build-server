@@ -66,6 +66,13 @@ unlock it. Meanwhile the web UI pins a banner to the bottom of the page with the
 device name and a draining countdown bar (and counts down in the tab title).
 It turns red for the last 20 s. iOS gives up when the time runs out ("locked
 out"); Android launches anyway and the app waits behind the lock screen.
+A phone on its lock screen but still inside its "Require passcode after…"
+grace period counts too: its launch is refused as "Locked", so the launch is
+retried (same banner and countdown) until it's unlocked.
+
+**Launch arguments on Install.** Install to… / Build and install to… (and the
+device panel's Install / Launch) pick how each device launches, a launch
+profile or custom args, on every platform (keep-awake is Android only).
 
 If a target is already in a Launch-tab run, that build launches the old way
 without a saved log (the log says so). `"deploy_capture_logs": false` turns the

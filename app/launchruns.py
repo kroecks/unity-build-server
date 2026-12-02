@@ -311,6 +311,14 @@ async def ios_lock_state(udid: str) -> str:
     return "unknown" if r is None else ("locked" if r else "unlocked")
 
 
+# devicectl's refusal to launch on a locked device: SpringBoard's "Locked"
+# (BSErrorCodeDescription = Locked; "…the device was not, or could not be,
+# unlocked"). Also matched by build.sh (IOS_LOCKED_RE there): keep them alike.
+IOS_LOCKED_RE = re.compile(r"could not be,? unlocked|BSErrorCodeDescription\s*=\s*Locked|"
+                           r"reason:\s*Locked|device (?:is|was) locked|make sure (?:that )?the device is unlocked",
+                           re.I)
+
+
 def read_waits(path: Path) -> list:
     """The runner's <id>.waits.json (what build.sh is waiting on a person for)."""
     try:
@@ -1026,31 +1034,95 @@ class LaunchRuns:
             return False
         # "--" ends devicectl's own options: without it, app arguments such as
         # -APAutoPlayMode are read as devicectl flags (-A -P … -t <seconds>).
-        if run["settings"]["capture_logs"]:
-            cmd = base[:5] + ["--console"] + base[5:] + ["--", e["bundle_id"], *args]
-            _append(self.log_path(rid, idx, "deploy"),
-                    f"\n$ {' '.join(shlex.quote(c) for c in cmd)}\n")
-            dev_log = self.log_path(rid, idx, "device")
-            _append(dev_log, f"=== {e['device_name']} · {e['bundle_id']} · console from {time.ctime()} ===\n"
-                             f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
-            try:
-                with open(dev_log, "ab") as lf:
-                    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                                         start_new_session=True, close_fds=True)
-            except Exception as ex:
-                self._end_entry(run, e, "failed", f"launch failed: {ex!r}"[:200])
-                return False
-            e["tail_pid"] = p.pid
-            self._procs[(rid, idx, "tail")] = p
-            return True
-        cmd = base + ["--", e["bundle_id"], *args]
+        console = bool(run["settings"]["capture_logs"])
+        cmd = (base[:5] + ["--console"] + base[5:] if console else base) + ["--", e["bundle_id"], *args]
+        dlog = self.log_path(rid, idx, "deploy")
+        # lockState only says whether the PASSCODE is needed. A phone on its lock
+        # screen inside the "Require passcode after…" grace period reports
+        # unlocked but still refuses launches ("Locked"): retry those until
+        # it's unlocked, with the same countdown banner.
+        secs = int(self.ctx.unlock_wait_s or 0)
+        deadline = 0.0
+        try:
+            while True:
+                _append(dlog, f"\n$ {' '.join(shlex.quote(c) for c in cmd)}\n")
+                res, why = await (self._launch_ios_console(run, e, cmd) if console
+                                  else self._launch_ios_plain(run, e, cmd))
+                if res == "ok":
+                    if deadline:
+                        _append(dlog, f"[{time.strftime('%H:%M:%S')}] unlocked — launched\n")
+                    return True
+                if res != "locked":
+                    self._end_entry(run, e, "failed", why)
+                    return False
+                if not deadline:
+                    if secs <= 0:
+                        self._end_entry(run, e, "failed", f"{e['device_name']} is locked — unlock it and launch again")
+                        return False
+                    deadline = _now() + secs
+                    self._set_wait(run, e, udid, "launch", secs)
+                    _append(dlog, f"[{time.strftime('%H:%M:%S')}] launch refused: {e['device_name']} is on its "
+                                  f"lock screen — retrying for up to {secs}s until it's unlocked\n")
+                    self._progress(run, e, f"locked — waiting up to {secs}s for an unlock")
+                if _now() >= deadline:
+                    _append(dlog, f"\n=== locked out: {e['device_name']} stayed locked for {secs}s ===\n")
+                    self._end_entry(run, e, "failed", f"locked out — {e['device_name']} stayed locked for {secs}s")
+                    return False
+                await asyncio.sleep(3)
+                if run.get("stop_requested") or e["state"] != "deploying":
+                    if e["state"] == "deploying":
+                        self._end_entry(run, e, "stopped", "stopped while waiting for unlock")
+                    return False
+        finally:
+            if deadline:
+                e.pop("wait", None)
+                self._save(run)
+
+    async def _launch_ios_plain(self, run: dict, e: dict, cmd: list) -> tuple:
+        """("ok" | "locked" | "failed", why)."""
         rc, out = await devmod._run(cmd, timeout=60)
-        _append(self.log_path(rid, idx, "deploy"),
-                f"\n$ {' '.join(shlex.quote(c) for c in cmd)}\n{out}\n")
-        if rc != 0:
-            self._end_entry(run, e, "failed", "launch failed — see the deploy log")
-            return False
-        return True
+        _append(self.log_path(run["id"], e["idx"], "deploy"), f"{out}\n")
+        if rc == 0:
+            return "ok", ""
+        return ("locked" if IOS_LOCKED_RE.search(out) else "failed"), "launch failed — see the deploy log"
+
+    async def _launch_ios_console(self, run: dict, e: dict, cmd: list) -> tuple:
+        """Launch with --console (the app's output goes to the device log; the
+        process lives as long as the app). Watches the start of the output to
+        tell a launch from a refusal. ("ok" | "locked" | "failed", why)."""
+        rid, idx = run["id"], e["idx"]
+        dev_log = self.log_path(rid, idx, "device")
+        _append(dev_log, f"=== {e['device_name']} · {e['bundle_id']} · console from {time.ctime()} ===\n"
+                         f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
+        start = _size(dev_log)
+        try:
+            with open(dev_log, "ab") as lf:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                                     start_new_session=True, close_fds=True)
+        except Exception as ex:
+            return "failed", f"launch failed: {ex!r}"[:200]
+
+        def head() -> str:
+            try:
+                with open(dev_log, "rb") as f:
+                    f.seek(start)
+                    return f.read(64 * 1024).decode(errors="replace")
+            except OSError:
+                return ""
+        give_up = _now() + 8          # no verdict by then: it's running
+        while _now() < give_up:
+            await asyncio.sleep(0.25)
+            text = head()
+            if "Launched application" in text:
+                break
+            if p.poll() is not None:
+                if p.returncode != 0 and IOS_LOCKED_RE.search(text):
+                    _append(dev_log, "--- (refused: device locked) ---\n")
+                    return "locked", ""
+                break                 # exited by itself: the monitor reports it as usual
+        e["tail_pid"] = p.pid
+        self._procs[(rid, idx, "tail")] = p
+        return "ok", ""
 
     async def _start_android_tail(self, run: dict, e: dict, clear: bool) -> None:
         rid, idx = run["id"], e["idx"]
@@ -1114,6 +1186,15 @@ class LaunchRuns:
             except Exception:
                 pass
 
+    def _set_wait(self, run: dict, e: dict, udid: str, what: str, secs: int) -> None:
+        """Mark the entry as waiting for an unlock: waits() reports it and the
+        UI shows a countdown banner until the caller pops e["wait"]."""
+        now = _now()
+        e["wait"] = {"key": f"unlock-{udid}", "device": udid, "reason": f"Unlock to {what}",
+                     "started": now, "deadline": now + secs}
+        e["note"] = "waiting for unlock"
+        self._save(run)
+
     async def _wait_unlock(self, run: dict, e: dict, udid: str, what: str) -> bool:
         """Wait (up to ctx.unlock_wait_s) for a locked iOS device to be unlocked.
         While waiting, e["wait"] is set: waits() reports it and the UI shows a
@@ -1129,10 +1210,7 @@ class LaunchRuns:
             return False
         start = _now()
         deadline = start + secs
-        e["wait"] = {"key": f"unlock-{udid}", "device": udid, "reason": f"Unlock to {what}",
-                     "started": start, "deadline": deadline}
-        e["note"] = "waiting for unlock"
-        self._save(run)
+        self._set_wait(run, e, udid, what, secs)
         _append(dlog, f"\n[{time.strftime('%H:%M:%S')}] {e['device_name']} is locked — "
                       f"waiting up to {secs}s for it to be unlocked\n")
         self._progress(run, e, f"locked — waiting up to {secs}s for an unlock")

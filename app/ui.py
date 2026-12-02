@@ -1170,11 +1170,13 @@ $("devConnect").onclick = () => devWifi("connect");
 // Resolves to an array of device ids, or null if cancelled. multi=false is a
 // single choice (logs) and auto-picks when exactly one device is online.
 function pickDevices(p, { title, go, multi = true, launch = false, only = null, hint = "" }) {
-  // launch=true (Android Install / Build to…): each checked target also picks
-  // what it launches with; resolves to { ids, launches: [{target, profile, args}] }
-  // instead of the bare id array. One entry per target today; the same plan
-  // shape is meant to hold simulators / local processes (several per kind) later.
-  const withLaunch = launch && (p.platform || "ios") === "android";
+  // launch=true (Install / Build to…): each checked target also picks what it
+  // launches with (profile / custom args; keep-awake on Android); resolves to
+  // { ids, launches: [{target, profile, args}] } instead of the bare id array.
+  // One entry per target today; the same plan shape is meant to hold
+  // simulators / local processes (several per kind) later.
+  const withLaunch = launch;
+  const awakeOk = (p.platform || "ios") === "android";   // no host-side keep-awake on iOS
   // only: keep just the devices this run can use (e.g. a Simulator build → simulators).
   const plan = new Map();   // target id -> { choice: ""|name|CUSTOM, args }
   const planFor = (id) => {
@@ -1221,7 +1223,7 @@ function pickDevices(p, { title, go, multi = true, launch = false, only = null, 
             <div class="meta">${esc(devState(d))}</div></div>`;
         const inp = row.querySelector("input");
         // Launch controls sit OUTSIDE the <label> so clicking them never toggles the device.
-        const lrow = withLaunch && d.online ? launchRow(planFor(d.id)) : null;   // display set by sync()
+        const lrow = withLaunch && d.online ? launchRow(planFor(d.id), { awake: awakeOk }) : null;   // display set by sync()
         inp.onchange = () => {
           if (!multi) checked.clear();
           if (iosMix && inp.checked)      // drop the other kind (sim vs device)
@@ -1340,7 +1342,9 @@ function awakeControl(get, set) {
 // One target's launch settings in the picker: a profile (or custom args) and
 // keep-awake. Picking a profile loads its settings; keep-awake can be changed
 // per target without leaving the profile.
-function launchRow(entry) {
+// opts.awake=false hides keep-awake (iOS / Simulator: nothing the Mac can hold).
+function launchRow(entry, opts = {}) {
+  const showAwake = opts.awake !== false;
   const el = document.createElement("div");
   el.style.cssText = "padding:0 4px 10px 34px; border-bottom:1px solid #222733; flex-direction:column";
   const draw = () => {
@@ -1353,7 +1357,7 @@ function launchRow(entry) {
                    style="flex:2; font-family:ui-monospace,monospace; font-size:13px">` : ""}
       </div><div class="row" data-l="awakeRow" style="align-items:center; justify-content:space-between"></div>`;
     const ar = el.querySelector('[data-l="awakeRow"]');
-    ar.appendChild(awakeControl(() => entry.awake, v => { entry.awake = v; }));
+    if (showAwake) ar.appendChild(awakeControl(() => entry.awake, v => { entry.awake = v; }));
     if (custom) {
       const sb = document.createElement("button");
       sb.className = "sec"; sb.style.flex = "0 0 auto"; sb.textContent = "Save as profile…";
@@ -1656,7 +1660,7 @@ function setupInstall(d) {
   $("diErr").textContent = ""; $("diErr").style.color = "#fca5a5";
   if (why) return;
   const projs = devInstallProjects(d);
-  const withLaunch = d.platform === "android";
+  const withLaunch = true;     // every platform launches with a profile / args
   const lastKey = "ubs_devinstall_" + d.id;
   let last = ""; try { last = localStorage.getItem(lastKey) || ""; } catch(e) {}
   let proj = projs.find(p => p.id === last) || projs.find(p => defaultIds(p).includes(d.id)) || projs[0];
@@ -1684,7 +1688,7 @@ function setupInstall(d) {
     if (!entry || JSON.stringify(entry) === entryDefault) entry = fresh;
     entryDefault = JSON.stringify(fresh);
     $("diLaunch").innerHTML = "";
-    const lr = launchRow(entry);
+    const lr = launchRow(entry, { awake: d.platform === "android" });
     lr.style.padding = "0"; lr.style.borderBottom = "none";   // no picker-row indent here
     $("diLaunch").appendChild(lr);
   };

@@ -25,7 +25,8 @@
 #                        release signing; blank path = Unity debug keystore
 #   UBS_ADB              adb binary (server resolves it); UBS_DEVICE_UDID is the
 #                        adb serial on Android (host:port = ADB-over-WiFi)
-#   UBS_LAUNCH_PLAN      Android: TSV file, "<adb serial>\t<keep-awake min>\t<args>"
+#   UBS_LAUNCH_PLAN      TSV file, "<adb serial / iOS UDID>\t<keep-awake min>\t<args>"
+#                        (Android always; iOS when build.sh launches it itself)
 #                        per line — how each device's app is started after install:
 #                        args go to `am start -e unity "<args>"`; keep-awake > 0
 #                        holds the device awake that long. A serial with no line
@@ -369,6 +370,60 @@ read_launch_plan() {
   return 0
 }
 
+# devicectl's refusal to launch on a locked device (SpringBoard "Locked").
+# Keep in step with IOS_LOCKED_RE in app/launchruns.py.
+IOS_LOCKED_RE='could not be,? unlocked|BSErrorCodeDescription *= *Locked|reason: *Locked|device (is|was) locked|make sure (that )?the device is unlocked'
+
+# Launch the app on an iPhone / iPad with its launch-plan args (the server
+# normally launches iOS itself; this is the path when it doesn't). Waits for a
+# passcode unlock first, then — since a phone on its lock screen inside the
+# passcode grace period still refuses launches — retries a "Locked" refusal
+# until it's unlocked, with the same countdown banner. Never fails the deploy.
+ios_launch_app() {
+  local udid="$1" out rc deadline key="unlock-$1" waiting=0 a
+  local -a args=()
+  [[ -n "${UBS_BUNDLE_ID:-}" ]] || { log "No bundle id set — not launching."; return 0; }
+  read_launch_plan "$udid"
+  if [[ -n "$PLAN_ARGS" ]]; then
+    while IFS= read -r -d '' a; do args+=("$a"); done < <(python3 -I -c '
+import shlex, sys
+try:
+    parts = shlex.split(sys.argv[1])
+except ValueError:
+    parts = sys.argv[1].split()
+sys.stdout.write("".join(p + "\0" for p in parts))' "$PLAN_ARGS")
+    echo "  launch args: $PLAN_ARGS" >&2
+  fi
+  if ! wait_for_unlock ios "$udid" "launch"; then
+    deadline=0                      # already waited the whole time: one try
+  else
+    deadline=$(( $(date +%s) + UNLOCK_WAIT_SECS ))
+  fi
+  while :; do
+    # "--" ends devicectl's options: dash-prefixed app args aren't read as its flags.
+    rc=0
+    out="$(xcrun devicectl device process launch --terminate-existing --device "$udid" \
+             -- "$UBS_BUNDLE_ID" ${args[@]+"${args[@]}"} 2>&1)" || rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    if (( rc == 0 )); then
+      (( waiting )) && { wait_end "$key"; log "Unlocked — launched on $udid"; }
+      return 0
+    fi
+    if printf '%s' "$out" | grep -qiE "$IOS_LOCKED_RE" && (( $(date +%s) < deadline )); then
+      if (( ! waiting )); then
+        waiting=1
+        log "Waiting for unlock: $udid refused the launch (on its lock screen) — retrying until it's unlocked"
+        wait_begin "$key" "$udid" "Unlock to launch" "$deadline"
+      fi
+      sleep 3
+      continue
+    fi
+    (( waiting )) && wait_end "$key"
+    log "  (launch on $udid failed — start the app from the device)"
+    return 0
+  done
+}
+
 # Launch with the given args as Unity's command line: `am start -e unity "<args>"`
 # (Unity reads the "unity" intent extra as player command-line arguments). Needs
 # the launcher activity's name, so ask the package manager for it.
@@ -608,8 +663,7 @@ if [[ "${UBS_INSTALL_ONLY:-0}" == "1" ]]; then
       INSTALLED+=("$udid")
       if [[ "$SKIP_LAUNCH" != "1" ]]; then
         log "Installed on $udid. Launching…"
-        wait_for_unlock ios "$udid" "launch" || true
-        xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
+        ios_launch_app "$udid"
       fi
     else
       INSTALL_FAILED+=("$udid")
@@ -1243,8 +1297,7 @@ if [[ "$DEPLOY" == "1" && ${#AVAIL[@]} -gt 0 ]]; then
         log "Installed on $udid (the server launches it and saves its console log)."
       else
         log "Installed on $udid. Launching…"
-        wait_for_unlock ios "$udid" "launch" || true
-        xcrun devicectl device process launch --device "$udid" "$UBS_BUNDLE_ID" || true
+        ios_launch_app "$udid"
       fi
     else
       INSTALL_FAILED+=("$udid")
