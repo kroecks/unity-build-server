@@ -48,7 +48,7 @@ namespace VoxelMage.EditorTools
         /// <summary>
         /// Pre-build step 0: apply scripting defines from UBS_SCRIPTING_DEFINES
         /// (set per-project in the build UI) to the target being built
-        /// (UBS_PLATFORM: iOS or Android). This MUST run as
+        /// (UBS_PLATFORM: iOS, Android or Windows = Standalone). This MUST run as
         /// its OWN batchmode step, before the blob/Addressables/player steps,
         /// because changing defines triggers a recompile — the new code (e.g. the
         /// CCD auth header behind #if TK_IOS_DEV) is only active on the NEXT
@@ -74,6 +74,7 @@ namespace VoxelMage.EditorTools
                 var plat = (Environment.GetEnvironmentVariable("UBS_PLATFORM") ?? "").Trim().ToLowerInvariant();
                 var target = plat == "android" ? NamedBuildTarget.Android
                            : plat == "ios"     ? NamedBuildTarget.iOS
+                           : plat == "windows" ? NamedBuildTarget.Standalone
                            : NamedBuildTarget.FromBuildTargetGroup(EditorUserBuildSettings.selectedBuildTargetGroup);
                 var current = PlayerSettings.GetScriptingDefineSymbols(target)
                     .Split(';', StringSplitOptions.RemoveEmptyEntries);
@@ -130,6 +131,8 @@ namespace VoxelMage.EditorTools
                 }
 
                 // iOS build number is a string; Android bundleVersionCode is int.
+                // Windows players have no separate build number (the exe's
+                // version comes from bundleVersion), so nothing to set there.
                 PlayerSettings.iOS.buildNumber = raw;
                 if (int.TryParse(raw, out var code))
                     PlayerSettings.Android.bundleVersionCode = code;

@@ -22,8 +22,8 @@
 #   UBS_XCODE_BUILD_DIR  where Unity writes the Xcode project
 #
 # Platform (set by the server from the project's `platform` field):
-#   UBS_PLATFORM         "ios" | "android"   (Quest = android)
-#   UBS_BUILD_TARGET     Unity -buildTarget: iOS | Android
+#   UBS_PLATFORM         "ios" | "android" (Quest = android) | "windows"
+#   UBS_BUILD_TARGET     Unity -buildTarget: iOS | Android | Win64
 #   UBS_ANDROID_AAB      "1" = .aab (Play), else .apk (adb / Quest)
 #   UBS_KEYSTORE_PATH / UBS_KEYSTORE_ALIAS / UBS_KEYSTORE_PASS / UBS_KEY_ALIAS_PASS
 #                        release signing; blank path = Unity debug keystore
@@ -61,6 +61,7 @@ PLATFORM="${UBS_PLATFORM:-ios}"
 case "$PLATFORM" in
   ios)     BUILD_TARGET="${UBS_BUILD_TARGET:-iOS}" ;;
   android) BUILD_TARGET="${UBS_BUILD_TARGET:-Android}" ;;
+  windows) BUILD_TARGET="${UBS_BUILD_TARGET:-Win64}" ;;   # build.py only (needs a Windows machine)
   *) printf 'ERROR: unknown UBS_PLATFORM %q\n' "$PLATFORM" >&2; exit 1 ;;
 esac
 ANDROID_OUT_DIR="$OUTPUT_DIR/android"
@@ -488,7 +489,7 @@ fi
 # pipeline.py), with the same messages, outputs and exit statuses. It returns
 # right after the Unity build for iOS, and this script does the Xcode stage.
 ubs_py build || exit $?
-[[ "$PLATFORM" == "android" ]] && exit 0
+[[ "$PLATFORM" != "ios" ]] && exit 0
 cd "$XCODE_BUILD_DIR"
 
 # --- 4. Xcode compile/sign + optional device install ----------------------- #

@@ -564,7 +564,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <label>Branch</label>
       <input id="cloneBranch" type="text" value="main">
       <label>Platform</label>
-      <select id="clonePlatform"><option value="ios">iOS</option><option value="android">Android / Quest</option></select>
+      <select id="clonePlatform"><option value="ios">iOS</option><option value="android">Android / Quest</option><option value="windows">Windows (IL2CPP)</option></select>
       <button class="full" id="cloneGo">Clone &amp; onboard</button>
       <small class="hint">The service clones it in the background, detects the Unity version, and installs the build script. Big repos can take a while — you can leave or reload the page; progress shows on the project card. If an earlier attempt left a clone of the same repo under this name, it's reused.</small>
     </div>
@@ -576,7 +576,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <label>Project name</label>
       <input id="browseName" type="text" placeholder="My Game">
       <label>Platform</label>
-      <select id="browsePlatform"><option value="ios">iOS</option><option value="android">Android / Quest</option></select>
+      <select id="browsePlatform"><option value="ios">iOS</option><option value="android">Android / Quest</option><option value="windows">Windows (IL2CPP)</option></select>
       <button class="full" id="browseGo" disabled>Onboard this folder</button>
       <small class="hint">Folders marked ● are Unity projects.</small>
     </div>
@@ -1602,6 +1602,8 @@ function devInstallBlocker(d) {
 // themselves, so they get no Install / Distribute / Download of their own.
 const isDerivedRun = (b) => b.derived ?? ["install", "distribute"].includes(b.source);
 const isInstallable = (b) => b.has_artifact && !isDerivedRun(b);
+// Builds that go onto devices (Install); Windows builds are a download only.
+const canInstall = (b) => ["ios", "android"].includes(b.platform || "ios");
 const isAab = (b) => /\.aab$/i.test(b.artifact || "");
 function buildOptionText(b) {
   const bits = [b.version_label || "build", b.commit_short, b.created_iso, b.sim ? "Simulator" : ""].filter(Boolean);
@@ -2342,7 +2344,7 @@ function renderGroupPanel(g) {
   const pn = $("groupPanel");
   const st = JSON.parse(JSON.stringify(g.settings || {}));
   const members = PROJS.filter(p => p.group === g.id);
-  const PL = { ios: " (iOS)", android: " (Android / Quest)" };
+  const PL = { ios: " (iOS)", android: " (Android / Quest)", windows: " (Windows)" };
   pn.innerHTML = `
     <div class="proj-head"><b>⚙ ${esc(g.name)} — project settings</b><button class="sec" data-g="close" style="padding:6px 10px">✕</button></div>
     <label>Name</label><input type="text" data-g="name" value="${esc(g.name)}">
@@ -2473,7 +2475,8 @@ function renderTargetPanel(g, preset) {
           </select>
           <input type="text" data-b="branchTxt" placeholder="or type a branch" style="flex:1"></div></div>
       <div><label>Platform</label><select data-b="platform">
-        <option value="ios">iOS</option><option value="android">Android / Quest</option></select></div>
+        <option value="ios">iOS</option><option value="android">Android / Quest</option>
+        <option value="windows">Windows (IL2CPP)</option></select></div>
     </div>
     <div class="row">
       <div style="flex:2"><label>Start as a copy of</label>
@@ -2569,6 +2572,7 @@ function renderTargetPanel(g, preset) {
     const b = branch().toLowerCase();
     if (/ios|iphone|ipad/.test(b)) q("platform").value = "ios";
     else if (/android|quest|oculus|meta/.test(b)) q("platform").value = "android";
+    else if (/(^|[^a-z])(win(dows)?|pc|desktop|steam)([^a-z]|$)/.test(b)) q("platform").value = "windows";
   };
   q("base").onchange = () => {
     const bp = PROJS.find(p => p.id === q("base").value);
@@ -2699,7 +2703,10 @@ function scheduleOnboardPoll() {
 }
 
 const isAndroid = p => (p.platform || "ios") === "android";
-const PLATFORM_LABEL = { ios: "iOS", android: "Android / Quest" };
+const PLATFORM_LABEL = { ios: "iOS", android: "Android / Quest", windows: "Windows" };
+// Platforms whose builds install onto devices; the rest (Windows) are a download.
+const DEVICE_PLATFORMS = ["ios", "android"];
+const onDevices = p => DEVICE_PLATFORMS.includes(platOf(p));
 
 // What sets a target apart, at a glance: kind, defines (debug-only ones
 // highlighted), Addressables profile, CCD environment, triggers, folder.
@@ -2709,6 +2716,7 @@ function targetBadges(p) {
   else if (p.channel === "dev") out.push(`<span class="badge amber" title="Dev target">DEV</span>`);
   const dbg = new Set(debugDefsOf(p)), clash = releaseClash(p);
   if (clash.length) out.push(`<span class="badge bad" title="A release target can't build with debug-only defines">⚠ debug define in release</span>`);
+  if (p.host_block) out.push(`<span class="badge amber" title="${esc(p.host_block)}">⚠ not on this machine</span>`);
   for (const d of splitDefs(p.scripting_defines))
     out.push(`<span class="badge def${dbg.has(d) ? (p.channel === "release" ? " bad" : " amber") : ""}" title="${
       dbg.has(d) ? "Debug-only define (⚙ Project)" : "Scripting define"}">${esc(d)}</span>`);
@@ -2728,8 +2736,9 @@ function targetBadges(p) {
 function projectCard(p) {
   const el = document.createElement("div"); el.className = "card"; el.dataset.card = p.id;
   const needs = [];
-  // Android needs no Apple bits; signing falls back to the debug keystore.
-  if (!isAndroid(p)) {
+  // Only iOS needs the Apple bits (Android signs with the debug keystore by
+  // default; Windows needs no identity at all).
+  if (platOf(p) === "ios") {
     if (!p.development_team) needs.push("Team ID");
     if (!p.bundle_id) needs.push("Bundle ID");
   }
@@ -2742,8 +2751,8 @@ function projectCard(p) {
     <div class="proj-head">
       <button class="sec collapser proj-toggle" data-act="toggle" aria-expanded="false" title="Show / hide details">
         <span class="caret">▸</span> <span class="proj-name">${esc(p.name)}</span></button>
-      <button data-act="build" class="build-btn" ${needs.length || releaseClash(p).length ?"disabled":""}
-        ${releaseClash(p).length ? `title="Release target with debug-only defines: ${esc(releaseClash(p).join(", "))}"` : ""}>Build${needs.length?" (configure first)":""}</button>
+      <button data-act="build" class="build-btn" ${needs.length || releaseClash(p).length || p.host_block ?"disabled":""}
+        ${p.host_block ? `title="${esc(p.host_block)}"` : releaseClash(p).length ? `title="Release target with debug-only defines: ${esc(releaseClash(p).join(", "))}"` : ""}>Build${needs.length?" (configure first)":""}</button>
     </div>
     <div class="sum-badges">${platBadge} <span data-sumbadges="${p.id}">${summaryBadges(p)}</span></div>
     <div class="proj-body" style="display:none">
@@ -2753,10 +2762,11 @@ function projectCard(p) {
                    + (p.keystore_path ? " · release-signed" : " · debug-signed") : ""}</div>
     <div class="meta">${esc(p.local_path)}</div>
     ${needs.length ? `<div class="meta" style="color:#fbbf24">Needs: ${needs.join(", ")} — tap Edit</div>` : ""}
+    ${p.host_block ? `<div class="meta" style="color:#fbbf24">${esc(p.host_block)}</div>` : ""}
     <div data-chips="${p.id}" style="margin-top:6px">${chipsHtml(p)}</div>
     <div class="st" data-status="${p.id}">${statusHtml(p)}</div>
     <div class="btn-row">
-      <button class="sec" data-act="buildto" ${needs.length?"disabled":""} title="Build and install to devices you pick">Build to…</button>
+      ${onDevices(p) ? `<button class="sec" data-act="buildto" ${needs.length || p.host_block ?"disabled":""} title="Build and install to devices you pick">Build to…</button>` : ""}
       <button class="sec" data-act="edit">Edit</button>
       ${groupById(p.group) ? `<button class="sec" data-act="dup" title="A new target starting as a copy of this one (e.g. a release build next to this dev one)">Duplicate…</button>` : ""}
     </div>
@@ -2764,11 +2774,11 @@ function projectCard(p) {
       <button class="sec" data-act="buildsim" ${p.bundle_id ? "" : "disabled"}
         title="Build for the iOS Simulator (unsigned, no Team ID needed) without installing anywhere — launch plans and Install pick it up">Build for Simulator</button>
     </div>` : ""}
-    <div class="btn-row">
+    ${onDevices(p) ? `<div class="btn-row">
       <button class="sec" data-act="devlogs">Device logs (relaunch)</button>
       <button class="sec" data-act="lastlogs">Last run logs</button>
       <button class="sec" data-act="logzip" title="Download all log sources as a zip">⤓ Logs zip</button>
-    </div>
+    </div>` : ""}
     <div class="editArea" style="display:none"></div>
     </div>`;
   const body = el.querySelector(".proj-body"), tog = el.querySelector('[data-act="toggle"]');
@@ -2780,7 +2790,7 @@ function projectCard(p) {
   tog.onclick = () => setOpen(body.style.display === "none");
   setOpen((() => { try { return localStorage.getItem("ubs_open_" + p.id) === "1"; } catch(e) { return false; } })());
   el.querySelector('[data-act="build"]').onclick = (ev) => { ev.stopPropagation(); startBuild(p); };
-  el.querySelector('[data-act="buildto"]').onclick = async () => {
+  if (el.querySelector('[data-act="buildto"]')) el.querySelector('[data-act="buildto"]').onclick = async () => {
     const pick = await pickDevices(p, { title: "Build and install to…", go: "Build & install", launch: true });
     const ids = pick && (Array.isArray(pick) ? pick : pick.ids);
     if (ids && ids.length) startBuild(p, ids, Array.isArray(pick) ? null : pick);
@@ -2796,11 +2806,13 @@ function projectCard(p) {
     const ids = await pickDevices(p, { title: "Logs from which device?", go: "Show logs", multi: false });
     return ids && ids.length ? ids[0] : null;
   };
+  if (onDevices(p)) {
   el.querySelector('[data-act="devlogs"]').onclick = async () => { const d = await logDev(); if (d) streamDeviceLogs(p, d); };
   el.querySelector('[data-act="lastlogs"]').onclick = async () => { const d = await logDev(); if (d) streamLastRunLogs(p, d); };
   el.querySelector('[data-act="logzip"]').onclick = async () => {
     const d = await logDev(); if (d) location.href = `/device-logs-zip/${p.id}?device=${encodeURIComponent(d)}`;
   };
+  }
   return el;
 }
 
@@ -2831,17 +2843,18 @@ function toggleEdit(el, p) {
         <select data-f="platform">
           <option value="ios" ${plat==="ios"?"selected":""}>iOS</option>
           <option value="android" ${plat==="android"?"selected":""}>Android / Quest</option>
+          <option value="windows" ${plat==="windows"?"selected":""}>Windows (IL2CPP)</option>
         </select></div>
     </div>
-    <label>Scripting defines <small class="hint">(semicolon-separated, e.g. TK_IOS_DEV / TK_ANDROID_DEV / TK_QUEST_DEV — needed for CCD auth)</small></label>
-    <input type="text" data-f="scripting_defines" value="${esc(p.scripting_defines)}" placeholder="${plat==="android"?"TK_ANDROID_DEV":"TK_IOS_DEV"}">
+    <label>Scripting defines <small class="hint">(semicolon-separated, e.g. TK_IOS_DEV / TK_ANDROID_DEV / TK_QUEST_DEV / TK_WIN_DEV — needed for CCD auth)</small></label>
+    <input type="text" data-f="scripting_defines" value="${esc(p.scripting_defines)}" placeholder="${{android:"TK_ANDROID_DEV", windows:"TK_WIN_DEV"}[plat] || "TK_IOS_DEV"}">
     <div class="meta" data-defnote></div>
     <div class="row">
       <div><label>Addressables profile</label><input type="text" data-f="addressables_profile" value="${esc(p.addressables_profile)}" placeholder="Development"></div>
       <div><label>CCD environment</label><input type="text" data-f="ccd_environment" value="${esc(p.ccd_environment)}" placeholder="production"></div>
     </div>
     <label>Remote build path <small class="hint">(where Addressables writes bundles, e.g. ServerData/iOS — targets sharing a folder should each have their own)</small></label>
-    <input type="text" data-f="remote_build_path" value="${esc(p.remote_build_path)}" placeholder="${plat==="android"?"ServerData/Android":"ServerData/iOS"}">
+    <input type="text" data-f="remote_build_path" value="${esc(p.remote_build_path)}" placeholder="${{android:"ServerData/Android", windows:"ServerData/StandaloneWindows64"}[plat] || "ServerData/iOS"}">
 
     <div class="ed-sec">Branch &amp; triggers</div>
     <label>Branch <small class="hint">(pushed platform deltas must live on this branch)</small></label>
@@ -2853,14 +2866,14 @@ function toggleEdit(el, p) {
     <input type="text" data-f="merge_from" value="${esc(p.merge_from)}" placeholder="main">
     <div class="toggle"><input type="checkbox" data-f="push_merge" ${p.push_merge!==false?"checked":""}><label>Push the merged branch back to origin <small class="hint">(off: the merge is only used for this build, origin is never written to)</small></label></div>
     <div class="toggle"><input type="checkbox" data-f="auto_build" ${p.auto_build!==false?"checked":""}><label>Build on git push <small class="hint">(off: manual builds only)</small></label></div>
-    <div class="toggle"><input type="checkbox" data-f="webhook_deploys" ${p.webhook_deploys?"checked":""}><label>…and install to the default devices after a git-push build</label></div>
+    <div class="toggle" data-only="ios android"><input type="checkbox" data-f="webhook_deploys" ${p.webhook_deploys?"checked":""}><label>…and install to the default devices after a git-push build</label></div>
     <div class="toggle" data-only="ios"><input type="checkbox" data-f="auto_distribute" ${p.auto_distribute?"checked":""}><label>…and upload successful git-push builds to TestFlight</label></div>
 
     <div class="ed-sec">App identity &amp; signing</div>
     <div data-only="ios">
       <label>Apple Team ID</label><input type="text" data-f="development_team" value="${esc(p.development_team)}">
     </div>
-    <label><span data-only="ios">Bundle ID</span><span data-only="android">Package name <small class="hint">(applicationId, e.g. com.terro.game — used to launch &amp; read logs)</small></span>
+    <label><span data-only="ios">Bundle ID</span><span data-only="android">Package name <small class="hint">(applicationId, e.g. com.terro.game — used to launch &amp; read logs)</small></span><span data-only="windows">App id <small class="hint">(optional on Windows; the zip is named after the exe)</small></span>
       <small class="hint">(targets with the same one share a build-number counter)</small></label>
     <input type="text" data-f="bundle_id" value="${esc(p.bundle_id)}">
     <div data-only="android">
@@ -2884,6 +2897,13 @@ function toggleEdit(el, p) {
       <div class="toggle"><input type="checkbox" data-f="uninstall_on_conflict" ${p.uninstall_on_conflict?"checked":""}><label>Uninstall &amp; reinstall if the device's copy still blocks the install (newer version / different key) — <b>wipes the app's data on the device</b></label></div>
     </div>
 
+    <div data-only="windows">
+      <div class="ed-sec">Output</div>
+      <div class="meta">A Windows build is a 64-bit IL2CPP player, zipped (⤓ on the build) — there are no devices to
+        install it on. It builds only on a Windows build machine with Visual Studio's C++ tools
+        (“Desktop development with C++”).</div>
+    </div>
+    <div data-only="ios android">
     <div class="ed-sec">Devices &amp; launch</div>
     <label>Device kinds <small class="hint">(what this target may install onto — e.g. only Quest, so it never lands on a phone)</small></label>
     <div class="kinds" data-kinds></div>
@@ -2896,6 +2916,7 @@ function toggleEdit(el, p) {
       <div data-lp-targets></div>
     </div>
     <div class="toggle"><input type="checkbox" data-f="record_deploys" ${p.record_deploys?"checked":""}><label>Record device screens after a deploy <small class="hint">(the run that follows a build / Install: iOS Simulators and Android; not physical iPhones)</small></label></div>
+    </div>
 
     <div class="ed-sec">Content / CCD</div>
     <div class="row">
@@ -2921,7 +2942,8 @@ function toggleEdit(el, p) {
   area.querySelector('[data-s="suggest"]').onclick = () => {
     const plat = area.querySelector('[data-f="platform"]').value;
     const kinds = (p.target_kinds || []);
-    const platName = plat === "ios" ? "ios" : (kinds.length === 1 && kinds[0] === "quest" ? "quest" : "android");
+    const platName = plat === "ios" ? "ios" : plat === "windows" ? "win"
+      : (kinds.length === 1 && kinds[0] === "quest" ? "quest" : "android");
     const br = area.querySelector('[data-f="branch"]').value || p.branch;
     const ch = area.querySelector('[data-f="channel"]').value;
     const parts = [pg ? pg.name : p.name.split("_")[0]];
@@ -2954,7 +2976,7 @@ function toggleEdit(el, p) {
   // forth never loses e.g. the Team ID.
   const platSel = area.querySelector('[data-f="platform"]');
   const applyPlat = () => area.querySelectorAll("[data-only]").forEach(n => {
-    n.style.display = n.dataset.only === platSel.value ? "" : "none";
+    n.style.display = n.dataset.only.split(" ").includes(platSel.value) ? "" : "none";
   });
   // ---- device targeting: kinds for the selected platform, then the known
   // devices of those kinds as default-target checkboxes.
@@ -3622,8 +3644,8 @@ function allBuildRow(b) {
   const actions = showActions ? `
     <div class="row" style="margin-top:8px;gap:6px">
       ${isBuild && b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>` : ""}
-      ${isBuild ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
-      ${!isBuild || b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
+      ${isBuild && canInstall(b) ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
+      ${!isBuild || b.platform === "android" || b.platform === "windows" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
     </div>` : "";
   const hasActs = showActions && isBuild;
   // Version + commit line (only when we have them). version_label is "1.4.2 (57)".
@@ -3798,8 +3820,8 @@ function renderBuildInfo(b, loading) {
   if (isBuild && b.has_artifact) acts.push(`<a href="${esc(b.artifact_url)}"><button>⤓ Download</button></a>`);
   if (ok) {
     if (isBuild) {
-      acts.push('<button class="sec" data-a="install">📲 Install</button>');
-      if (b.platform !== "android" && !b.sim) acts.push('<button class="sec" data-a="distribute">🚀 Distribute</button>');
+      if (canInstall(b)) acts.push('<button class="sec" data-a="install">📲 Install</button>');
+      if (b.platform !== "android" && b.platform !== "windows" && !b.sim) acts.push('<button class="sec" data-a="distribute">🚀 Distribute</button>');
     }
   }
   if (b.commit_sha && navigator.clipboard) acts.push('<button class="sec" data-a="copysha">📋 Copy commit</button>');
@@ -4188,8 +4210,8 @@ function historyRow(b, active) {
       <span>${isInstallable(b) ? "artifact ready" : ""}</span>
       <span>
         ${isInstallable(b) ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>
-          <button class="sec" data-a="install">📲 Install</button>
-          ${b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}` : ""}
+          ${canInstall(b) ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
+          ${b.platform === "android" || b.platform === "windows" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}` : ""}
         <button class="danger" data-a="del">✕</button>
       </span>
     </div>` : ""}`;

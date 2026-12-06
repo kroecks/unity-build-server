@@ -295,6 +295,39 @@ override). API: `GET /api/groups`,
 (`""` / `dev` / `release`), `auto_build`, `push_merge`;
 `GET /api/builds?group_id=`.
 
+## Windows targets (IL2CPP)
+
+A target's **Platform** can be **Windows (IL2CPP)**: a 64-bit Windows player
+built with IL2CPP (`BuildScript.PerformWindowsBuild` sets IL2CPP for
+Standalone every time), zipped as the build's artifact. Tap ⤓ on the build to
+download it. There are no devices to install it on, so Install, Build to…,
+deploys and device logs don't apply, and Distribute is TestFlight-only.
+
+- **Which machine builds it.** Unity builds Windows IL2CPP players only on
+  Windows: IL2CPP compiles the generated C++ with Microsoft's MSVC. A Mac
+  keeps Windows targets but won't build them: their card says so, Build is
+  off, and git pushes skip them. The same rule keeps iOS targets off a
+  Windows machine (no Xcode). `GET /api/host/info` lists what a machine can
+  build, and every target in `GET /api/projects` carries `host_block` (why
+  this machine can't build it, or "").
+- **A Windows build machine needs** Unity Hub with the editor version plus
+  "Windows Build Support (IL2CPP)" (`windows-il2cpp`; installed on demand
+  like the other modules), and Visual Studio 2022 or its Build Tools with
+  **Desktop development with C++** (MSVC and a Windows SDK). The build
+  checks both before Unity starts.
+- **The zip** is `<exe name>-<build number>-win64.zip`, with the player in a
+  folder of the same name. IL2CPP's `*_BurstDebugInformation_DoNotShip` and
+  `*_BackUpThisFolder_ButDontShipItWithYourGame` folders stay out of the zip
+  but are kept in the build's output folder (crash symbols, generated C++).
+- **Scripting defines** go to the Standalone group (`TK_WIN_DEV`, …): the
+  CIBuild template's `SetScriptingDefines` maps `UBS_PLATFORM=windows` to
+  `NamedBuildTarget.Standalone`, and the release guard reads the
+  `Standalone` entry of ProjectSettings. Windows has no separate build
+  number; the exe's version is `bundleVersion`.
+- The service itself doesn't run on Windows yet (that's the next step), so
+  for now a Windows target is set up on the Mac and built once a Windows
+  build machine runs the server.
+
 ## Simulators and emulators
 
 The server can create **iOS Simulators** and **Android Emulators**, boot them

@@ -61,6 +61,9 @@ def install(ver: str, mods) -> None:
                 (pe / "AndroidPlayer" / sub).mkdir(parents=True, exist_ok=True)
         elif m == "ios":
             (pe / "iOSSupport").mkdir(parents=True, exist_ok=True)
+        elif m == "windows-il2cpp":
+            (pe / "WindowsStandaloneSupport/Variations/win64_player_nondevelopment_il2cpp").mkdir(
+                parents=True, exist_ok=True)
 
 
 def cli(argv) -> int:
@@ -111,6 +114,18 @@ def editor(argv) -> int:
         if p.suffix in (".apk", ".aab"):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"\0" * 5000)
+        elif arg("-buildTarget") == "Win64":
+            # A Windows IL2CPP player folder, as Unity lays it out.
+            game = os.environ.get("FAKE_UNITY_PRODUCT", "My Game")
+            p.mkdir(parents=True, exist_ok=True)
+            (p / f"{game}.exe").write_bytes(b"MZ" + b"\0" * 100)
+            (p / "UnityCrashHandler64.exe").write_bytes(b"MZ")
+            (p / "GameAssembly.dll").write_bytes(b"\0" * 100)
+            for sub, f in ((f"{game}_Data", "globalgamemanagers"), (f"{game}_Data/il2cpp_data", "x.dat"),
+                           (f"{game}_BurstDebugInformation_DoNotShip", "burst.pdb"),
+                           (f"{game}_BackUpThisFolder_ButDontShipItWithYourGame", "il2cppOutput.cpp")):
+                (p / sub).mkdir(parents=True, exist_ok=True)
+                (p / sub / f).write_text("x")
         else:
             p.mkdir(parents=True, exist_ok=True)
             (p / "Unity-iPhone.xcodeproj").mkdir(exist_ok=True)

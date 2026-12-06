@@ -7,9 +7,10 @@ The build, from git to player: `build.py build`.
   2   editor version + build-support module          (editor.ensure_editor)
   2b  the target's pre-build steps
   2c  release guard: no debug-only defines
-  3   Unity batchmode player build -> APK/AAB (Android) / Xcode project (iOS)
-      + build-info.json
+  3   Unity batchmode player build -> APK/AAB (Android) / Xcode project (iOS) /
+      Windows IL2CPP player, + build-info.json
   4a  Android: find the artifact, install to the target devices
+  4w  Windows: zip the player (the artifact); no devices
 
 iOS stops after step 3 with status 0: build.sh carries on with the Xcode
 stage (compile, sign, archive, install), which stays in bash for now.
@@ -26,6 +27,7 @@ import math
 import os
 import re
 import shutil
+import zipfile
 from pathlib import Path
 from typing import Optional
 
@@ -34,7 +36,7 @@ from .common import env, err, log, output_dir
 from .procs import IS_WINDOWS, Exit, call
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
-BUILD_TARGETS = {"ios": "iOS", "android": "Android"}
+BUILD_TARGETS = {"ios": "iOS", "android": "Android", "windows": "Win64"}
 
 
 class Ctx:
@@ -50,6 +52,7 @@ class Ctx:
             raise Exit(1)
         self.build_target = env("UBS_BUILD_TARGET", BUILD_TARGETS[self.platform])
         self.android_out = self.output_dir / "android"
+        self.windows_out = self.output_dir / "windows"
         self.commit_short = ""
         self.unity_exec = ""
 
@@ -130,7 +133,8 @@ def debug_defines_found(settings_asset: Path, platform: str) -> list:
     forbidden = _split_defines(env("UBS_FORBIDDEN_DEFINES"))
     found = _split_defines(env("UBS_SCRIPTING_DEFINES"))
     # scriptingDefineSymbols keys: build target group names (newer Unity) or numbers.
-    keys = {"android": {"Android", "7"}, "ios": {"iPhone", "iOS", "4"}}.get(platform, set())
+    keys = {"android": {"Android", "7"}, "ios": {"iPhone", "iOS", "4"},
+            "windows": {"Standalone", "1"}}.get(platform, set())
     try:
         lines = settings_asset.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -202,6 +206,12 @@ def player_build(ctx: Ctx) -> Path:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", env("UBS_BUNDLE_ID", "app"))
         player_out = ctx.android_out / f"{name}-{env('UBS_BUILD_NUMBER', 'local')}.{ext}"
         unity_log = ctx.output_dir / "android.unity-build.log"
+    elif ctx.platform == "windows":
+        # BuildScript names the exe after the game's product name.
+        shutil.rmtree(ctx.windows_out, ignore_errors=True)
+        player_out = ctx.windows_out / "player"
+        player_out.mkdir(parents=True, exist_ok=True)
+        unity_log = ctx.output_dir / "windows.unity-build.log"
     else:
         shutil.rmtree(ctx.xcode_dir, ignore_errors=True)
         player_out = ctx.xcode_dir
@@ -279,10 +289,64 @@ def android_artifact_and_deploy(ctx: Ctx, player_out: Path) -> None:
     log("DONE")
 
 
+# --- 4w: Windows ----------------------------------------------------------- #
+
+# Folders IL2CPP writes next to the player that must not ship: Burst's debug
+# info and IL2CPP's generated C++ / symbols (keep them for crash reports).
+NOT_SHIPPED = ("_BurstDebugInformation_DoNotShip", "_BackUpThisFolder_ButDontShipItWithYourGame")
+
+
+def windows_host_check(ctx: Ctx) -> None:
+    """Fail up front, before the git sync, on a machine that can't build it."""
+    if ctx.platform != "windows" or editor.IS_WINDOWS:
+        return
+    log("ERROR: this target builds a Windows IL2CPP player, and this build machine isn't Windows.")
+    err("  Unity builds Windows IL2CPP players only on Windows (they need Microsoft's C++")
+    err("  compiler). Build this target on a Windows build machine.")
+    raise Exit(1)
+
+
+def windows_toolchain(ctx: Ctx) -> None:
+    if ctx.platform != "windows":
+        return
+    problem = editor.msvc_problem()
+    if problem:
+        log(f"ERROR: {problem} — IL2CPP needs it to compile the player.")
+        err("  Install Visual Studio 2022 (Community is fine) or its Build Tools with the")
+        err("  \"Desktop development with C++\" workload (MSVC + a Windows SDK), then rebuild.")
+        raise Exit(1)
+
+
+def windows_zip(ctx: Ctx, player_dir: Path) -> None:
+    """Zip the player (into a folder named after the game) as the build's
+    artifact, leaving out IL2CPP's do-not-ship folders."""
+    exes = sorted(p for p in player_dir.glob("*.exe") if p.name.lower() != "unitycrashhandler64.exe")
+    if not exes:
+        log(f"ERROR: Unity reported success but no .exe is in {player_dir}")
+        raise Exit(1)
+    stem = exes[0].stem
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", stem) or "game"
+    zip_path = ctx.windows_out / f"{name}-{env('UBS_BUILD_NUMBER', 'local')}-win64.zip"
+    left_out = []
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for top in sorted(player_dir.iterdir()):
+            if top.is_dir() and top.name.endswith(NOT_SHIPPED):
+                left_out.append(top.name)
+                continue
+            files = [top] if top.is_file() else sorted(f for f in top.rglob("*") if f.is_file())
+            for f in files:
+                z.write(f, f"{name}/{f.relative_to(player_dir).as_posix()}")
+    log(f"Artifact: {zip_path} ({_du_h(zip_path)}) — {exes[0].name}")
+    if left_out:
+        err(f"  Not in the zip (keep them for crash symbols / debugging): {', '.join(left_out)}")
+    log("DONE")
+
+
 # --- The whole thing --------------------------------------------------------- #
 
 def build() -> int:
     ctx = Ctx()
+    windows_host_check(ctx)
     gitsync.no_prompts()
     ctx.output_dir.mkdir(parents=True, exist_ok=True)
     gitsync.sync(ctx.project_dir, ctx.branch)
@@ -292,10 +356,13 @@ def build() -> int:
     version = editor.target_version(ctx.project_dir)
     log(f"Project targets Unity {version}")
     ctx.unity_exec = editor.ensure_editor(version, ctx.platform, ctx.build_target)
+    windows_toolchain(ctx)
     pre_build_steps(ctx)
     release_guard(ctx)
     player_out = player_build(ctx)
     write_build_info(ctx)
     if ctx.platform == "android":
         android_artifact_and_deploy(ctx, player_out)
+    elif ctx.platform == "windows":
+        windows_zip(ctx, player_out)
     return 0

@@ -99,6 +99,56 @@ public static class BuildScript
         }
     }
 
+    /// <summary>
+    /// Windows 64-bit player, IL2CPP. Unity builds this only on a Windows
+    /// editor (IL2CPP compiles the generated C++ with Visual Studio's MSVC).
+    /// -customBuildPath is the player FOLDER; the exe is named after the
+    /// game's product name. The build server zips the folder afterwards,
+    /// leaving out IL2CPP's *_DoNotShip / *_ButDontShipItWithYourGame folders.
+    /// The scripting backend is set to IL2CPP for Standalone every time, so a
+    /// project left on Mono can't slip out as a Mono build.
+    /// </summary>
+    public static void PerformWindowsBuild()
+    {
+        try
+        {
+            string dir = GetArg("-customBuildPath") ?? "windows-out";
+            Directory.CreateDirectory(dir);
+            string exe = Path.Combine(dir, SafeFileName(PlayerSettings.productName) + ".exe");
+
+            PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.IL2CPP);
+            Debug.Log($"[BuildScript] Windows build → {exe}, version {PlayerSettings.bundleVersion}, "
+                + $"backend {PlayerSettings.GetScriptingBackend(NamedBuildTarget.Standalone)}");
+
+            var opts = new BuildPlayerOptions {
+                scenes = EnabledScenes(), locationPathName = exe,
+                target = BuildTarget.StandaloneWindows64, targetGroup = BuildTargetGroup.Standalone,
+                options = BuildOptions.None,
+            };
+            var report = BuildPipeline.BuildPlayer(opts);
+            if (report.summary.result != BuildResult.Succeeded)
+            {
+                Debug.LogError($"[BuildScript] Windows build {report.summary.result} "
+                    + $"({report.summary.totalErrors} error(s)).");
+                EditorApplication.Exit(1);
+                return;
+            }
+            Debug.Log($"Build succeeded: {report.summary.totalSize} bytes at {exe}");
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"[BuildScript] PerformWindowsBuild FAILED: {e}");
+            EditorApplication.Exit(1);
+        }
+    }
+
+    private static string SafeFileName(string name)
+    {
+        var bad = Path.GetInvalidFileNameChars();
+        var s = new string((name ?? "").Select(c => bad.Contains(c) ? '_' : c).ToArray()).Trim(' ', '.');
+        return s.Length > 0 ? s : "Game";
+    }
+
     private static void ConfigureAndroidSigning(bool aab)
     {
         var ks = Env("UBS_KEYSTORE_PATH");

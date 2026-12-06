@@ -223,6 +223,46 @@ class Pipeline(unittest.TestCase):
         self.assertTrue((self.out / "xcode.unity-build.log").is_file())
         self.assertNotIn(">>> DONE", self.output)          # build.sh's Xcode stage continues
 
+    def test_windows_player_is_zipped_without_the_do_not_ship_folders(self):
+        env = self.env(UBS_TEST_HOST_OS="win32", FAKE_UNITY_LAYOUT="windows", UBS_PLATFORM="windows",
+                       UBS_BUILD_METHOD="BuildScript.PerformWindowsBuild", UBS_BRANCH="main")
+        subprocess.run([sys.executable, str(FAKE_UNITY), "install", VER, "-m", "windows-il2cpp"],
+                       env=env, check=True, capture_output=True)
+        p = subprocess.run([sys.executable, "-I", str(BUILD_PY), "build"], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        out = p.stdout.decode()
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("Win64 build support present", out)
+        z = self.out / "windows" / "My_Game-42-win64.zip"
+        self.assertTrue(z.is_file(), out)
+        import zipfile
+        names = sorted(zipfile.ZipFile(z).namelist())
+        self.assertIn("My_Game/My Game.exe", names)
+        self.assertIn("My_Game/My Game_Data/il2cpp_data/x.dat", names)
+        self.assertIn("My_Game/UnityCrashHandler64.exe", names)
+        self.assertFalse([n for n in names if "DoNotShip" in n or "DontShip" in n], names)
+        self.assertIn("Not in the zip (keep them for crash symbols / debugging)", out)
+        self.assertTrue(out.rstrip().endswith(">>> DONE\x1b[0m"))
+        self.assertTrue((self.out / "build-info.json").is_file())
+
+    def test_windows_module_missing(self):
+        env = self.env(UBS_TEST_HOST_OS="win32", FAKE_UNITY_LAYOUT="windows", UBS_PLATFORM="windows",
+                       UBS_BRANCH="main", FAKE_UNITY_NO_MODULES="1")
+        subprocess.run([sys.executable, str(FAKE_UNITY), "install", VER, "-m"],
+                       env=env, check=True, capture_output=True)
+        p = subprocess.run([sys.executable, "-I", str(BUILD_PY), "build"], env=env,
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("Windows Build Support (IL2CPP) is still not installed", p.stdout + p.stderr)
+
+    def test_windows_refused_on_a_mac_before_touching_git(self):
+        head = git(self.proj, "rev-parse", "HEAD")
+        self.assertEqual(self.build(UBS_PLATFORM="windows", UBS_BRANCH="quest"), 1)
+        self.assertIn("isn't Windows", self.output)
+        self.assertNotIn("Syncing", self.output)
+        self.assertEqual(git(self.proj, "rev-parse", "HEAD"), head)
+        self.assertTrue((self.proj / "junk.txt").exists())
+
     def test_windows_editor_layout(self):
         """The Hub layout of a Windows machine: <ver>/Editor/Unity.exe and
         <ver>/Editor/Data/PlaybackEngines."""
@@ -263,6 +303,8 @@ class Helpers(unittest.TestCase):
             os.environ["UBS_SCRIPTING_DEFINES"] = "CHEATS"
             self.assertEqual(pipeline.debug_defines_found(f, "android"), ["CHEATS", "DEBUG_MENU"])
             self.assertEqual(pipeline.debug_defines_found(f, "ios"), ["BAR", "CHEATS"])
+            f.write_text(SETTINGS.replace("    iPhone: BAR\n", "    iPhone: BAR\n    Standalone: DEBUG_MENU\n"))
+            self.assertEqual(pipeline.debug_defines_found(f, "windows"), ["CHEATS", "DEBUG_MENU"])
         finally:
             os.environ.clear()
             os.environ.update(old)

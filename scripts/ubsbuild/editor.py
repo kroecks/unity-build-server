@@ -94,6 +94,8 @@ def modules_for(platform: str) -> List[str]:
         return env("UBS_UNITY_MODULES").split()
     if platform == "android":
         return ["android", "android-sdk-ndk-tools", "android-open-jdk"]
+    if platform == "windows":
+        return ["windows-il2cpp"]
     return ["ios"]
 
 
@@ -146,11 +148,42 @@ def module_missing(root: str, platform: str) -> str:
             ap = os.path.join(pe, "AndroidPlayer")
             if all(os.path.isdir(os.path.join(ap, x)) for x in ("", "SDK", "NDK", "OpenJDK")):
                 return ""
+        elif platform == "windows":
+            # Windows Build Support ships with a Windows editor; IL2CPP is the
+            # extra module, seen as its player variations.
+            if _has_il2cpp_variation(os.path.join(pe, "WindowsStandaloneSupport", "Variations")):
+                return ""
         elif os.path.isdir(os.path.join(pe, "iOSSupport")):
             return ""
     if platform == "android":
         return "Android Build Support (+ Android SDK & NDK Tools + OpenJDK)"
+    if platform == "windows":
+        return "Windows Build Support (IL2CPP)"
     return "iOS Build Support"
+
+
+def _has_il2cpp_variation(variations: str) -> bool:
+    try:
+        return any("il2cpp" in name.lower() for name in os.listdir(variations))
+    except OSError:
+        return False
+
+
+def msvc_problem() -> str:
+    """IL2CPP on Windows compiles the generated C++ with Visual Studio's C++
+    tools. "" when they're installed (or this isn't really Windows); else
+    what's missing, so the build fails up front instead of deep in IL2CPP."""
+    if os.name != "nt":
+        return ""
+    pf86 = env("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    vswhere = os.path.join(pf86, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    if not os.path.isfile(vswhere):
+        return "Visual Studio (or its Build Tools) isn't installed"
+    rc, out = capture([vswhere, "-latest", "-products", "*", "-requires",
+                       "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"])
+    if rc != 0 or not out.strip():
+        return "Visual Studio is installed without the C++ build tools (\"Desktop development with C++\")"
+    return ""
 
 
 def ensure_editor(version: str, platform: str, build_target: str) -> str:

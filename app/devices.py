@@ -49,6 +49,7 @@ from .hostos import proc as hproc, Sig
 PLATFORM_KINDS = {
     "ios": ["iphone", "ipad", "ios-sim"],
     "android": ["quest", "android", "android-emu"],
+    "windows": [],            # desktop build: a zip to download, no devices
 }
 KIND_LABEL = {"quest": "Quest", "android": "Android", "iphone": "iPhone", "ipad": "iPad",
               "ios-sim": "iOS Simulator", "android-emu": "Android Emulator"}

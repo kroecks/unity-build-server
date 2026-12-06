@@ -159,7 +159,13 @@ PLATFORMS = {
     # platform -> (Unity -buildTarget, BuildScript entry point)
     "ios": ("iOS", "BuildScript.PerformiOSBuild"),
     "android": ("Android", "BuildScript.PerformAndroidBuild"),
+    # Windows IL2CPP player, zipped. Unity builds it only on Windows (it needs
+    # Microsoft's C++ compiler), so a Mac keeps such targets but won't build them.
+    "windows": ("Win64", "BuildScript.PerformWindowsBuild"),
 }
+PLATFORM_LABELS = {"ios": "iOS", "android": "Android / Quest", "windows": "Windows"}
+# Platforms whose builds install onto devices (the rest are downloads).
+DEVICE_PLATFORMS = ("ios", "android")
 
 
 def _keystore_passwords(keystore_path: str) -> tuple[str, str]:
@@ -1225,6 +1231,8 @@ _ARTIFACT_PATTERNS = {
     "android": ("android/*.apk", "android/*.aab"),
     # build.sh copies the Simulator .app here (DerivedData is deleted after).
     "ios-sim": ("simulator/*.app",),
+    # build.py zips the player (without IL2CPP's do-not-ship folders).
+    "windows": ("windows/*.zip",),
 }
 
 
@@ -1425,6 +1433,21 @@ def release_block(proj: Project) -> str:
     return ""
 
 
+def host_block(proj: Project) -> str:
+    """Why THIS machine can't build the target ("" = it can): Unity builds an
+    IL2CPP player only on its own OS, and iOS needs Xcode (app/hostos)."""
+    plat = proj.platform or "ios"
+    info = hostos.host_info()
+    if plat in info["build_platforms"]:
+        return ""
+    here = {"macos": "a Mac", "windows": "a Windows PC", "linux": "a Linux machine"}.get(info["os"], info["os"])
+    why = {"windows": "Unity builds Windows IL2CPP players only on Windows (they need Microsoft's C++ compiler)",
+           "ios": "iOS builds need Xcode, which only runs on a Mac"}.get(
+        plat, f"this machine can't build {PLATFORM_LABELS.get(plat, plat)}")
+    return (f"{proj.name} builds for {PLATFORM_LABELS.get(plat, plat)} and this build machine is {here}: "
+            f"{why}. Build it on a machine that can.")
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     try:
@@ -1467,6 +1490,8 @@ def enqueue(project: Project, source: str, deploy: bool, coalesce: bool = False,
         for q in QUEUE:
             if q.project_id == project.id:
                 return None   # already a pending build for this project
+    if (project.platform or "ios") not in DEVICE_PLATFORMS:
+        deploy, devices = False, []      # a download, not an install
     if sim is None:      # from the targets: all simulators -> a Simulator build
         sim = sim_build_for(project, list(devices or []) or default_device_ids(project)) \
             if deploy and source not in ("install", "distribute") else False
@@ -1685,7 +1710,7 @@ def _is_installable(b: Build, platform: str, sim: Optional[bool] = None) -> bool
     """sim (iOS): True = must be a Simulator build, False = a device build,
     None = either."""
     return (b.state == "success" and _is_real_build(b) and bool(b.artifact)
-            and Path(b.artifact).exists()
+            and platform in DEVICE_PLATFORMS and Path(b.artifact).exists()
             and not (platform == "android" and b.artifact.endswith(".aab"))
             and (sim is None or platform != "ios" or bool(b.sim) == sim))
 
@@ -2399,6 +2424,7 @@ async def api_projects():
     for p in projs:
         d = p.public()
         d["shares_folder_with"] = [o.name for o in projs if o.id != p.id and _same_dir(o.local_path, p.local_path)]
+        d["host_block"] = host_block(p)
         if not p.ready:
             d["onboard_running"] = p.id in ONBOARD_TASKS
             d["onboard_progress"] = onboarding.read_progress(_onboard_log(p.id))
@@ -2759,8 +2785,8 @@ async def api_group_add_branch(group_id: str, request: Request, x_build_token: s
         raise HTTPException(status_code=400, detail="share_with must be a ready project of this group")
     if (sp.platform or "ios") != platform:
         raise HTTPException(status_code=400, detail=(
-            f"{sp.name} builds for {'iOS' if sp.platform == 'ios' else 'Android'}; sharing its folder with a "
-            f"{'iOS' if platform == 'ios' else 'Android'} branch re-imports the whole Library on every switch. "
+            f"{sp.name} builds for {PLATFORM_LABELS.get(sp.platform or 'ios')}; sharing its folder with a "
+            f"{PLATFORM_LABELS.get(platform)} branch re-imports the whole Library on every switch. "
             "Give it its own clone instead."))
     if folder_busy(sp):
         raise HTTPException(status_code=409, detail=f"{sp.name} is building — try again when it's done")
@@ -3458,7 +3484,7 @@ async def trigger_build(project_id: str, request: Request, x_build_token: str = 
     if not proj:
         raise HTTPException(status_code=404, detail="no such project")
     _require_ready(proj)
-    why = release_block(proj)
+    why = host_block(proj) or release_block(proj)
     if why:
         raise HTTPException(status_code=400, detail=why)
     do_deploy = True if deploy is None else deploy
@@ -3572,7 +3598,7 @@ def _webhook_for_project(proj: Project, branch: str) -> dict:
         return {"project": proj.name, "skipped": True,
                 "reason": f"push to '{branch}', this project builds on "
                           + ("/".join(sorted(triggers)))}
-    why = release_block(proj)
+    why = host_block(proj) or release_block(proj)
     if why:
         return {"project": proj.name, "skipped": True, "reason": why}
     # Coalesce rapid pushes: don't stack redundant builds for the same project.
@@ -4716,6 +4742,9 @@ async def install_artifact(project_id: str, build_id: str, request: Request,
         raise HTTPException(status_code=404, detail="no such project/build/artifact")
     _reject_derived(b, "installed")
     _require_ready(proj)
+    if (b.platform or proj.platform or "ios") not in DEVICE_PLATFORMS:
+        raise HTTPException(status_code=400, detail=f"{PLATFORM_LABELS.get(b.platform, b.platform)} builds "
+                            "don't install onto devices — download the zip (⤓) instead.")
     body = await _json_body(request)
     devs = validate_device_ids(proj, body.get("devices"))
     if not devs and not default_device_ids(proj):
@@ -4740,6 +4769,9 @@ async def distribute_build(project_id: str, build_id: str, x_build_token: str = 
     if not proj or not b:
         raise HTTPException(status_code=404, detail="no such project/build")
     _reject_derived(b, "distributed")
+    if (b.platform or proj.platform) == "windows":
+        raise HTTPException(status_code=400, detail="Distribute is TestFlight-only for now. "
+                            "For Windows, download the zip and upload it to your store (e.g. Steam).")
     if (b.platform or proj.platform) == "android":
         raise HTTPException(status_code=400, detail="Distribute is TestFlight-only for now. "
                             "For Android, download the APK/AAB and sideload it, upload it to "

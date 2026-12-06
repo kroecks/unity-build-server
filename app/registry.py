@@ -50,7 +50,7 @@ class Project:
     # "android" (also Quest — an Android APK with Meta's runtime). One project
     # per platform: an android project is a separate record on the same repo,
     # building the `android` branch with merge_from: main.
-    platform: str = "ios"               # "ios" | "android"
+    platform: str = "ios"               # "ios" | "android" | "windows" (a zip, no devices)
     # Apple bits — the only things a human provides, once, via the form:
     development_team: str = ""          # 10-char Apple Team ID (iOS only)
     bundle_id: str = ""                 # iOS bundle id / Android package name
