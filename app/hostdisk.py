@@ -27,6 +27,7 @@ import os
 import plistlib
 import re
 import shutil
+import tempfile
 import subprocess
 import threading
 import time
@@ -128,6 +129,12 @@ def _mtime(p: Path) -> float:
         return 0.0
 
 
+def _alloc(st: os.stat_result) -> int:
+    """Bytes allocated on disk; Windows has no st_blocks, so its file size."""
+    blocks = getattr(st, "st_blocks", None)
+    return blocks * 512 if blocks is not None else st.st_size
+
+
 def _walk_bytes(path: Path) -> int:
     """Allocated bytes of a tree, without following symlinks or leaving the volume."""
     total = 0
@@ -136,7 +143,7 @@ def _walk_bytes(path: Path) -> int:
     except OSError:
         return 0
     if not os.path.isdir(path):
-        return st.st_blocks * 512
+        return _alloc(st)
     dev = st.st_dev
     for root, dirs, files in os.walk(path, followlinks=False):
         keep = []
@@ -149,7 +156,7 @@ def _walk_bytes(path: Path) -> int:
         dirs[:] = keep
         for f in files:
             try:
-                total += os.lstat(os.path.join(root, f)).st_blocks * 512
+                total += _alloc(os.lstat(os.path.join(root, f)))
             except OSError:
                 pass
     return total
@@ -160,7 +167,7 @@ def du_bytes(path: Path) -> Optional[int]:
     ~400k files) and counts APFS allocation the way Finder does."""
     if not os.path.lexists(path):
         return None
-    if shutil.which("du"):
+    if os.name != "nt" and shutil.which("du"):
         rc, out, _ = _run(["du", "-skx", str(path)], timeout=1200)
         lines = out.strip().splitlines()
         # du exits 1 on unreadable subfolders but still prints the total.
@@ -177,10 +184,10 @@ def _volume(path: Path) -> dict:
     while not p.exists() and p != p.parent:
         p = p.parent
     try:
-        st = os.statvfs(p)
+        u = shutil.disk_usage(p)          # os.statvfs isn't on Windows
     except OSError:
         return {}
-    total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+    total, free = u.total, u.free
     return {"path": str(p), "dev": _dev(p), "total": total, "free": free, "used": total - free}
 
 
@@ -586,7 +593,7 @@ def _discover_caches(items: list) -> None:
                             "Deletes every simulator device and its data; Xcode recreates "
                             "the defaults when needed.", needs_idle=True)
         items.append(it)
-    tmp = Path(os.environ.get("TMPDIR") or "/tmp")
+    tmp = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
     if tmp.is_dir():
         items.append(_item("info:tmp", "caches", "cache", "Temporary files ($TMPDIR)", tmp,
                            status="info", detail="Cleared by macOS on restart. Not touched "

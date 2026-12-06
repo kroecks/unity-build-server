@@ -68,7 +68,7 @@ from typing import Callable, Optional
 
 from . import devices as devmod
 from . import logtimeline
-from .hostos import proc as hproc, Sig
+from .hostos import proc as hproc, Sig, build_command
 from .devices import VIRTUAL_KINDS
 
 TIMEOUT_MAX_MIN = 12 * 60
@@ -866,13 +866,13 @@ class LaunchRuns:
                 exit_path.unlink(missing_ok=True)
                 try:
                     with open(dlog, "ab") as lf:
-                        proc = subprocess.Popen(
+                        proc = hproc.popen_detached(
                             [sys.executable, "-I", self.ctx.runner, f"{rid}-{idx}", str(dlog),
                              str(self.run_dir(rid) / f"dev{idx:02d}.phases.jsonl"), str(exit_path),
-                             "--", "/bin/bash", self._script(run)],
+                             "--", *build_command(self._script(run))],
                             stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
                             env=self._env(run, e, transport, plan_file),
-                            close_fds=True, **hproc.group_kwargs())
+                            close_fds=True)
                 except Exception as ex:
                     _append(dlog, f"\n=== could not start the deploy: {ex!r} ===\n")
                     self._end_entry(run, e, "failed", f"could not start deploy: {ex!r}"[:200])

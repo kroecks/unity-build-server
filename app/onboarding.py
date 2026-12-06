@@ -117,6 +117,7 @@ def _git_env() -> dict:
     # or an unknown SSH host key fails fast with a readable error instead of
     # hanging the onboarding forever.
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"   # Git Credential Manager (Windows): no dialog
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     return env
 

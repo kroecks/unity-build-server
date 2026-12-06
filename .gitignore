@@ -54,3 +54,6 @@ __pycache__/
 *.pid
 # Host disk scan cache/report the service writes
 config/hostdisk_*.json
+
+# Windows supervisor log rotation (dev/windows)
+dev/server.log.*

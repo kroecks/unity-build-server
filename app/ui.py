@@ -550,7 +550,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       Use <b>+ Target</b> on that project instead: it can build in the existing folder, no new clone.</div>
     <div class="tabs">
       <button id="tabClone" class="active">Clone from Gitea</button>
-      <button id="tabBrowse">Browse the Mac</button>
+      <button id="tabBrowse">Browse this machine</button>
     </div>
 
     <div id="clonePane">
@@ -570,7 +570,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div id="browsePane" style="display:none">
-      <label>Pick a project folder on the Mac</label>
+      <label>Pick a project folder on the build machine</label>
       <div class="meta" id="browsePath"></div>
       <div class="card" id="browseList" style="padding:0; max-height:40vh; overflow:auto"></div>
       <label>Project name</label>
@@ -2879,13 +2879,13 @@ function toggleEdit(el, p) {
     <div data-only="android">
       <div class="toggle"><input type="checkbox" data-f="android_build_aab" ${p.android_build_aab?"checked":""}><label>Build AAB (Play Store) instead of APK — AABs can't be adb-installed</label></div>
       <div class="row">
-        <div><label>Keystore path <small class="hint">(on the Mac; blank = debug key)</small></label>
+        <div><label>Keystore path <small class="hint">(on the build machine; blank = debug key)</small></label>
           <input type="text" data-f="keystore_path" value="${esc(p.keystore_path)}" placeholder="~/keys/game.keystore"></div>
         <div><label>Key alias</label><input type="text" data-f="keystore_alias" value="${esc(p.keystore_alias)}"></div>
       </div>
       <div data-kspw>
         <label style="margin-top:8px">Keystore passwords <span class="st-tag" data-ksstat>…</span>
-          <small class="hint">(kept in config.json on the Mac, not with the target; empty = keep what's stored)</small></label>
+          <small class="hint">(kept in config.json on the build machine, not with the target; empty = keep what's stored)</small></label>
         <div class="ks-pw">
           <input type="password" data-ks="store_pass" autocomplete="new-password" placeholder="store password">
           <input type="password" data-ks="key_pass" autocomplete="new-password" placeholder="key password (= store)">
@@ -3108,7 +3108,7 @@ function toggleEdit(el, p) {
       const ok = st.store_pass_set;
       stat.className = "st-tag" + (ok ? " set" : "");
       stat.textContent = !st.path ? "debug key" : !ok ? "not set" : st.own ? "set" : "using “default”";
-      msg.textContent = st.path && !st.file_exists ? `⚠ No file at ${st.path} on the Mac (upload one under ⚙ Settings → Android).` : "";
+      msg.textContent = st.path && !st.file_exists ? `⚠ No file at ${st.path} on the build machine (upload one under ⚙ Settings → Android).` : "";
       box.querySelectorAll("input,button").forEach(el => el.disabled = !st.path);
     };
     const refresh = async () => {
@@ -4394,7 +4394,7 @@ function statusModel(p) {
   }
   const loc = g.local || {};
   if (loc.unpushed) {
-    m.alerts.push({cls:"red", html:`The clone on the Mac has ${plural(loc.unpushed, "local commit")} on <b>${esc(p.branch)}</b> that ${loc.unpushed === 1 ? "isn't" : "aren't"} on origin. The next build resets to origin/${esc(p.branch)} and will discard ${loc.unpushed === 1 ? "it" : "them"} — push first.${commitList(loc.unpushed_commits, loc.unpushed)}`});
+    m.alerts.push({cls:"red", html:`The clone on the build machine has ${plural(loc.unpushed, "local commit")} on <b>${esc(p.branch)}</b> that ${loc.unpushed === 1 ? "isn't" : "aren't"} on origin. The next build resets to origin/${esc(p.branch)} and will discard ${loc.unpushed === 1 ? "it" : "them"} — push first.${commitList(loc.unpushed_commits, loc.unpushed)}`});
   }
   return m;
 }
@@ -5954,7 +5954,7 @@ function stRenderKs() {
       <input class="st-ks-path" type="text" data-ks="path" value="${esc(r.path)}" placeholder="~/keys/game.keystore or default">
       <input type="password" data-ks="store_pass" autocomplete="new-password" placeholder="${r.store_pass_set ? "store pw (set)" : "store password"}">
       <input type="password" data-ks="key_pass" autocomplete="new-password" placeholder="${r.key_pass_set ? "key pw (set)" : "key pw (= store)"}">
-      <button class="sec" data-ksup title="Upload the keystore file to this Mac">⤒</button>
+      <button class="sec" data-ksup title="Upload the keystore file to this machine">⤒</button>
       <button class="sec" data-ksrm title="Remove">✕</button></div>`).join("")
     || `<div class="meta">No keystores yet — only needed for release-signed Android builds.</div>`;
   box.querySelectorAll(".st-ks").forEach(row => {
@@ -6056,7 +6056,7 @@ async function stRestart() {
     } catch(e) {}
     await new Promise(r => setTimeout(r, 1000));
   }
-  b.innerHTML = "The server hasn't come back after a minute. Check it on the Mac (dev/service.sh status).";
+  b.innerHTML = "The server hasn't come back after a minute. Check it on the build machine (dev/service.sh status, or dev\\windows\\service.ps1 status on Windows).";
 }
 // ---- Config files: edit the server's files as text (app/configfiles.py) ---- //
 // Only shown once the server accepts this browser's token.

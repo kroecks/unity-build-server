@@ -9,12 +9,14 @@ over a real interval (a one-shot CPU reading is meaningless).
 
 Uses psutil when installed (requirements.txt). Without it, falls back to
 stdlib + macOS command-line tools (sysctl / vm_stat) or /proc on Linux, with
-fewer details (no I/O rates, no per-build process stats).
+fewer details (no I/O rates, no per-build process stats). On Windows psutil
+is required (it's in requirements.txt); there is no load average there.
 """
 
 import asyncio
 import os
 import re
+import shutil
 import subprocess
 import time
 from collections import deque
@@ -68,7 +70,7 @@ def _fallback_cpu_pct() -> Optional[float]:
         pass
     try:
         return round(min(100.0, os.getloadavg()[0] / cores() * 100), 1)
-    except OSError:
+    except (AttributeError, OSError):      # AttributeError: Windows
         return None
 
 
@@ -107,15 +109,14 @@ def _volumes() -> list[dict]:
             p = Path(p).expanduser()
             while not p.exists() and p != p.parent:
                 p = p.parent
-            st = os.statvfs(str(p))
+            u = shutil.disk_usage(str(p))     # os.statvfs isn't on Windows
             dev = os.stat(str(p)).st_dev
         except OSError:
             continue
         if dev in seen:
             continue
         seen.add(dev)
-        total = st.f_blocks * st.f_frsize
-        free = st.f_bavail * st.f_frsize
+        total, free = u.total, u.free
         out.append({"path": str(p), "total": total, "free": free, "used": total - free,
                     "pct": round((total - free) / total * 100, 1) if total else None})
     return out
@@ -163,7 +164,7 @@ def sample(build_pid: int = 0) -> dict:
     s: dict = {"t": now, "cores": cores()}
     try:
         s["load"] = [round(x, 2) for x in os.getloadavg()]
-    except OSError:
+    except (AttributeError, OSError):      # AttributeError: Windows has no load average
         s["load"] = None
     if psutil:
         s["cpu"] = round(psutil.cpu_percent(None), 1)

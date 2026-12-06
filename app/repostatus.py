@@ -37,6 +37,7 @@ STATUS_NS = "refs/ubs-status"
 def _env() -> dict:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"   # Git Credential Manager (Windows): no dialog
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     return env
 

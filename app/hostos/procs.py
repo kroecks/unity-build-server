@@ -57,6 +57,15 @@ class ProcessControl:
         and the server's own signals don't reach it)."""
         raise NotImplementedError
 
+    def detach_kwargs(self) -> dict:
+        """group_kwargs() for a helper that must outlive the server (the
+        build runner): see popen_detached()."""
+        return self.group_kwargs()
+
+    def popen_detached(self, cmd, **kw) -> subprocess.Popen:
+        """subprocess.Popen(cmd, **kw, **detach_kwargs())."""
+        return subprocess.Popen(cmd, **kw, **self.detach_kwargs())
+
     def pid_alive(self, pid: int, *, foreign_alive: bool = False) -> bool:
         """Is a process with this pid running? foreign_alive: what to answer
         when it exists but belongs to someone else (we may not signal it)."""
@@ -146,6 +155,27 @@ class WindowsProcessControl(ProcessControl):
         # service wrapper that puts the server in a kill-on-close job object
         # is the Windows-service step's problem, not this one's.)
         return {"creationflags": self.CREATE_NEW_PROCESS_GROUP | self.CREATE_NO_WINDOW}
+
+    CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+
+    def detach_kwargs(self) -> dict:
+        # Task Scheduler runs the server inside a job object. Stopping the
+        # task (dev\windows\service.ps1 stop, an upgrade) can end every
+        # process in that job, builds included, so a runner leaves the job
+        # where the job allows it. popen_detached() falls back to staying in
+        # the job where it doesn't.
+        kw = self.group_kwargs()
+        kw["creationflags"] |= self.CREATE_BREAKAWAY_FROM_JOB
+        return kw
+
+    def popen_detached(self, cmd, **kw) -> subprocess.Popen:
+        try:
+            return subprocess.Popen(cmd, **kw, **self.detach_kwargs())
+        except PermissionError:
+            # ERROR_ACCESS_DENIED: the job doesn't allow breakaway. The build
+            # still survives a server restart (the supervisor only restarts
+            # the server process), just not a stop of the whole task.
+            return subprocess.Popen(cmd, **kw, **self.group_kwargs())
 
     def pid_alive(self, pid: int, *, foreign_alive: bool = False) -> bool:
         if not pid or pid <= 0:

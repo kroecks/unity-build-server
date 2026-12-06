@@ -19,6 +19,7 @@ import json
 import os
 import re
 from pathlib import Path
+from .hostos import default_build_script
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,7 +52,7 @@ SCHEMA = [
                            "The Apple Team ID is per project, in its Edit panel."},
     {"key": "asc_issuer_id", "group": "Apple / TestFlight", "label": "Issuer ID", "type": "text", "live": True},
     {"key": "asc_key_path", "group": "Apple / TestFlight", "label": "API key file (.p8)", "type": "keyfile",
-     "live": True, "accept": ".p8", "help": "Upload the AuthKey_<KEYID>.p8, or give the path of one on this Mac."},
+     "live": True, "accept": ".p8", "help": "Upload the AuthKey_<KEYID>.p8, or give the path of one on this machine."},
     {"key": "ios_simulator_arch", "group": "Apple / TestFlight", "label": "Simulator build architecture",
      "type": "select", "options": ["arm64", "x86_64", "universal"], "default": "arm64", "live": True},
     {"key": "ios_sim_patch_frameworks", "group": "Apple / TestFlight",
@@ -135,7 +136,7 @@ SCHEMA = [
      "type": "int", "default": 10, "min": 0, "max": 1000, "live": True, "help": "0 = keep all."},
     {"key": "log_dir", "group": "Storage", "label": "Logs (builds and runs)", "type": "path", "live": False,
      "default": str(ROOT / "logs")},
-    {"key": "browse_root", "group": "Storage", "label": "“Browse the Mac” starts at", "type": "path",
+    {"key": "browse_root", "group": "Storage", "label": "“Browse this machine” starts at", "type": "path",
      "live": True, "default": "~"},
     {"key": "registry_path", "group": "Storage", "label": "Project list file", "type": "path", "live": False,
      "default": str(ROOT / "config" / "projects.json"),
@@ -143,7 +144,8 @@ SCHEMA = [
 
     # ---- advanced -----------------------------------------------------------
     {"key": "build_script", "group": "Advanced", "label": "Build script", "type": "path", "live": False,
-     "default": str(ROOT / "scripts" / "build.sh")},
+     "default": str(default_build_script(ROOT)),
+     "help": "build.sh runs under bash; on Windows (no bash) the server runs build.py next to it."},
     {"key": "repo_status_ttl_s", "group": "Advanced", "label": "Re-check git remotes after (s)", "type": "int",
      "default": 120, "min": 10, "max": 86400, "live": True},
 ]

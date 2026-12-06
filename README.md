@@ -324,9 +324,10 @@ deploys and device logs don't apply, and Distribute is TestFlight-only.
   `NamedBuildTarget.Standalone`, and the release guard reads the
   `Standalone` entry of ProjectSettings. Windows has no separate build
   number; the exe's version is `bundleVersion`.
-- The service itself doesn't run on Windows yet (that's the next step), so
-  for now a Windows target is set up on the Mac and built once a Windows
-  build machine runs the server.
+- The server runs on the Windows PC itself (see **One-time setup on a
+  Windows build machine**). For now each machine is its own server with its
+  own projects: add the repo there too, with a Windows target. Pairing the
+  Mac and the PC so one UI drives both comes next.
 
 ## Simulators and emulators
 
@@ -611,6 +612,14 @@ new server picks it up again.
 - `dev/upgrade.sh` no longer refuses to run during a build. Re-run
   `./dev/install-service.sh` once to pick up `AbandonProcessGroup` in the
   LaunchAgent plist.
+- **On Windows** the same holds for **Restart now** and for a server crash:
+  the supervisor restarts only the server process, and a runner outlives its
+  parent there anyway. Stopping the whole scheduled task (`service.ps1 stop`
+  / `restart`, `upgrade.ps1`) is different: Task Scheduler can end every
+  process the task started. Runners ask Windows to leave the task's job
+  (`CREATE_BREAKAWAY_FROM_JOB`) and fall back to staying in it where that's
+  refused, so whether a build survives a full task stop depends on the
+  machine. Use Restart now when a build is running.
 
 ## Host load bar
 
@@ -720,6 +729,63 @@ kept in `config/keys/`, which git ignores and `dev/upgrade.sh` preserves.
 
 The host and port are the service's own (`HOST=… PORT=… ./dev/install-service.sh`).
 
+## One-time setup on a Windows build machine
+
+A Windows PC builds the **Windows (IL2CPP)** and **Android / Quest** targets
+(not iOS). It needs:
+
+- **Python 3.10+** from python.org (tick *Add python.exe to PATH*).
+- **Git for Windows.**
+- **Unity Hub**, signed in, with a license. Builds install the editor
+  version a project needs, and its modules, through the Hub.
+- **Visual Studio 2022** (Community is fine) or its **Build Tools**, with the
+  **Desktop development with C++** workload. IL2CPP compiles the player with it.
+
+Then, in PowerShell in the server folder (scripts aren't allowed to run by
+default on Windows, hence `-ExecutionPolicy Bypass`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File dev\windows\setup.ps1            # venv, packages, checks the tools above
+powershell -ExecutionPolicy Bypass -File dev\windows\start.ps1            # try it in this window (Ctrl-C stops)
+powershell -ExecutionPolicy Bypass -File dev\windows\install-service.ps1  # run it at every logon
+```
+
+`setup.ps1` says what's missing, and adds a firewall rule for the port when
+run as Administrator (otherwise it prints the command). Then open
+`http://<pc-lan-ip>:8712/` and continue as on the Mac: choose the access
+token, fill in ⚙ Settings, add projects.
+
+**How it runs.** `install-service.ps1` registers a Task Scheduler task,
+`UnityBuildServer`, that runs `app\winservice.py` as you when you log on: the
+counterpart of the Mac's LaunchAgent. It runs as you rather than as a
+LocalSystem service because builds need your Unity license and Hub sign-in,
+your git credentials (Git Credential Manager) and your editor installs.
+`app\winservice.py` is the supervisor: it runs the server, restarts it if it
+crashes (30 s apart if it keeps crashing, like launchd's ThrottleInterval) and
+starts it again at once when ⚙ Settings → **Restart now** asks (Windows has no
+exec, so the server exits with status 75 and the supervisor replaces it). The
+server's output goes to `dev\server.log` (rotated at 20 MB).
+
+- To survive a reboot unattended, turn on automatic logon (Sysinternals
+  Autologon is the simplest way) and stop the PC sleeping
+  (`powercfg /change standby-timeout-ac 0`). Or install with
+  `install-service.ps1 -AtStartup` (Administrator): the task then starts at
+  boot without a logon, and Task Scheduler keeps your Windows password to run
+  it as you.
+- Manage it with `dev\windows\service.ps1 start|stop|restart|status|logs`,
+  remove it with `uninstall-service.ps1`, and upgrade a git clone with
+  `upgrade.ps1` (pull, packages, restart).
+- Git never prompts: the server sets `GIT_TERMINAL_PROMPT=0` and
+  `GCM_INTERACTIVE=never`, so a repo whose credentials aren't stored fails
+  with git's message instead of hanging on a sign-in window. Sign in once by
+  cloning or fetching it yourself.
+- Builds run `scripts\build.py run` instead of `build.sh` (there's no bash):
+  the same pipeline, messages and outputs.
+
+Not on Windows yet: Android emulators (the emulator SDK setup is a bash
+script), and the Mac-only parts (Xcode, iOS devices and Simulators) stay
+off: their tools aren't found, so those panels show nothing to manage.
+
 ## Gitea webhook (per repo, same secret for all)
 
 In each Gitea repo → Settings → Webhooks → Add → Gitea:
@@ -793,6 +859,14 @@ implementation: on a Mac each one does exactly what the code it replaced did.
   including Hub's secondary install path), the editor executable, its
   PlaybackEngines, the Android module's bundled adb / OpenJDK, Unity Hub itself.
 - **`tool_path()`**: where to look for adb / scrcpy (Homebrew first on a Mac).
+- **`build_command()`**: how a build script is run: `/bin/bash build.sh`, or
+  `python -X utf8 -I build.py run` on Windows (or when the build script is
+  `build.py`). UTF-8 mode, because the log's em dashes and arrows aren't in a
+  Windows code page.
+- **`disk_usage()` / `load_average()`**: in place of `os.statvfs` and
+  `os.getloadavg`, which Windows doesn't have (no load average there).
+- **`proc.popen_detached()`**: starts a build runner so it outlives the
+  server; on Windows it also leaves Task Scheduler's job where allowed.
 - **`host_info()`** (`GET /api/host/info`): the OS and the platforms this
   machine can build. IL2CPP players build only on their own OS (Linux is the
   exception), and iOS needs Xcode, so a Mac builds ios / android / macos and a
@@ -823,6 +897,7 @@ Ported so far:
   arguments, for all three Android deploys.
 
 ```
+build.py run
 build.py build
 build.py android deploy <launch-only|install-only|after-build> [artifact]
 build.py android install <apk> <serial>   |  launch <serial>  |  ready <serial>
@@ -843,6 +918,13 @@ differences:
 - A "shell" pre-build step runs with `bash -lc` as before; on Windows with
   Git Bash if it's on PATH, else `cmd /c`.
 
+- **build.sh's top level** (`build.py run`): the Install / launch-only
+  short-circuit and Distribute's refusal for Android, then `build`. It is
+  build.sh for every platform but iOS, and what a Windows build machine runs
+  in its place: the server runs `python build.py run` when there's no bash
+  (`hostos.build_command()`), or anywhere if ⚙ Settings → Build script points
+  at `build.py`.
+
 Still in bash (macOS only): the Install / Distribute short-circuits for iOS
 and the Xcode stage (compile, sign, archive, install, TestFlight).
 
@@ -859,10 +941,13 @@ app/launchruns.py    launch plans + runs (Launch tab): deploy, launch, log tails
 app/hostdisk.py      storage breakdown, who-needs-what, cleanup, capacity
 app/virtual.py       iOS Simulators / Android Emulators: create, boot (capped), shut down, idle reaper
 app/hostos/          what differs per host OS: process control (procs.py), Unity editor layout (unity.py), host_info
+app/winservice.py    Windows supervisor: keeps the server running, restarts it on request
 tests/               python3 -m unittest discover -s tests
+dev/windows/*.ps1    Windows: setup, start, install-service / uninstall-service, service, upgrade
+.github/workflows/windows.yml   tests + supervisor smoke test on a Windows runner
 dev/setup-android-emulator.sh   one-time Android emulator SDK + first AVD (on the USB drive)
 scripts/build.sh     the build pipeline (all inputs via env from the server)
-scripts/build.py     its Python half (scripts/ubsbuild/: Android deploy so far)
+scripts/build.py     its Python half (scripts/ubsbuild/); `build.py run` replaces build.sh on Windows
 config/config.example.json
 config/com.local.unitybuild.plist
 ```

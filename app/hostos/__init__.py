@@ -11,6 +11,10 @@ The rest of the server asks this package instead of assuming macOS:
                     the editor executable, PlaybackEngines, Unity Hub.
     tool_path()     PATH to search for command-line tools (adb, scrcpy).
     host_info()     what this machine is and which platforms it can build.
+    build_command() the command that runs a build script (bash, or build.py
+                    where there's no bash).
+    disk_usage()    total / free bytes of the volume holding a path.
+    load_average()  1/5/15-minute load, or None (Windows has none).
 
 Each piece is a class with one implementation per OS, picked once at import
 from sys.platform. Tests (and, later, a second machine's description) can
@@ -23,7 +27,10 @@ exactly what the code it replaced did.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+from pathlib import Path
+from typing import Optional
 
 from .procs import PosixProcessControl, ProcessControl, Sig, WindowsProcessControl
 from .unity import EditorLayout, LinuxLayout, MacLayout, WindowsLayout
@@ -58,6 +65,54 @@ def tool_path() -> str:
     return path
 
 
+def python_argv() -> list:
+    """This interpreter for a stdlib-only helper script: isolated (-I: the
+    venv and cwd don't matter) and in UTF-8 mode, so the log's em dashes and
+    arrows are written as UTF-8 whatever Windows' code page is."""
+    return [sys.executable, "-X", "utf8", "-I"]
+
+
+def build_command(script: str, windows: Optional[bool] = None) -> list:
+    """argv that runs a build (or a deploy) with the build script `script`:
+
+        build.sh   /bin/bash build.sh                  (macOS, Linux)
+        build.sh   python build.py run (next to it)    (Windows: no bash)
+        build.py   python build.py run                 (anywhere)
+
+    build.py's `run` is build.sh for every platform except iOS."""
+    win = IS_WINDOWS if windows is None else windows
+    p = Path(script)
+    if p.suffix.lower() == ".py":
+        return python_argv() + [str(p), "run"]
+    if win:
+        return python_argv() + [str(p.with_name("build.py")), "run"]
+    return ["/bin/bash", str(p)]
+
+
+def default_build_script(root: Path) -> Path:
+    return root / "scripts" / ("build.py" if IS_WINDOWS else "build.sh")
+
+
+def disk_usage(path) -> Optional[dict]:
+    """{"total", "free", "used"} in bytes for the volume holding path (its
+    nearest existing parent), or None. os.statvfs isn't on Windows."""
+    p = Path(path).expanduser()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        u = shutil.disk_usage(str(p))
+    except OSError:
+        return None
+    return {"total": u.total, "free": u.free, "used": u.total - u.free}
+
+
+def load_average() -> Optional[list]:
+    try:
+        return [round(x, 2) for x in os.getloadavg()]
+    except (AttributeError, OSError):      # AttributeError: Windows
+        return None
+
+
 def host_info() -> dict:
     return {
         "os": OS_NAME,
@@ -70,5 +125,6 @@ __all__ = [
     "IS_MAC", "IS_WINDOWS", "IS_LINUX", "OS_NAME",
     "proc", "Sig", "ProcessControl", "PosixProcessControl", "WindowsProcessControl",
     "unity_layout", "EditorLayout", "MacLayout", "WindowsLayout", "LinuxLayout",
-    "tool_path", "host_info",
+    "tool_path", "host_info", "python_argv", "build_command", "default_build_script",
+    "disk_usage", "load_average",
 ]

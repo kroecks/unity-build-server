@@ -2,6 +2,7 @@
 """
 Build pipeline entry point (Python port of build.sh, in progress).
 
+    build.py run
     build.py build
     build.py android deploy <launch-only|install-only|after-build> [artifact]
     build.py android install <apk> <serial>
@@ -17,6 +18,10 @@ player build -> build-info.json, then the Android install. For iOS it stops
 after the Unity build; build.sh then runs the Xcode stage. build.sh calls
 this for every build and every Android / Quest deploy. Run it with -I (the
 package next to it is found by path, not sys.path).
+
+`run` is build.sh itself for every platform but iOS (Install / launch-only,
+Distribute, then `build`). The server runs it in place of build.sh where
+there's no bash, i.e. on a Windows build machine.
 """
 
 import os
@@ -40,6 +45,8 @@ def main(argv) -> int:
 
 
 def _dispatch(argv) -> int:
+    if argv == ["run"]:
+        return pipeline.run()
     if argv == ["build"]:
         return pipeline.build()
     if len(argv) >= 2 and argv[0] == "android":

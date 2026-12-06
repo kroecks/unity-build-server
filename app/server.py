@@ -436,6 +436,9 @@ HISTORY_PATH = LOG_DIR / "history.json"
 # The running build + the queue, so both survive a restart too.
 ACTIVE_PATH = LOG_DIR / "active.json"
 RUNNER = Path(__file__).with_name("runner.py")
+# Exit status that asks app/winservice.py (the Windows supervisor) to start
+# the server again right away. Keep in step with winservice.RESTART_EXIT_CODE.
+RESTART_EXIT_CODE = 75
 _BUILD_FIELDS = set(Build.__dataclass_fields__)
 
 
@@ -1001,13 +1004,14 @@ async def run_build(build: Build, project: Project) -> None:
         # the process group cancel signals — Unity/xcodebuild included.
         # Plain Popen, NOT asyncio: asyncio kills its subprocesses when the
         # event loop closes, which is exactly what we're avoiding.
+        # build.sh under bash; build.py where there's no bash (Windows).
         with open(build.log_path, "ab") as lf:   # runner's own errors, if any
-            proc = subprocess.Popen(
+            proc = hproc.popen_detached(
                 [sys.executable, "-I", str(RUNNER), build.id, str(build.log_path),
                  str(_phases_path(build)), str(_exit_path(build)),
-                 "--", "/bin/bash", script],
+                 "--", *hostos.build_command(script)],
                 stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, env=env,
-                close_fds=True, **hproc.group_kwargs())
+                close_fds=True)
         build.runner_pid = proc.pid
         save_active()
         rc = await supervise(build, proc)
@@ -2384,8 +2388,15 @@ async def api_config_file_put(request: Request, x_build_token: str = Header(defa
 async def api_server_restart(x_build_token: str = Header(default="")):
     """Restart this server in place (same process id, so launchd is fine with
     it). Builds and launch runs carry on: they run detached and the new
-    process picks them up, as after any restart."""
+    process picks them up, as after any restart.
+
+    Windows has no exec (os.execv starts a new process and ends this one), so
+    there the server just exits and its supervisor (app/winservice.py) starts
+    a new one at once."""
     _check_token(x_build_token)
+    if hostos.IS_WINDOWS and os.environ.get("UBS_SUPERVISED") != "1":
+        raise HTTPException(409, "This server wasn't started by dev\\windows\\start.ps1 or the "
+                                 "service, so nothing would start it again. Restart it by hand.")
 
     def _reexec():
         print("[settings] restarting to apply settings", flush=True)
@@ -2393,6 +2404,8 @@ async def api_server_restart(x_build_token: str = Header(default="")):
             sys.stdout.flush(); sys.stderr.flush()
         except Exception:
             pass
+        if hostos.IS_WINDOWS:
+            os._exit(RESTART_EXIT_CODE)       # the supervisor starts a new one
         argv = sys.argv[:]
         if argv and argv[0].endswith("__main__.py"):          # started as python -m uvicorn
             argv = ["-m", Path(argv[0]).parent.name] + argv[1:]
@@ -3770,11 +3783,8 @@ async def api_projects_status(refresh: bool = False, project_id: str = ""):
 
 
 def _disk_free_gb(path: Path) -> Optional[float]:
-    try:
-        st = os.statvfs(str(path))
-        return round(st.f_bavail * st.f_frsize / 1e9, 1)
-    except Exception:
-        return None
+    u = hostos.disk_usage(path)
+    return round(u["free"] / 1e9, 1) if u else None
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -3803,9 +3813,8 @@ async def api_disk():
     # Volume stats for the output location.
     vol = {"path": str(OUTPUT_ROOT)}
     try:
-        st = os.statvfs(str(OUTPUT_ROOT))
-        total = st.f_blocks * st.f_frsize
-        free = st.f_bavail * st.f_frsize
+        u = shutil.disk_usage(str(OUTPUT_ROOT))     # os.statvfs isn't on Windows
+        total, free = u.total, u.free
         vol.update({
             "total_gb": round(total / 1e9, 1),
             "free_gb": round(free / 1e9, 1),

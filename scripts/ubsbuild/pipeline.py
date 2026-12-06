@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import android, editor, gitsync
-from .common import env, err, log, output_dir
+from .common import devices, env, err, log, output_dir
 from .procs import IS_WINDOWS, Exit, call
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -366,3 +366,53 @@ def build() -> int:
     elif ctx.platform == "windows":
         windows_zip(ctx, player_out)
     return 0
+
+
+# --- build.sh's top level, for machines without bash ------------------------ #
+
+def run() -> int:
+    """`build.py run`: what build.sh does, for every platform but iOS — the
+    Install / launch-only short-circuit, Distribute's refusal, then build().
+    A Windows build machine has no bash, so the server runs this instead of
+    build.sh there; messages and exit statuses are build.sh's."""
+    platform = env("UBS_PLATFORM", "ios")
+    if platform not in BUILD_TARGETS:
+        err(f"ERROR: unknown UBS_PLATFORM {platform!r}")
+        return 1
+    if platform == "ios":
+        log("ERROR: iOS builds and installs need scripts/build.sh on a Mac (the Xcode stage is bash).")
+        return 1
+    output_dir().mkdir(parents=True, exist_ok=True)
+
+    if env("UBS_INSTALL_ONLY", "0") == "1":
+        targets = devices()
+        if not targets:
+            log("ERROR: no target device is online (see deploy targets above).")
+            return 1
+        if env("UBS_SKIP_INSTALL", "0") == "1":
+            log(f"Launch-only: starting the installed app on {len(targets)} device(s)")
+            if platform == "android":
+                return _done(android.deploy("launch-only"))
+            log("DONE")
+            return 0
+        log(f"Install-only: pushing existing artifact to {len(targets)} device(s)")
+        art = env("UBS_INSTALL_ARTIFACT")
+        if not art or not os.path.exists(art):
+            log(f"ERROR: artifact not found: {art}")
+            return 1
+        if platform == "android":
+            return _done(android.deploy("install-only", art))
+        log(f"ERROR: {platform} builds have no devices to install to.")
+        return 1
+
+    if env("UBS_DISTRIBUTE", "0") == "1":
+        log(f"ERROR: Distribute is TestFlight-only; not supported for {platform} yet.")
+        return 1
+    return build()
+
+
+def _done(rc: int) -> int:
+    if rc == 0:
+        log("DONE")
+        return 0
+    return 1
