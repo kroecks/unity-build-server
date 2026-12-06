@@ -1573,7 +1573,10 @@ function devInstallBlocker(d) {
   if (!devInstallProjects(d).length) return `No project deploys to ${d.kind_label || d.kind} — allow that device kind in a project's settings.`;
   return "";
 }
-const isInstallable = (b) => b.has_artifact && !["install", "distribute"].includes(b.source);
+// Install / distribute runs reuse another build's artifact; they aren't builds
+// themselves, so they get no Install / Distribute / Download of their own.
+const isDerivedRun = (b) => b.derived ?? ["install", "distribute"].includes(b.source);
+const isInstallable = (b) => b.has_artifact && !isDerivedRun(b);
 const isAab = (b) => /\.aab$/i.test(b.artifact || "");
 function buildOptionText(b) {
   const bits = [b.version_label || "build", b.commit_short, b.created_iso, b.sim ? "Simulator" : ""].filter(Boolean);
@@ -3147,14 +3150,23 @@ function streamLastRunLogs(p, dev) {
 // ---- elapsed timer / ETA / progress bar --------------------------------- //
 // Seeded from the server each status poll; ticks locally every second so it's
 // smooth. Bar fills elapsed/avg; past the ETA it turns amber and keeps counting.
-let progTimer = null, progStartMs = 0, progAvg = null, progForId = null;
+let progTimer = null, progStartMs = 0, progAvg = null, progForId = null, progBasis = null;
 function fmtDur(s){
   s = Math.max(0, Math.round(s));
   const m = Math.floor(s/60), sec = s%60;
   return m ? `${m}m ${sec}s` : `${sec}s`;
 }
-function startProgress(_unused, elapsedSec, avgSec, startedIso){
+// What the average is of, e.g. "last 3 Simulator builds + deploy", or "rough:
+// other builds" when this target has no finished run of this kind yet.
+function avgBasisText(basis){
+  if (!basis || !basis.n) return "";
+  if (!basis.exact) return `rough: no ${basis.kind} yet, from ${basis.n} other build${basis.n > 1 ? "s" : ""}`;
+  return `last ${basis.n > 1 ? basis.n + " " : ""}${basis.kind}${basis.n > 1 ? "s" : ""}`
+    .replace(/(build|run)( \+ deploy)s$/, "$1s$2");
+}
+function startProgress(_unused, elapsedSec, avgSec, startedIso, basis){
   progAvg = (avgSec && avgSec > 0) ? avgSec : null;  // avg can refine each poll
+  progBasis = basis || null;
   // Seed the start time only once per build so the local clock doesn't jump on
   // every poll; use the server's elapsed (avoids phone/mini clock skew).
   if (progForId !== currentBuildId) {
@@ -3174,13 +3186,15 @@ function tickProgress(){
     const pct = Math.min(100, (elapsed/progAvg)*100);
     fill.style.width = pct + "%";
     fill.classList.toggle("over", elapsed > progAvg);
-    txt.textContent = elapsed > progAvg
+    const of = avgBasisText(progBasis);
+    txt.textContent = (elapsed > progAvg
       ? `${fmtDur(elapsed)} — over the ~${fmtDur(progAvg)} average`
-      : `${fmtDur(elapsed)} of ~${fmtDur(progAvg)} avg (${Math.round(pct)}%)`;
+      : `${fmtDur(elapsed)} of ~${fmtDur(progAvg)} avg (${Math.round(pct)}%)`) + (of ? ` · ${of}` : "");
   } else {
     // No history yet — no ETA, just a live elapsed clock and an indeterminate bar.
     fill.style.width = "100%"; fill.classList.remove("over");
-    txt.textContent = `${fmtDur(elapsed)} elapsed · no average yet`;
+    const kind = progBasis && progBasis.kind;
+    txt.textContent = `${fmtDur(elapsed)} elapsed · no average yet${kind ? ` (${kind})` : ""}`;
   }
 }
 function stopProgress(){
@@ -3380,7 +3394,8 @@ async function refreshStatus() {
   // the elapsed clock stays accurate and the average updates as it's learned.
   if (st.current && st.current.state === "running" && currentBuildId === st.current.id) {
     startProgress(st.current.started_at ? null : null,  // started_at is epoch below
-                  st.current.elapsed, st.current.avg_duration, st.current.started_iso);
+                  st.current.elapsed, st.current.avg_duration, st.current.started_iso,
+                  st.current.avg_basis);
     loadTiming(st.current.id);   // live breakdown, refreshed each poll
   } else if (!st.current || st.current.state !== "running") {
     stopProgress();
@@ -3427,12 +3442,14 @@ function allBuildRow(b) {
   // Show for any SUCCESSFUL build (e.g. build ok but install failed while the
   // phone was away) — the server returns a clean error if the artifact is gone.
   // Download is gated on has_artifact since there must be a file to fetch.
+  // Install / distribute runs only get Tag: their artifact is the source build's.
   const showActions = !selectModeOn && b.state === 'success';
+  const isBuild = !isDerivedRun(b);
   const actions = showActions ? `
     <div class="row" style="margin-top:8px;gap:6px">
-      ${b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>` : ""}
-      <button class="sec" data-a="install">📲 Install</button>
-      ${b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
+      ${isBuild && b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>` : ""}
+      ${isBuild ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
+      ${!isBuild || b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
       <button class="sec" data-a="tag" title="Name / tag this build">🏷 Tag</button>
     </div>` : "";
   // Version + commit line (only when we have them). version_label is "1.4.2 (57)".
@@ -3467,7 +3484,7 @@ function allBuildRow(b) {
     if (showActions) {
       // Stop button clicks from also opening the build details.
       const inst = el.querySelector('[data-a="install"]');
-      inst.onclick = (ev) => { ev.stopPropagation(); installTo(b.project_id, b.id, inst, b.sim); };
+      if (inst) inst.onclick = (ev) => { ev.stopPropagation(); installTo(b.project_id, b.id, inst, b.sim); };
       const dist = el.querySelector('[data-a="distribute"]');
       if (dist) dist.onclick = async (ev) => { ev.stopPropagation();
         if (!confirm("Upload this build to TestFlight / App Store Connect?")) return;
@@ -3609,10 +3626,13 @@ function renderBuildInfo(b, loading) {
   acts.push(live && b.state === "running"
     ? '<button data-a="log">● Watch live</button>'
     : `<button ${ok ? 'class="sec"' : ""} data-a="log">📄 View log</button>`);
-  if (b.has_artifact) acts.push(`<a href="${esc(b.artifact_url)}"><button>⤓ Download</button></a>`);
+  const isBuild = !isDerivedRun(b);   // install / distribute runs: see "Installed from"
+  if (isBuild && b.has_artifact) acts.push(`<a href="${esc(b.artifact_url)}"><button>⤓ Download</button></a>`);
   if (ok) {
-    acts.push('<button class="sec" data-a="install">📲 Install</button>');
-    if (b.platform !== "android" && !b.sim) acts.push('<button class="sec" data-a="distribute">🚀 Distribute</button>');
+    if (isBuild) {
+      acts.push('<button class="sec" data-a="install">📲 Install</button>');
+      if (b.platform !== "android" && !b.sim) acts.push('<button class="sec" data-a="distribute">🚀 Distribute</button>');
+    }
     acts.push('<button class="sec" data-a="tag">🏷 Tag</button>');
   }
   if (b.commit_sha && navigator.clipboard) acts.push('<button class="sec" data-a="copysha">📋 Copy commit</button>');
@@ -3956,9 +3976,9 @@ function historyRow(b, active) {
       <button class="danger" data-a="stop">■ Stop</button>
     </div>` : (b.has_artifact || (b.state!=='running' && b.state!=='queued')) ? `
     <div class="logbar" data-noclick="1">
-      <span>${b.has_artifact ? "artifact ready" : ""}</span>
+      <span>${isInstallable(b) ? "artifact ready" : ""}</span>
       <span>
-        ${b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>
+        ${isInstallable(b) ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>
           <button class="sec" data-a="install">📲 Install</button>
           ${b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}` : ""}
         <button class="danger" data-a="del">✕</button>

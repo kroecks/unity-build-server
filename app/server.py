@@ -376,6 +376,11 @@ class Build:
         d["started_iso"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started))
         d["elapsed"] = self.duration()                      # seconds, live if running
         d["has_artifact"] = bool(self.artifact and Path(self.artifact).exists())
+        # Install / distribute runs point at their source build's artifact; they
+        # can't themselves be installed or distributed (the UI hides those).
+        d["derived"] = is_derived(self)
+        d["kind"] = build_kind(self)
+        d["kind_label"] = build_kind_label(self)
         d["artifact_url"] = f"/artifact/{self.id}" if d["has_artifact"] else ""
         # Human-friendly version label, e.g. "1.4.2 (57)". Empty if unknown.
         if self.version and self.build_number:
@@ -1250,18 +1255,71 @@ def _find_archive(build: "Build") -> str:
     return ""
 
 
-def avg_duration(project_id: str, n: int = 5) -> Optional[float]:
-    """Mean duration of the last up-to-n SUCCESSFUL builds of a project, for ETA.
-    Only successful builds count — a build that failed fast would skew the ETA low."""
-    durs = []
+# Runs that reuse another build's artifact instead of building one: an
+# Install (re-deploy) or a Distribute (TestFlight upload). They take a fraction
+# of a build's time, have no artifact of their own and can't be installed or
+# distributed again themselves.
+DERIVED_SOURCES = ("install", "distribute")
+
+
+def is_derived(b: "Build") -> bool:
+    return b.source in DERIVED_SOURCES
+
+
+def build_kind(b: "Build") -> str:
+    """What kind of run this is, so durations are only compared like for like:
+    an install run against install runs, a Simulator build against Simulator
+    builds, a build that also deploys against builds that also deploy. Where
+    the run came from (UI button, git push) doesn't change the work done."""
+    if is_derived(b):
+        return b.source
+    return ":".join(["build", b.platform or "ios",
+                     "sim" if b.sim else "device",
+                     "deploy" if b.deploy else "archive"])
+
+
+def build_kind_label(b: "Build") -> str:
+    """Short human name for build_kind(), e.g. "Simulator build + deploy"."""
+    if b.source == "install":
+        return "install run"
+    if b.source == "distribute":
+        return "distribute run"
+    what = "Simulator build" if b.sim else "build"
+    return what + (" + deploy" if b.deploy else "")
+
+
+def avg_duration_info(build: "Build", n: int = 5) -> dict:
+    """ETA for a running build: mean duration of the last up-to-n SUCCESSFUL
+    runs of the same target and the same kind (build_kind). Only successful
+    runs count — one that failed fast would skew the ETA low.
+
+    If the target has no run of that kind yet, a build falls back to its other
+    builds (marked exact=False, so the UI can call it rough). Install and
+    distribute runs never feed a build's average, nor builds theirs.
+
+    → {"avg": seconds or None, "n": runs averaged, "exact": bool, "kind": label}"""
+    kind, derived = build_kind(build), is_derived(build)
+    exact, loose = [], []
     for b in HISTORY:
-        if b.project_id == project_id and b.state == "success":
-            d = b.duration()
-            if d and d > 0:
-                durs.append(d)
-        if len(durs) >= n:
+        if len(exact) >= n:
             break
-    return sum(durs) / len(durs) if durs else None
+        if b.id == build.id or b.project_id != build.project_id or b.state != "success":
+            continue
+        d = b.duration()
+        if not d or d <= 0:
+            continue
+        if build_kind(b) == kind:
+            exact.append(d)
+        elif not derived and not is_derived(b) and len(loose) < n:
+            loose.append(d)
+    durs, is_exact = (exact, True) if exact else (loose, False)
+    return {"avg": sum(durs) / len(durs) if durs else None, "n": len(durs),
+            "exact": is_exact, "kind": build_kind_label(build)}
+
+
+def avg_duration(build: "Build", n: int = 5) -> Optional[float]:
+    """Just the seconds of avg_duration_info()."""
+    return avg_duration_info(build, n)["avg"]
 
 
 def prune_outputs(project_id: str) -> None:
@@ -3687,7 +3745,10 @@ async def status():
     cur = None
     if CURRENT:
         cur = CURRENT.public()
-        cur["avg_duration"] = avg_duration(CURRENT.project_id)   # for ETA/progress
+        # For ETA/progress: same target, same kind of run (see avg_duration_info).
+        info = avg_duration_info(CURRENT)
+        cur["avg_duration"] = info["avg"]
+        cur["avg_basis"] = info
     # Free space where build outputs land, so the UI can warn before it fills.
     free = _disk_free_gb(OUTPUT_ROOT)
     # Deploys blocked on a person (locked devices), for the countdown banner.
@@ -4445,6 +4506,15 @@ async def download_artifact(build_id: str):
     return FileResponse(str(p), filename=p.name)
 
 
+def _reject_derived(b: Build, what: str) -> None:
+    """Install / distribute runs only reuse another build's artifact: point
+    the caller at that build instead."""
+    if is_derived(b):
+        raise HTTPException(status_code=400, detail=(
+            f"This is {'an' if b.source == 'install' else 'a'} {b.source} run, not a build — it can't be {what} itself. "
+            + (f"Use the build it came from ({b.from_build})." if b.from_build else "")).strip())
+
+
 @app.post("/build/{project_id}/install/{build_id}")
 async def install_artifact(project_id: str, build_id: str, request: Request,
                            x_build_token: str = Header(default="")):
@@ -4456,6 +4526,7 @@ async def install_artifact(project_id: str, build_id: str, request: Request,
     b = find_build(build_id)
     if not proj or not b or not b.artifact:
         raise HTTPException(status_code=404, detail="no such project/build/artifact")
+    _reject_derived(b, "installed")
     _require_ready(proj)
     body = await _json_body(request)
     devs = validate_device_ids(proj, body.get("devices"))
@@ -4480,6 +4551,7 @@ async def distribute_build(project_id: str, build_id: str, x_build_token: str = 
     b = find_build(build_id)
     if not proj or not b:
         raise HTTPException(status_code=404, detail="no such project/build")
+    _reject_derived(b, "distributed")
     if (b.platform or proj.platform) == "android":
         raise HTTPException(status_code=400, detail="Distribute is TestFlight-only for now. "
                             "For Android, download the APK/AAB and sideload it, upload it to "
