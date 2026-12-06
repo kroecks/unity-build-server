@@ -2,14 +2,21 @@
 """
 Build pipeline entry point (Python port of build.sh, in progress).
 
+    build.py build
     build.py android deploy <launch-only|install-only|after-build> [artifact]
     build.py android install <apk> <serial>
     build.py android launch <serial>
     build.py android ready <serial>
 
 All other inputs come from the UBS_* environment, as for build.sh. Exit
-status is 0 on success. build.sh calls this for every Android / Quest deploy;
-run it with -I (the package next to it is found by path, not sys.path).
+status is 0 on success, else build.sh's status for the same failure (2 for a
+merge that didn't go through, Unity's own for a failed Unity build).
+
+`build` is git sync -> editor -> pre-build steps -> release guard -> Unity
+player build -> build-info.json, then the Android install. For iOS it stops
+after the Unity build; build.sh then runs the Xcode stage. build.sh calls
+this for every build and every Android / Quest deploy. Run it with -I (the
+package next to it is found by path, not sys.path).
 """
 
 import os
@@ -17,14 +24,24 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from ubsbuild import android            # noqa: E402
+from ubsbuild import android, pipeline   # noqa: E402
 from ubsbuild.common import setup_stdio  # noqa: E402
+from ubsbuild.procs import Exit          # noqa: E402
 
 USAGE = __doc__.strip().split("\n\n")[1]
 
 
 def main(argv) -> int:
     setup_stdio()
+    try:
+        return _dispatch(argv)
+    except Exit as e:
+        return e.rc
+
+
+def _dispatch(argv) -> int:
+    if argv == ["build"]:
+        return pipeline.build()
     if len(argv) >= 2 and argv[0] == "android":
         cmd, rest = argv[1], argv[2:]
         if cmd == "deploy" and rest and rest[0] in android.DEPLOY_MODES:

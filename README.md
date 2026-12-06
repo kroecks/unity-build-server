@@ -773,23 +773,45 @@ can run on Windows without bash. The new code is `scripts/build.py` plus the
 server's own interpreter (`UBS_PYTHON`, which the server sets for build.sh)
 and travelling with build.sh in each build's scripts snapshot.
 
-Ported so far: **Android / Quest deploy** (`ubsbuild/android.py`). That covers
-device readiness, install with its failure triage (downgrade → `-d`,
-signature / versionCode conflicts → opt-in uninstall, storage, ABI, transient
-retries), wake, waiting for an unlock (same banner markers), keep-awake and
-launching with arguments. build.sh calls it for all three Android deploys:
+Ported so far:
 
-    build.py android deploy <launch-only|install-only|after-build> [artifact]
-    build.py android install <apk> <serial>   |  launch <serial>  |  ready <serial>
+- **The build itself** (`build.py build`, `ubsbuild/pipeline.py`): git sync
+  to origin/<branch> and the clean-only merge with push-back
+  (`gitsync.py`: timeouts that stop git's whole process group, retries, LFS
+  prefetch), BuildScript.cs, the Unity editor version and build-support
+  module via the `unity` CLI (`editor.py`, with the macOS and Windows Hub
+  layouts), pre-build steps, the release guard, the Unity player build with
+  its log streamed live, `commit.txt` / `merge-from.txt` / `build-info.json`.
+  For iOS it hands over to build.sh after Unity; build.sh does the Xcode stage.
+- **Android / Quest deploy** (`ubsbuild/android.py`): device readiness,
+  install with its failure triage (downgrade → `-d`, signature / versionCode
+  conflicts → opt-in uninstall, storage, ABI, transient retries), wake,
+  waiting for an unlock (same banner markers), keep-awake and launching with
+  arguments, for all three Android deploys.
 
-Its output and adb calls were checked against the old bash in 37 scenarios
-run side by side; `tests/test_build_py_android.py` pins them against a fake
-adb (`tests/fake_adb.py`). One intended difference: the keep-awake timer now
-runs in its own session, so cancelling a build no longer kills it before it
-ends the hold.
+```
+build.py build
+build.py android deploy <launch-only|install-only|after-build> [artifact]
+build.py android install <apk> <serial>   |  launch <serial>  |  ready <serial>
+```
 
-Still in bash (macOS only): git sync / merge, Unity install and batchmode
-build, pre-build steps, the release guard, and everything iOS / Xcode.
+Both were checked against the old bash side by side: 37 deploy scenarios and
+45 whole-build scenarios with real git repos (merges, conflicts, pushes,
+fetch failures and timeouts), a fake `unity` CLI and editor, and a fake adb.
+Output, files written, git state and installed editors matched.
+`tests/test_build_py_*.py` pin that against `tests/fake_unity.py` and
+`tests/fake_adb.py`, running `build.py` directly (no bash). Intended
+differences:
+- The keep-awake timer runs in its own session, so cancelling a build no
+  longer kills it before it ends the hold.
+- If the `unity` CLI prints something other than JSON right after installing
+  an editor, the build now says so and falls back to the default editor
+  path; the bash version exited with status 1 and no message.
+- A "shell" pre-build step runs with `bash -lc` as before; on Windows with
+  Git Bash if it's on PATH, else `cmd /c`.
+
+Still in bash (macOS only): the Install / Distribute short-circuits for iOS
+and the Xcode stage (compile, sign, archive, install, TestFlight).
 
 ## Files
 
