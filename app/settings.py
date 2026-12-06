@@ -314,3 +314,57 @@ def save_keyfile(config_path: Path, name: str, data: bytes) -> Path:
     with os.fdopen(fd, "wb") as f:
         f.write(data)
     return dest
+
+
+def _keystore_entry(cfg: dict, ks_path: str):
+    """(key in android_keystores, entry) for a keystore path as typed on a
+    target — same matching as the build (as typed, or expanded), else
+    ("default", …), else ("", None)."""
+    stores = cfg.get("android_keystores") or {}
+    exp = str(Path(ks_path).expanduser()) if ks_path else ""
+    for k, v in stores.items():
+        if k != "default" and isinstance(v, dict) and (k == ks_path or str(Path(k).expanduser()) == exp):
+            return k, v
+    if isinstance(stores.get("default"), dict):
+        return "default", stores["default"]
+    return "", None
+
+
+def keystore_status(cfg: dict, ks_path: str) -> dict:
+    ks_path = (ks_path or "").strip()
+    k, e = _keystore_entry(cfg, ks_path) if ks_path else ("", None)
+    exp = Path(ks_path).expanduser() if ks_path else None
+    return {"path": ks_path, "entry": k, "own": bool(k) and k != "default",
+            "store_pass_set": bool((e or {}).get("store_pass")),
+            "key_pass_set": bool((e or {}).get("key_pass")),
+            "file_exists": bool(exp and exp.is_file())}
+
+
+def set_keystore(path: Path, body: dict) -> tuple[dict, list]:
+    """Set one keystore's passwords (from a target's Edit panel). Goes through
+    save(), so the same rules apply; other keystores are left as they are."""
+    if not isinstance(body, dict):
+        raise SettingsError("expected an object")
+    ks = str(body.get("path") or "").strip()
+    if not ks:
+        raise SettingsError("set the target's Keystore path first")
+    if "\n" in ks or len(ks) > 4096:
+        raise SettingsError("bad keystore path")
+    store_pass, key_pass = body.get("store_pass") or "", body.get("key_pass") or ""
+    if not isinstance(store_pass, str) or not isinstance(key_pass, str):
+        raise SettingsError("passwords must be text")
+    cfg = load(path)
+    own, _ = _keystore_entry(cfg, ks)
+    own = own if own and own != "default" else ""
+    if not own and not store_pass:
+        raise SettingsError("enter the store password (this keystore has no entry of its own yet)")
+    rows = []
+    for p in (cfg.get("android_keystores") or {}):
+        row = {"path": p, "was": p}
+        if p == own:
+            row.update(path=own, store_pass=store_pass, key_pass=key_pass,
+                       key_pass_clear=bool(body.get("key_pass_clear")) and not key_pass)
+        rows.append(row)
+    if not own:
+        rows.append({"path": ks, "store_pass": store_pass, "key_pass": key_pass})
+    return save(path, {"android_keystores": rows})

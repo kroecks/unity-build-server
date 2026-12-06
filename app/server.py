@@ -87,6 +87,7 @@ from . import launchruns
 from . import hostdisk
 from . import virtual as virtmod
 from . import settings as settingsmod
+from . import configfiles
 from .ui import INDEX_HTML
 
 # --------------------------------------------------------------------------- #
@@ -2197,6 +2198,104 @@ async def api_settings_keyfile(request: Request, name: str = "", x_build_token: 
     except settingsmod.SettingsError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"path": str(dest)}
+
+
+@app.get("/api/settings/keystore")
+async def api_settings_keystore_get(path: str = "", x_build_token: str = Header(default="")):
+    """Whether a keystore path (as typed on a target) has passwords in
+    config.json: its own entry, the "default" one, or none."""
+    _check_token(x_build_token)
+    return settingsmod.keystore_status(CFG, path)
+
+
+@app.put("/api/settings/keystore")
+async def api_settings_keystore_put(request: Request, x_build_token: str = Header(default="")):
+    """{"path", "store_pass", "key_pass", "key_pass_clear"}: set the passwords
+    of one keystore (adds its row under Android keystores). An empty password
+    keeps the stored one."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    try:
+        cfg, _ = await asyncio.to_thread(settingsmod.set_keystore, CONFIG_PATH, body)
+    except settingsmod.SettingsError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"couldn't write {CONFIG_PATH}: {e}")
+    _apply_live(cfg)
+    return settingsmod.keystore_status(CFG, str(body.get("path") or ""))
+
+
+# Config files as text (app/configfiles.py). Always token-gated, even before a
+# token is set: they hold every secret.
+def _config_dirs() -> list:
+    return [CONFIG_PATH.parent, REGISTRY_PATH.parent]
+
+
+def _config_file_or_400(path: str) -> Path:
+    try:
+        return configfiles.resolve(_config_dirs(), path)
+    except configfiles.ConfigFileError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _is_config_json(p: Path) -> bool:
+    try:
+        return p == CONFIG_PATH.expanduser().resolve()
+    except OSError:
+        return False
+
+
+def _check_config_json(text: str) -> None:
+    d = json.loads(text)
+    if not str(d.get("build_token") or "").strip():
+        raise configfiles.ConfigFileError(
+            "config.json must keep a build_token — without one nobody can use the server")
+
+
+@app.get("/api/config-files")
+async def api_config_files(x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    files = await asyncio.to_thread(configfiles.list_files, _config_dirs())
+    cfg = str(CONFIG_PATH.expanduser().resolve()) if CONFIG_PATH.exists() else ""
+    for f in files:
+        f["is_config"] = f["path"] == cfg
+    return {"files": files}
+
+
+@app.get("/api/config-files/content")
+async def api_config_file_get(path: str = "", x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    p = _config_file_or_400(path)
+    try:
+        return await asyncio.to_thread(configfiles.read, p)
+    except configfiles.ConfigFileError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/api/config-files/content")
+async def api_config_file_put(request: Request, x_build_token: str = Header(default="")):
+    """{"path", "content", "hash"}: hash is what GET returned; 409 if the
+    file changed since. A saved config.json applies like a Settings save."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    p = _config_file_or_400(str(body.get("path") or ""))
+    content = body.get("content")
+    if not isinstance(content, str):
+        raise HTTPException(status_code=400, detail="content must be text")
+    is_cfg = _is_config_json(p)
+    try:
+        out = await asyncio.to_thread(configfiles.write, p, content, str(body.get("hash") or ""),
+                                      _check_config_json if is_cfg else None)
+    except configfiles.ConfigFileConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except configfiles.ConfigFileError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"couldn't write {p}: {e}")
+    if is_cfg:
+        _apply_live(settingsmod.load(CONFIG_PATH))
+        out["restart_pending"] = _restart_pending()
+    return out
 
 
 @app.post("/api/server/restart")

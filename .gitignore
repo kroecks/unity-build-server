@@ -4,6 +4,8 @@ config/config.json
 config/config.json.tmp
 # Key files uploaded from Settings (App Store Connect .p8, Android keystores).
 config/keys/
+# Previous versions kept by the Config files editor (may hold secrets).
+config/.backups/
 # The project registry the service writes — contains per-project paths/IDs.
 config/projects.json
 config/devices.json

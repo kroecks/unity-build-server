@@ -638,12 +638,22 @@ rest on the **⚙ Settings** tab:
 - **Unity service account.** The ID and secret, for unattended CLI sign-in
   (https://docs.unity.com/en-us/cloud/accounts/create-service-account).
 - **App Store Connect.** The key ID, the issuer ID, and the .p8 (upload it).
-- **Android.** Keystore passwords (upload the keystore too).
+- **Android.** Keystore passwords (upload the keystore too). A target's
+  **Edit** panel can also set the passwords for its own keystore path.
 - **The Gitea webhook secret.**
 - **Where clones, build output and logs go,** plus every other limit and
   default.
 
 Each project's Apple Team ID, bundle ID and so on are in its **Edit** panel.
+
+**Config files** (bottom of ⚙ Settings, shown once this browser's token is
+accepted) lists the server's files (`config.json`, `projects.json`,
+`groups.json`, `devices.json`, launch profiles / plans …) and opens one in a
+text editor, for fixes from a browser without a shell on the Mac. Saves apply
+at once; `.json` must parse; a file changed on the server since you opened it
+isn't overwritten; the previous version is kept in `config/.backups/` (newest
+10). `config.json` shows its secrets in plain text there, which is why it
+always needs the token.
 
 Settings are saved to `config/config.json`, which is readable only by your
 user. Hand edits still work, and keys the page doesn't know are kept. Most

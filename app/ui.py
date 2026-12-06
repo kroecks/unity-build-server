@@ -298,6 +298,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .st-ks { display:grid; grid-template-columns:2fr 1fr 1fr auto auto; gap:6px; align-items:center; margin-top:6px; }
   .st-ks input { padding:7px 8px; font-size:13px; }
   .st-ks button { padding:6px 9px; font-size:12px; }
+  /* ---- config files editor ---- */
+  .cf-list { display:flex; flex-direction:column; gap:4px; margin-top:8px; }
+  .cf-item { display:flex; gap:8px; align-items:baseline; padding:7px 10px; border-radius:8px; cursor:pointer;
+             background:rgba(255,255,255,.03); border:1px solid transparent; }
+  .cf-item:hover { background:rgba(255,255,255,.07); }
+  .cf-item.on { border-color:#3b82f6; background:rgba(59,130,246,.12); }
+  .cf-item b { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; }
+  .cf-item .meta { margin-left:auto; white-space:nowrap; }
+  .cf-ed { margin-top:10px; }
+  .cf-ed textarea { width:100%; box-sizing:border-box; min-height:420px; resize:vertical; tab-size:2;
+                    font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; line-height:1.45;
+                    white-space:pre; overflow:auto; }
+  .cf-bar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:6px; }
+  .cf-bar button { padding:7px 12px; font-size:13px; }
+  .cf-warn { font-size:12px; color:#fcd34d; margin-top:4px; }
+  .ks-pw { display:grid; grid-template-columns:1fr 1fr auto; gap:6px; align-items:end; margin-top:6px; }
+  .ks-pw input { min-width:0; }
   @media (max-width:700px){ .st-ks { grid-template-columns:1fr 1fr; } .st-ks .st-ks-path { grid-column:1 / -1; } }
   .st-bar { position:sticky; bottom:0; background:#0f1115ee; padding:10px 0; display:flex; gap:8px; align-items:center; z-index:5; }
   .st-bar button { flex:0 0 auto; }
@@ -741,6 +758,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button class="sec" id="stDiscard" disabled>Discard changes</button>
     <span class="meta" id="stMsg" style="flex:1"></span>
   </div>
+  <details class="card" id="cfCard" style="display:none">
+    <summary style="cursor:pointer; font-weight:700; font-size:15px">Config files</summary>
+    <div class="meta">The server's files as text: config.json, the project / target list and the rest.
+      Saved files take effect at once (config.json like a Settings save). JSON is checked before saving and
+      the previous version is kept in a <code>.backups</code> folder next to the file.
+      <b>config.json shows its secrets in plain text here.</b></div>
+    <div class="cf-list" id="cfList"><div class="meta">Loading…</div></div>
+    <div class="cf-ed" id="cfEd" style="display:none">
+      <div class="logbar" style="margin:0"><b id="cfName"></b><span class="meta" id="cfPath"></span></div>
+      <textarea id="cfText" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+      <div class="cf-bar">
+        <button id="cfSave" disabled>Save</button>
+        <button class="sec" id="cfFormat" title="Re-indent the JSON (2 spaces)">Format JSON</button>
+        <button class="sec" id="cfReload" title="Load the file again from the server">Reload</button>
+        <button class="sec" id="cfClose">Close</button>
+        <span class="meta" id="cfMsg" style="flex:1"></span>
+      </div>
+      <div class="cf-warn" id="cfWarn"></div>
+    </div>
+  </details>
   </div><!-- /paneSettings -->
 
 <div class="modal" id="picker" style="display:none">
@@ -2657,7 +2694,16 @@ function toggleEdit(el, p) {
           <input type="text" data-f="keystore_path" value="${esc(p.keystore_path)}" placeholder="~/keys/game.keystore"></div>
         <div><label>Key alias</label><input type="text" data-f="keystore_alias" value="${esc(p.keystore_alias)}"></div>
       </div>
-      <small class="hint">Passwords are NOT stored here — they're under ⚙ Settings → Android keystores.</small>
+      <div data-kspw>
+        <label style="margin-top:8px">Keystore passwords <span class="st-tag" data-ksstat>…</span>
+          <small class="hint">(kept in config.json on the Mac, not with the target; empty = keep what's stored)</small></label>
+        <div class="ks-pw">
+          <input type="password" data-ks="store_pass" autocomplete="new-password" placeholder="store password">
+          <input type="password" data-ks="key_pass" autocomplete="new-password" placeholder="key password (= store)">
+          <button class="sec" data-ks="save" style="padding:7px 10px">Save passwords</button>
+        </div>
+        <small class="hint" data-ksmsg></small>
+      </div>
       <div class="toggle"><input type="checkbox" data-f="bump_version_from_devices" ${p.bump_version_from_devices!==false?"checked":""}><label>Bump the build number past the versionCode already on the default devices (checked before building)</label></div>
       <div class="toggle"><input type="checkbox" data-f="uninstall_on_conflict" ${p.uninstall_on_conflict?"checked":""}><label>Uninstall &amp; reinstall if the device's copy still blocks the install (newer version / different key) — <b>wipes the app's data on the device</b></label></div>
     </div>
@@ -2854,6 +2900,36 @@ function toggleEdit(el, p) {
     catch(e){ alert("Save failed: " + e.message); }
   };
   area._getInherit = wireInherit(area, p, stepsEd);
+  // ---- keystore passwords: stored in config.json's android_keystores under
+  // the keystore path, set from here without visiting ⚙ Settings.
+  (() => {
+    const box = area.querySelector("[data-kspw]"); if (!box) return;
+    const pathEl = area.querySelector('[data-f="keystore_path"]');
+    const stat = box.querySelector("[data-ksstat]"), msg = box.querySelector("[data-ksmsg]");
+    const show = st => {
+      const ok = st.store_pass_set;
+      stat.className = "st-tag" + (ok ? " set" : "");
+      stat.textContent = !st.path ? "debug key" : !ok ? "not set" : st.own ? "set" : "using “default”";
+      msg.textContent = st.path && !st.file_exists ? `⚠ No file at ${st.path} on the Mac (upload one under ⚙ Settings → Android).` : "";
+      box.querySelectorAll("input,button").forEach(el => el.disabled = !st.path);
+    };
+    const refresh = async () => {
+      try { show(await api("GET", `/api/settings/keystore?path=${encodeURIComponent(pathEl.value.trim())}`)); }
+      catch(e) { stat.textContent = "token needed"; box.querySelectorAll("input,button").forEach(el => el.disabled = true); }
+    };
+    let t; pathEl.addEventListener("input", () => { clearTimeout(t); t = setTimeout(refresh, 400); });
+    box.querySelector('[data-ks="save"]').onclick = async () => {
+      const sp = box.querySelector('[data-ks="store_pass"]'), kp = box.querySelector('[data-ks="key_pass"]');
+      if (!sp.value && !kp.value) { msg.textContent = "Type a password first."; return; }
+      msg.innerHTML = '<span class="spin"></span> saving…';
+      try {
+        const st = await api("PUT", "/api/settings/keystore", { path: pathEl.value.trim(), store_pass: sp.value, key_pass: kp.value });
+        sp.value = ""; kp.value = ""; show(st);
+        msg.textContent = `✓ Saved for ${st.path}` + (st.path !== (p.keystore_path || "") ? " — also Save the target so it uses this path." : "");
+      } catch(e) { msg.textContent = "✕ " + e.message; }
+    };
+    refresh();
+  })();
   area.querySelector('[data-s="verify"]').onclick = async () => {
     try { await api("POST", `/api/projects/${p.id}/verify`); await loadProjects(); }
     catch(e){ alert("Verify failed: " + e.message); }
@@ -5527,7 +5603,7 @@ async function stLoad() {
       /401|token/i.test(e.message) ? " — enter this browser's access token above and tap Use." : ""}</div>`; return; }
   ST.ks = JSON.parse(JSON.stringify(ST.data.values.android_keystores || [])).map(r => ({ ...r, was: r.path }));
   $("stPath").textContent = ST.data.config_exists ? ST.data.config_path : `${ST.data.config_path} (created when you save)`;
-  stRender(); stBanner();
+  stRender(); stBanner(); cfLoadList();
 }
 function stField(f) {
   const v = ST.data.values[f.key], det = ST.data.detected || {};
@@ -5697,6 +5773,92 @@ async function stRestart() {
   }
   b.innerHTML = "The server hasn't come back after a minute. Check it on the Mac (dev/service.sh status).";
 }
+// ---- Config files: edit the server's files as text (app/configfiles.py) ---- //
+// Only shown once the server accepts this browser's token.
+const CF = { files: [], cur: null, saved: "" };
+const cfDirty = () => !!CF.cur && $("cfText").value !== CF.saved;
+const cfSize = n => n < 1024 ? `${n} B` : `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+async function cfLoadList() {
+  let r;
+  try { r = await api("GET", "/api/config-files"); }
+  catch(e) { $("cfCard").style.display = "none"; return; }       // no / wrong token: hide it
+  CF.files = r.files || [];
+  $("cfCard").style.display = "block";
+  const dirs = [...new Set(CF.files.map(f => f.dir))];
+  $("cfList").innerHTML = CF.files.length ? CF.files.map((f, i) => `<div class="cf-item${CF.cur && CF.cur.path === f.path ? " on" : ""}" data-i="${i}"
+      title="${esc(f.path)}"><b>${esc(f.name)}</b>${dirs.length > 1 ? `<span class="meta">${esc(f.dir)}</span>` : ""}
+      ${f.is_config ? '<span class="st-tag">secrets</span>' : ""}
+      <span class="meta">${cfSize(f.size)} · ${new Date(f.mtime * 1000).toLocaleString()}</span></div>`).join("")
+    : `<div class="meta">No config files found.</div>`;
+  $("cfList").querySelectorAll(".cf-item").forEach(el => el.onclick = () => cfOpen(CF.files[+el.dataset.i]));
+}
+async function cfOpen(f, force) {
+  if (!force && cfDirty() && !confirm(`Discard your unsaved changes to ${CF.cur.name}?`)) return;
+  $("cfMsg").innerHTML = '<span class="spin"></span> loading…';
+  try {
+    const d = await api("GET", `/api/config-files/content?path=${encodeURIComponent(f.path)}`);
+    CF.cur = d; CF.saved = d.content;
+    $("cfText").value = d.content; $("cfName").textContent = d.name; $("cfPath").textContent = d.path;
+    $("cfFormat").style.display = d.kind === "json" ? "" : "none";
+    $("cfEd").style.display = "block"; $("cfMsg").textContent = "";
+    $("cfList").querySelectorAll(".cf-item").forEach(el => el.classList.toggle("on", CF.files[+el.dataset.i].path === d.path));
+    cfCheck();
+  } catch(e) { $("cfMsg").textContent = "✕ " + e.message; }
+}
+function cfCheck() {
+  const dirty = cfDirty();
+  $("cfSave").disabled = !dirty; $("cfSave").textContent = dirty ? "Save" : "Saved";
+  if (dirty && $("cfMsg").textContent.startsWith("✓")) $("cfMsg").textContent = "";
+  let warn = "";
+  if (CF.cur && CF.cur.kind === "json") {
+    try { JSON.parse($("cfText").value); }
+    catch(e) { warn = "⚠ Not valid JSON yet: " + e.message; }
+  }
+  $("cfWarn").textContent = warn;
+}
+$("cfText").addEventListener("input", cfCheck);
+$("cfText").addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); if (cfDirty()) $("cfSave").click(); return; }
+  if (e.key === "Tab" && !e.shiftKey) {                           // indent instead of leaving the box
+    e.preventDefault();
+    const t = e.target, a = t.selectionStart, b = t.selectionEnd;
+    t.setRangeText("  ", a, b, "end"); cfCheck();
+  }
+});
+$("cfFormat").onclick = () => {
+  try { $("cfText").value = JSON.stringify(JSON.parse($("cfText").value), null, 2) + "\n"; cfCheck(); }
+  catch(e) { $("cfMsg").textContent = "✕ Can't format: " + e.message; }
+};
+$("cfReload").onclick = () => CF.cur && cfOpen(CF.cur);
+$("cfClose").onclick = () => {
+  if (cfDirty() && !confirm(`Discard your unsaved changes to ${CF.cur.name}?`)) return;
+  CF.cur = null; CF.saved = ""; $("cfEd").style.display = "none";
+  $("cfList").querySelectorAll(".cf-item.on").forEach(el => el.classList.remove("on"));
+};
+$("cfSave").onclick = async () => {
+  if (!CF.cur || !cfDirty()) return;
+  const text = $("cfText").value;
+  if (CF.cur.kind === "json") { try { JSON.parse(text); } catch(e) { $("cfMsg").textContent = "✕ Not valid JSON: " + e.message; return; } }
+  $("cfSave").disabled = true; $("cfMsg").innerHTML = '<span class="spin"></span> saving…';
+  try {
+    const d = await api("PUT", "/api/config-files/content", { path: CF.cur.path, content: text, hash: CF.cur.hash });
+    CF.cur = d; CF.saved = d.content;
+    if ($("cfText").value === text) $("cfText").value = d.content;
+    $("cfMsg").textContent = `✓ Saved ${new Date().toLocaleTimeString()}`;
+    cfCheck();
+    if (d.restart_pending !== undefined) {                    // config.json: refresh the form above
+      try {
+        const tok = JSON.parse(d.content).build_token;
+        if (tok && tok !== token()) { $("token").value = tok; localStorage.setItem("ubs_token", tok); }
+      } catch(e) {}
+      ST.data = await api("GET", "/api/settings"); stRender(); stBanner();
+    }
+    cfLoadList();
+    if (typeof loadProjects === "function") loadProjects();
+  } catch(e) { $("cfMsg").textContent = "✕ " + e.message; cfCheck(); }
+};
+window.addEventListener("beforeunload", e => { if (cfDirty()) { e.preventDefault(); e.returnValue = ""; } });
+
 // First run: no access token yet.
 $("setupGen").onclick = () => { $("setupToken").value = stGen(); };
 $("setupSave").onclick = async () => {
