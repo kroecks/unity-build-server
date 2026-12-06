@@ -134,6 +134,29 @@ Per project (Edit):
 - **Default deploy targets** — one or more devices; Build / webhook deploys
   install to each one that's online and skip (and log) the rest.
 
+**Now / Apps from this server** (top of the device panel, refreshed every
+10 s while it's open, ↻ to ask again):
+- **Now** — what the server is doing with the device (a build deploying to
+  it, a Launch-tab run holding it; tap to open), the app **in front**
+  (Android / Quest: the resumed activity), what's **running**, and on
+  iPhone / iPad whether it's locked. iOS doesn't say which app is in front,
+  so iPhone / iPad / Simulator list running apps instead.
+- **Apps from this server** — one card per bundle id / package name of the
+  projects that can deploy to the device. It shows the **installed version**
+  (`versionName (versionCode)` / `CFBundleShortVersionString (CFBundleVersion)`)
+  and the build it matches, how many builds behind the newest successful
+  build it is (build numbers are shared by every target of one app, so they
+  compare directly), and the **last time this server pushed** the app here.
+  If that push succeeded but the device has a different build number, the
+  card warns that the install didn't take.
+- **▶ Open** (Android wakes the screen first) · **■ Close** (force-stop) ·
+  **⤓ Install <latest>** (when it's behind, missing, or the last push didn't
+  take) · **Uninstall** (asks first; wipes the app's data). Only apps this
+  server builds can be controlled. Open has no log capture; use **▶ Launch**
+  in the Install section for that.
+- API: `GET /api/devices/{id}/apps[?refresh=1]`,
+  `POST /api/devices/{id}/apps` `{"bundle_id", "action": "open"|"close"|"uninstall"}` (token).
+
 **Device panel** (click a device): install any compatible project's build with
 a launch profile, and power controls for Android / Quest:
 - **Wake** — screen on + dismiss a swipe lock screen (a PIN / pattern can't be

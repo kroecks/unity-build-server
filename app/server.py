@@ -84,6 +84,7 @@ from . import devicepower
 from . import repostatus
 from . import hoststats
 from . import launchruns
+from . import deviceapps
 from . import hostdisk
 from . import virtual as virtmod
 from . import settings as settingsmod
@@ -3195,6 +3196,204 @@ async def api_virtual_screenshot(dev_id: str, display: str = ""):
     return Response(content=data, media_type="image/png",
                     headers={"Cache-Control": "no-store", "X-Display": shot or "",
                              "X-Displays": json.dumps(VIRTUAL.displays(dev_id))})
+
+
+# --------------------------------------------------------------------------- #
+# Device panel: activity + the server's apps on a device (app/deviceapps.py)
+# --------------------------------------------------------------------------- #
+
+_APPS_LOCKS: dict = {}
+_APPS_CACHE: dict = {}          # dev id -> (time, snapshot)
+_APPS_CACHE_S = 4.0
+
+
+def _build_num(b: Build) -> Optional[int]:
+    s = str(b.build_number or "").strip()
+    return int(s) if s.isdigit() else None
+
+
+def _targets_device(b: Build, dev_id: str) -> bool:
+    """Was / is this build putting its artifact on dev_id?"""
+    if not b.deploy:
+        return False
+    if dev_id in (b.deployed_to or []) or dev_id in (b.virtual_targets or []):
+        return True
+    if b.state == "queued" and not b.deployed_to:
+        # Not resolved yet: the picked devices, else the project's defaults.
+        if b.devices:
+            return dev_id in b.devices
+        p = reg.get(b.project_id)
+        return bool(p) and dev_id in default_device_ids(p)
+    return False
+
+
+def _tracked_apps(d: dict) -> list[dict]:
+    """The apps this server builds for this device: one per bundle id, with the
+    targets (projects) that ship it."""
+    groups: dict = {}
+    for p in reg.list():
+        if not p.bundle_id or p.onboard_state or not is_compatible(p, d):
+            continue
+        if not deviceapps.valid_bundle(p.bundle_id):
+            continue
+        groups.setdefault(p.bundle_id, []).append(p)
+    return [{"bundle_id": b, "projects": ps} for b, ps in groups.items()]
+
+
+def _compare_builds(d: dict, projs: list, inst: dict) -> dict:
+    """Where the installed copy sits among this server's builds of the app:
+    the matching build, the newest one, how many newer ones there are, and
+    the last time this server pushed the app to this device."""
+    pids = {p.id for p in projs}
+    sim = d.get("kind") == "ios-sim"
+    ios = d.get("platform") == "ios"
+    cands = [b for b in HISTORY if b.project_id in pids and _is_real_build(b) and b.state == "success"
+             and (not ios or bool(b.sim) == sim)]
+    numbered = [b for b in cands if _build_num(b) is not None]
+    latest = max(numbered, key=_build_num) if numbered else (cands[0] if cands else None)
+    latest_inst = None
+    for p in projs:
+        b = latest_installable_build(p, sim=sim)
+        if b and (latest_inst is None or (_build_num(b) or 0) > (_build_num(latest_inst) or 0)):
+            latest_inst = b
+
+    def brief(b: Optional[Build]) -> Optional[dict]:
+        if not b:
+            return None
+        pb = b.public()
+        return {"id": b.id, "project_id": b.project_id, "project_name": pb.get("project_name"),
+                "version_label": pb.get("version_label") or "", "build_number": b.build_number,
+                "version": b.version, "commit_short": pb.get("commit_short"),
+                "branch": b.branch, "created_at": b.created_at, "finished_at": b.finished_at,
+                "state": b.state, "source": b.source}
+
+    res: dict = {"latest": brief(latest), "latest_installable": brief(latest_inst),
+                 "match": None, "behind": None, "status": "unknown"}
+    code = str(inst.get("build") or "").strip()
+    if inst.get("installed") is False:
+        res["status"] = "not_installed"
+    elif inst.get("installed") and code.isdigit():
+        n = int(code)
+        match = next((b for b in cands if _build_num(b) == n), None)
+        res["match"] = brief(match)
+        newer = {_build_num(b) for b in numbered if _build_num(b) > n}
+        res["behind"] = len(newer)
+        if not numbered:
+            res["status"] = "no_builds"
+        elif newer:
+            res["status"] = "behind"
+        elif n > _build_num(latest):
+            res["status"] = "ahead"          # e.g. built elsewhere / TestFlight
+        else:
+            res["status"] = "latest"
+
+    # The last time this server put the app on this device (build + deploy,
+    # Install, Simulator deploy), finished or still going.
+    last = None
+    active = [b for b in ([CURRENT, _REATTACH] + list(QUEUE)) if b]
+    for b in active + list(HISTORY):
+        if b.project_id in pids and _targets_device(b, d["id"]):
+            last = b
+            break
+    lp = brief(last)
+    if lp:
+        lp["in_progress"] = last.state in ("queued", "running")
+        if (last.state == "success" and inst.get("installed") and code
+                and last.build_number and str(last.build_number) != code):
+            lp["mismatch"] = True        # pushed X, device has Y: install didn't take
+    res["last_push"] = lp
+    return res
+
+
+def _device_activity(dev_id: str) -> list[dict]:
+    """What the server itself is doing with this device right now."""
+    out = []
+    for b in [x for x in ([CURRENT, _REATTACH] + list(QUEUE)) if x]:
+        if _targets_device(b, dev_id):
+            pb = b.public()
+            out.append({"kind": "build", "state": b.state, "link": f"#build={b.id}",
+                        "text": f"{pb.get('kind_label') or 'build'} · {pb.get('project_name')}"
+                                + (f" {pb.get('version_label')}" if pb.get("version_label") else "")})
+    for r in list(LAUNCH_RUNS.active.values()):
+        for e in r.get("entries") or []:
+            if e.get("device") == dev_id and e.get("state") in launchruns.ACTIVE_ENTRY:
+                out.append({"kind": "run", "state": e.get("state"), "link": f"#run={r['id']}",
+                            "text": f"{r.get('name') or 'launch run'}"
+                                    + (f" — {e['note']}" if e.get("note") else "")})
+    return out
+
+
+async def _device_apps(d: dict, force: bool = False) -> dict:
+    dev_id = d["id"]
+    lock = _APPS_LOCKS.setdefault(dev_id, asyncio.Lock())
+    async with lock:
+        hit = _APPS_CACHE.get(dev_id)
+        if hit and not force and time.time() - hit[0] < _APPS_CACHE_S:
+            return hit[1]
+        tracked = _tracked_apps(d)
+        transport = _live_transport(dev_id) if d.get("online") or d.get("booted") else ""
+        snap = await deviceapps.snapshot(d, transport, _adb_path(), str(VIRTUAL.cfg.sim_set),
+                                         [t["bundle_id"] for t in tracked])
+        apps = []
+        for t in tracked:
+            inst = snap["apps"].get(t["bundle_id"]) or {"installed": None}
+            apps.append({"bundle_id": t["bundle_id"],
+                         "projects": [{"id": p.id, "name": p.name} for p in t["projects"]],
+                         **inst, **_compare_builds(d, t["projects"], inst)})
+        lock_state = ""
+        if transport and d.get("platform") == "ios" and d.get("kind") not in devmod.VIRTUAL_KINDS:
+            lock_state = await launchruns.ios_lock_state(transport)
+        res = {"online": bool(transport), "foreground": snap["foreground"],
+               "can_foreground": snap["can_foreground"], "running_apps": snap["running_apps"][:12],
+               "apps": apps, "notes": snap["notes"], "lock": lock_state, "checked_at": time.time()}
+        _APPS_CACHE[dev_id] = (time.time(), res)
+        return res
+
+
+@app.get("/api/devices/{dev_id}/apps")
+async def api_device_apps(dev_id: str, refresh: bool = Query(default=False)):
+    """The device panel's Activity + Apps sections: foreground app (Android),
+    running apps, each tracked app's installed version compared with this
+    server's builds, and what the server is doing with the device."""
+    await DEVICES.scan(max_age=5)
+    d = DEVICES.get(dev_id)
+    if not d:
+        raise HTTPException(status_code=404, detail="no such device")
+    res = await _device_apps(d, force=refresh)
+    return {**res, "activity": _device_activity(dev_id)}
+
+
+@app.post("/api/devices/{dev_id}/apps")
+async def api_device_app_action(dev_id: str, request: Request, x_build_token: str = Header(default="")):
+    """{"bundle_id": "...", "action": "open" | "close" | "uninstall"} — only for
+    apps this server builds for the device. Uninstall wipes the app's data."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    bundle, what = str(body.get("bundle_id") or ""), str(body.get("action") or "")
+    await DEVICES.scan(max_age=5)
+    d = DEVICES.get(dev_id)
+    if not d:
+        raise HTTPException(status_code=404, detail="no such device")
+    if bundle not in {t["bundle_id"] for t in _tracked_apps(d)}:
+        raise HTTPException(status_code=400, detail="not an app this server builds for this device")
+    transport = _live_transport(dev_id) if d.get("online") or d.get("booted") else ""
+    if not transport:
+        raise HTTPException(status_code=409, detail="device is offline" + (" (boot it first)" if d.get("kind") in devmod.VIRTUAL_KINDS else ""))
+    if what == "open" and d.get("platform") == "android" and d.get("kind") not in devmod.VIRTUAL_KINDS:
+        try:
+            await POWER.wake(d)      # an app opened behind the lock screen stays paused
+        except Exception:
+            pass
+    try:
+        msg = await deviceapps.action(d, transport, _adb_path(), str(VIRTUAL.cfg.sim_set), bundle, what)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=f"{what} failed: {e}")
+    if what in ("open", "close"):
+        await asyncio.sleep(1.0)     # let the process list catch up
+    res = await _device_apps(d, force=True)
+    return {"message": msg, **res, "activity": _device_activity(dev_id)}
 
 
 async def _log_target(proj: Project, device: str) -> str:

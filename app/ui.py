@@ -98,6 +98,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .dev.click:hover { background:#20242d; }
   .dp-sec { font-weight:600; font-size:14px; margin:16px 0 2px; padding-top:12px; border-top:1px solid #2a2f3a; }
   .dp-power .row > * { min-width:0; }
+  .da-head { display:flex; align-items:center; gap:8px; }
+  .da-head button { margin-left:auto; padding:3px 9px; font-size:12px; }
+  .da-line { font-size:13px; margin:4px 0; overflow-wrap:anywhere; }
+  .da-line a { color:#93c5fd; }
+  .da-app { border:1px solid #2a2f3a; border-radius:8px; padding:8px 10px; margin-top:8px; }
+  .da-app .da-title { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-weight:600; }
+  .da-app .row { margin-top:8px; flex-wrap:wrap; gap:6px; }
+  .da-app .row button { padding:5px 10px; font-size:12px; flex:0 0 auto; }
+  .da-ver { font-family:ui-monospace,Menlo,monospace; color:#e5e7eb; }
   #devPanel .meta { word-break:normal; overflow-wrap:anywhere; }
   .dot { width:9px; height:9px; border-radius:50%; background:#4b5563; flex:0 0 auto; }
   .dot.on { background:#22c55e; box-shadow:0 0 6px #22c55e88; }
@@ -914,6 +923,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="meta" id="dpSub"></div>
     <div class="meta" id="dpLive"></div>
 
+    <div class="dp-sec da-head">Now
+      <span class="meta" id="daChecked" style="font-weight:400; margin:0"></span>
+      <button class="sec" id="daRefresh" title="Ask the device again now">↻</button>
+    </div>
+    <div id="daNow"><div class="meta">Checking…</div></div>
+
+    <div class="dp-sec">Apps from this server</div>
+    <div id="daApps"></div>
+    <div class="meta" id="daErr" style="color:#fca5a5"></div>
+
     <div class="dp-sec">Power</div>
     <div id="dpPower" class="dp-power">
       <div class="row" style="margin-top:8px; align-items:center">
@@ -1616,6 +1635,7 @@ function closeDevicePanel() {
   if (typeof dvLiveStop === "function") dvLiveStop();
   $("devPanel").style.display = "none";
   DP.id = null; DP.seq++; clearInterval(DP.timer); DP.timer = null;
+  if (typeof daStop === "function") daStop();
 }
 $("dpClose").onclick = closeDevicePanel;
 $("devPanel").onclick = (e) => { if (e.target === $("devPanel")) closeDevicePanel(); };
@@ -1700,6 +1720,7 @@ function openDevicePanel(id) {
   $("dpPowerErr").textContent = "";
   renderPanelHead(d);
   setupInstall(d);
+  daStart(id);
   $("devPanel").style.display = "flex";
   $("dvImg").style.display = "none"; $("dvImg").removeAttribute("src"); $("dvErr").textContent = "";
   $("dvDispRow").style.display = "none"; $("dvDisp").innerHTML = ""; DP.disp = "";
@@ -1782,6 +1803,152 @@ $("dvLive").onclick = async () => {
     await new Promise(r => setTimeout(r, 2000));
   }
 };
+
+// ---- device panel: Now (activity) + Apps from this server ------------------ //
+// /api/devices/{id}/apps: what's in front / running, what the server is doing
+// with the device, and each tracked app's installed version vs our builds.
+const DA = { seq: 0, timer: null, loading: false, busy: 0, data: null };
+function daStop() { clearInterval(DA.timer); DA.timer = null; DA.seq++; DA.data = null; }
+function daStart(id) {
+  daStop();
+  $("daNow").innerHTML = `<div class="meta">Checking…</div>`;
+  $("daApps").innerHTML = ""; $("daErr").textContent = ""; $("daChecked").textContent = "";
+  daLoad(id, false);
+  DA.timer = setInterval(() => { if (DP.id === id && !DA.busy) daLoad(id, false); }, 10000);
+}
+async function daLoad(id, refresh) {
+  if (DA.loading && !refresh) return;
+  const my = DA.seq; DA.loading = true;
+  try {
+    const r = await fetch(`/api/devices/${encodeURIComponent(id)}/apps${refresh ? "?refresh=1" : ""}`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
+    const data = await r.json();
+    if (my !== DA.seq || DP.id !== id) return;
+    DA.data = data; $("daErr").textContent = "";
+    daRender(id, data);
+  } catch(e) {
+    if (my === DA.seq) $("daErr").textContent = "Couldn't ask the device: " + e.message;
+  } finally { if (my === DA.seq) DA.loading = false; }
+}
+$("daRefresh").onclick = () => { if (DP.id) daLoad(DP.id, true); };
+// Build / run links inside the panel: close it so the log isn't hidden behind.
+$("devPanel").addEventListener("click", (e) => {
+  if (e.target.closest('#daNow a[href^="#"], #daApps a[href^="#"]')) closeDevicePanel();
+});
+
+const daVer = (v, b) => v && b ? `${v} (${b})` : (v || (b ? `build ${b}` : ""));
+function daBuildLink(b, text) {
+  return `<a href="#build=${encodeURIComponent(b.id)}" title="Open this build">${esc(text || b.version_label || b.id.slice(0, 8))}</a>`;
+}
+function daBuildBits(b) {
+  return [b.commit_short ? `<span class="da-ver">${esc(b.commit_short)}</span>` : "",
+          b.branch ? esc(b.branch) : "", b.created_at ? ago(b.created_at) : ""].filter(Boolean).join(" · ");
+}
+
+function daRender(id, r) {
+  const d = devById(id) || {};
+  $("daChecked").textContent = r.checked_at ? `checked ${new Date(r.checked_at * 1000).toLocaleTimeString()}` : "";
+  const names = {};
+  (r.apps || []).forEach(a => names[a.bundle_id] = (a.projects || []).map(p => p.name).join(" / "));
+
+  // ---- Now ----
+  const now = [];
+  (r.activity || []).forEach(a => now.push(`<div class="da-line"><span class="badge run">${a.kind === "build" ? "⚙" : "▶"} ${esc(a.state)}</span>
+    <a href="${esc(a.link)}">${esc(a.text)}</a></div>`));
+  if (!(r.activity || []).length) now.push(`<div class="da-line meta" style="margin:4px 0">Server: not building or running anything on this device.</div>`);
+  if (!r.online) {
+    now.push(`<div class="da-line meta">${isVirt(d) ? "Not running — boot it to see what's on it." : "Offline — can't ask what's on it."}</div>`);
+  } else {
+    if (r.foreground) {
+      const fg = r.foreground, tracked = names[fg.package];
+      const act = (fg.activity || "").startsWith(fg.package + ".") ? fg.activity.slice(fg.package.length) : fg.activity;
+      now.push(`<div class="da-line">In front: <b>${esc(tracked || fg.package)}</b>
+        <span class="meta" style="margin:0">${tracked ? esc(fg.package) + " · " : ""}${esc(act || "")}</span></div>`);
+    } else if (r.can_foreground) {
+      now.push(`<div class="da-line meta">In front: unknown (screen off or locked?)</div>`);
+    }
+    if (r.lock) now.push(`<div class="da-line">Lock: ${r.lock === "locked" ? `<span class="badge amber">locked</span>` : esc(r.lock)}</div>`);
+    const running = (r.apps || []).filter(a => a.running).map(a => `<b>${esc(names[a.bundle_id])}</b>`)
+      .concat((r.running_apps || []).filter(a => !a.foreground).map(a => esc(a.name)));
+    if (running.length) now.push(`<div class="da-line">Running: ${running.join(", ")}</div>`);
+    else if (!r.can_foreground) now.push(`<div class="da-line meta">No apps running.</div>`);
+    (r.notes || []).forEach(n => now.push(`<div class="meta">${esc(n)}</div>`));
+  }
+  $("daNow").innerHTML = now.join("");
+
+  // ---- Apps ----
+  if (!(r.apps || []).length) {
+    $("daApps").innerHTML = `<div class="meta">No project with a bundle id / package name targets this kind of device.</div>`;
+    return;
+  }
+  $("daApps").innerHTML = r.apps.map((a, i) => {
+    const inst = a.installed === true, unknown = a.installed == null;
+    const badges = [];
+    if (a.foreground) badges.push(`<span class="badge ok">in front</span>`);
+    else if (a.running) badges.push(`<span class="badge ok">running</span>`);
+    if (a.status === "latest") badges.push(`<span class="badge ok">✓ latest build</span>`);
+    else if (a.status === "behind") badges.push(`<span class="badge warn">${a.behind} build${a.behind === 1 ? "" : "s"} behind</span>`);
+    else if (a.status === "ahead") badges.push(`<span class="badge amber" title="Its build number is higher than any successful build on this server — built elsewhere or from TestFlight?">newer than builds here</span>`);
+    const lines = [];
+    if (unknown) lines.push(`<div class="da-line meta">Installed: ${r.online ? esc(a.error || "couldn't tell") : "unknown (device offline)"}</div>`);
+    else if (!inst) lines.push(`<div class="da-line">Installed: <span class="meta" style="margin:0">not installed</span></div>`);
+    else {
+      const when = a.updated_at ? ` · updated ${ago(a.updated_at)}` : "";
+      lines.push(`<div class="da-line">Installed: <span class="da-ver">${esc(daVer(a.version, a.build) || "?")}</span><span class="meta" style="margin:0">${when}</span></div>`);
+      if (a.match) lines.push(`<div class="da-line meta" style="margin:2px 0">= ${daBuildLink(a.match)}${a.match.project_name && (a.projects || []).length > 1 ? ` (${esc(a.match.project_name)})` : ""} · ${daBuildBits(a.match)}</div>`);
+      else if (a.build && a.status !== "no_builds") lines.push(`<div class="da-line meta" style="margin:2px 0">No build here has number ${esc(a.build)}${a.status === "behind" ? " (an older one, since trimmed?)" : ""}.</div>`);
+    }
+    if (a.latest && (a.status === "behind" || !inst))
+      lines.push(`<div class="da-line">Latest build: ${daBuildLink(a.latest)}${a.latest.project_name && (a.projects || []).length > 1 ? ` (${esc(a.latest.project_name)})` : ""} <span class="meta" style="margin:0">· ${daBuildBits(a.latest)}</span></div>`);
+    else if (!a.latest) lines.push(`<div class="da-line meta">No successful ${d.kind === "ios-sim" ? "Simulator " : ""}builds of this app on the server yet.</div>`);
+    const lp = a.last_push;
+    if (lp) {
+      const st = lp.in_progress ? `<span class="badge run">${esc(lp.state)}</span>`
+        : lp.state === "success" ? `<span class="badge ok">✓</span>` : `<span class="badge bad">${esc(lp.state)}</span>`;
+      lines.push(`<div class="da-line">Last pushed here: ${daBuildLink(lp, lp.version_label || "build")}
+        <span class="meta" style="margin:0">· ${lp.source === "install" ? "Install" : "build + deploy"} · ${ago(lp.finished_at || lp.created_at)}</span> ${st}</div>`);
+      if (lp.mismatch) lines.push(`<div class="da-line" style="color:#fdba74">⚠ The device has ${esc(daVer(a.version, a.build))}, not the ${esc(lp.version_label || "build")} pushed last — that install didn't take. Check the build log.</div>`);
+    }
+    const li = a.latest_installable;
+    const offerInstall = li && r.online && (!inst || a.status === "behind" || (lp && lp.mismatch))
+      && !(lp && lp.in_progress);
+    const dis = r.online ? "" : "disabled";
+    return `<div class="da-app">
+      <div class="da-title">${esc(names[a.bundle_id])} ${badges.join(" ")}</div>
+      <div class="meta" style="margin:0">${esc(a.bundle_id)}</div>
+      ${lines.join("")}
+      <div class="row">
+        <button class="sec" data-da="open" data-i="${i}" ${dis || (!inst ? "disabled" : "")} title="Start the installed app (no logs — use ▶ Launch below to capture them)">▶ Open</button>
+        <button class="sec" data-da="close" data-i="${i}" ${dis || (!a.running ? "disabled" : "")} title="Force-stop the app">■ Close</button>
+        ${offerInstall ? `<button data-da="install" data-i="${i}" title="Install ${esc(li.version_label || "the latest build")} here">⤓ Install ${esc(li.version_label || "latest")}</button>` : ""}
+        <button class="danger" data-da="uninstall" data-i="${i}" ${dis || (!inst ? "disabled" : "")} title="Remove the app and its data from the device">Uninstall</button>
+      </div>
+    </div>`;
+  }).join("");
+  $("daApps").querySelectorAll("button[data-da]").forEach(b => b.onclick = () => daAction(id, r.apps[+b.dataset.i], b.dataset.da, b));
+}
+
+async function daAction(id, a, action, btn) {
+  const d = devById(id) || {}; const name = (a.projects || []).map(p => p.name).join(" / ") || a.bundle_id;
+  if (action === "uninstall" && !confirm(`Uninstall ${name} from ${d.name || "this device"}?\n\nIts data on the device (saves, settings, downloaded content) is deleted too.`)) return;
+  DA.busy++; btn.disabled = true; const label = btn.textContent;
+  btn.textContent = { open: "Opening…", close: "Closing…", uninstall: "Uninstalling…", install: "Queuing…" }[action] || "…";
+  $("daErr").textContent = "";
+  try {
+    if (action === "install") {
+      const li = a.latest_installable;
+      await api("POST", `/build/${encodeURIComponent(li.project_id)}/install/${encodeURIComponent(li.id)}`, { devices: [id] });
+      if (typeof refreshStatus === "function") refreshStatus();
+      setTimeout(() => { if (DP.id === id) daLoad(id, true); }, 1500);
+      return;
+    }
+    const r = await api("POST", `/api/devices/${encodeURIComponent(id)}/apps`, { bundle_id: a.bundle_id, action });
+    if (DP.id !== id) return;
+    DA.data = r; daRender(id, r);
+  } catch(e) {
+    if (DP.id === id) { $("daErr").textContent = e.message; btn.textContent = label; btn.disabled = false; }
+  } finally { DA.busy--; }
+}
 
 function setupInstall(d) {
   const why = devInstallBlocker(d);
