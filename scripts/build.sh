@@ -849,6 +849,12 @@ if [[ -n "${UBS_MERGE_FROM:-}" && "$UBS_MERGE_FROM" != "$BRANCH" ]]; then
   if ! git rev-parse --verify --quiet "origin/$MF" >/dev/null; then
     log "ERROR: merge source 'origin/$MF' does not exist."; exit 1
   fi
+  # Record what is being merged (before merging, so a conflict still says):
+  # line 1 = origin/$MF's head, line 2 = origin/$BRANCH's own tip. The server
+  # shows the merged-in branch's head and the commits it brings.
+  mkdir -p "$OUTPUT_DIR" && { git rev-parse "origin/$MF"; git rev-parse "origin/$BRANCH"; } \
+    > "$OUTPUT_DIR/merge-from.txt" 2>/dev/null || true
+  log "origin/$MF is at $(git log -1 --format='%h %s' "origin/$MF" 2>/dev/null || echo '?')"
   # The merge checks out main's new LFS files; fetch them first, with retries.
   lfs_prefetch "origin/$MF"
   # If already up to date (nothing to merge), this is a no-op and succeeds.

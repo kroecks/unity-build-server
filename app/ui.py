@@ -109,6 +109,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .modal-box { background:#1a1d24; border:1px solid #2a2f3a; border-radius:14px 14px 0 0;
                width:100%; max-width:720px; max-height:80vh; overflow:auto; padding:14px; }
   @media (min-width:740px){ .modal { align-items:center; } .modal-box { border-radius:14px; } }
+  /* build info modal */
+  .bi-box { max-width:560px; }
+  .bi-kv { display:grid; grid-template-columns:auto 1fr; gap:7px 14px; font-size:13px; margin-top:12px; }
+  .bi-kv > b { opacity:.6; font-weight:500; white-space:nowrap; }
+  .bi-kv > span { overflow-wrap:anywhere; min-width:0; }
+  .bi-kv code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;
+                background:#222733; padding:1px 6px; border-radius:5px; }
+  .bi-subj { display:block; margin-top:3px; color:#e5e7eb; }
+  .bi-kv .hint { opacity:.6; font-size:12px; }
+  .bi-subj + .hint { display:block; }
+  .bi-commits { margin:4px 0 0; padding-left:16px; font-size:12px; }
+  .bi-commits li { margin:2px 0; }
+  .bi-acts { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; padding-top:12px; border-top:1px solid #2a2f3a; }
+  .bi-acts button { flex:1 1 140px; }
+  .bi-acts a { flex:1 1 140px; display:flex; }
+  .bi-acts a button { flex:1; }
   .pick { display:flex; align-items:center; gap:10px; padding:11px 4px; border-bottom:1px solid #222733; cursor:pointer; }
   .pick input { width:20px; height:20px; }
   .pick.off { opacity:.5; cursor:default; }
@@ -739,6 +755,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button class="sec" id="pickRescan" style="flex:0 0 auto">↻</button>
       <button id="pickGo">Install</button>
     </div>
+  </div>
+</div>
+
+<div class="modal" id="buildInfo" style="display:none" role="dialog" aria-modal="true" aria-labelledby="biTitle">
+  <div class="modal-box bi-box">
+    <div class="proj-head">
+      <b id="biTitle" style="min-width:0; overflow:hidden; text-overflow:ellipsis">Build</b>
+      <button class="sec" id="biClose" style="padding:6px 10px" aria-label="Close">✕</button>
+    </div>
+    <div id="biBadges"></div>
+    <div class="bi-kv" id="biInfo"></div>
+    <div class="meta" id="biMsg"></div>
+    <div class="bi-acts" id="biActs"></div>
   </div>
 </div>
 
@@ -3333,7 +3362,8 @@ function allBuildRow(b) {
   // Version + commit line (only when we have them). version_label is "1.4.2 (57)".
   const idbits = [];
   if (b.version_label) idbits.push(`<b style="color:#cbd5e1">${esc(b.version_label)}</b>`);
-  if (b.commit_short) idbits.push(`<span style="color:#93c5fd">${esc(b.commit_short)}</span>`);
+  if (b.commit_short) idbits.push(`<span style="color:#93c5fd">${esc(b.commit_short)}</span>`
+    + (b.merge_from_short ? ` <span title="${esc(b.merge_from || "merged-in branch")} was at this commit">← ${esc(b.merge_from || "")} ${esc(b.merge_from_short)}</span>` : ""));
   const idline = idbits.length ? `<div class="meta">${idbits.join(" · ")}</div>` : "";
   const labelline = b.label ? `<div class="meta" style="color:#fbbf24">🏷 ${esc(b.label)}</div>` : "";
   el.innerHTML = `
@@ -3356,9 +3386,10 @@ function allBuildRow(b) {
     el.onclick = () => { cb.checked = !cb.checked; cb.onclick({stopPropagation(){}}); };
   } else {
     el.style.cursor = "pointer";
-    el.onclick = () => viewLog(b);
+    el.title = "Build details, log and actions";
+    el.onclick = () => openBuildInfo(b);
     if (showActions) {
-      // Stop button clicks from also opening the log view.
+      // Stop button clicks from also opening the build details.
       const inst = el.querySelector('[data-a="install"]');
       inst.onclick = (ev) => { ev.stopPropagation(); installTo(b.project_id, b.id, inst, b.sim); };
       const dist = el.querySelector('[data-a="distribute"]');
@@ -3378,7 +3409,7 @@ function allBuildRow(b) {
           b.label = name; renderAllBuilds();
         } catch(e){ alert("Couldn't save tag: " + e.message); }
       };
-      // The download link shouldn't bubble up to the row's viewLog handler either.
+      // The download link shouldn't bubble up to the row's click handler either.
       const dl = el.querySelector("a");
       if (dl) dl.onclick = (ev) => ev.stopPropagation();
     }
@@ -3386,6 +3417,170 @@ function allBuildRow(b) {
   return el;
 }
 $("loadMore").onclick = () => { allOffset += PAGE; loadAllBuilds(false); };
+
+// ---- build info modal ------------------------------------------------------ //
+// Tapping a build in the list opens this: what it was built from (branch,
+// commit, version), where it went, and what you can do with it. The log is one
+// of the actions rather than the default, since a successful build's log is
+// rarely what you want. Renders from the list row at once, then refines with
+// /api/builds/{id}/details (commit subject/author from the local clone).
+let biFor = null;
+function closeBuildInfo() { biFor = null; $("buildInfo").style.display = "none"; }
+$("biClose").onclick = closeBuildInfo;
+$("buildInfo").onclick = (e) => { if (e.target === $("buildInfo")) closeBuildInfo(); };
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("buildInfo").style.display !== "none") closeBuildInfo();
+});
+
+async function openBuildInfo(b) {
+  biFor = b.id;
+  $("biMsg").textContent = "";
+  renderBuildInfo(b, true);
+  $("buildInfo").style.display = "flex";
+  try {
+    const d = await api("GET", `/api/builds/${encodeURIComponent(b.id)}/details`);
+    if (biFor === b.id) renderBuildInfo(d, false);
+  } catch(e) {
+    if (biFor === b.id) $("biMsg").textContent = "Couldn't load all details: " + e.message;
+  }
+}
+
+function renderBuildInfo(b, loading) {
+  const live = b.state === "running" || b.state === "queued";
+  const ok = b.state === "success";
+  $("biTitle").innerHTML = `<span class="${esc(b.state)}">${ICON[b.state] || "•"}</span> `
+    + esc(b.project_name) + (b.version_label ? ` <span class="meta" style="font-weight:400">${esc(b.version_label)}</span>` : "");
+  const badges = [`<span class="badge">${esc(b.state)}</span>`, `<span class="badge">${esc(b.source)}</span>`];
+  if (b.sim) badges.push('<span class="badge" title="Built with the iOS Simulator SDK — runs on simulators only">Simulator</span>');
+  if (b.platform) badges.push(`<span class="badge">${esc(b.platform)}</span>`);
+  if (b.label) badges.push(`<span class="badge" style="color:#fbbf24">🏷 ${esc(b.label)}</span>`);
+  $("biBadges").innerHTML = `<div style="margin-top:6px">${badges.join(" ")}</div>`;
+
+  const rows = [];
+  const pending = loading ? '<span class="hint">loading…</span>' : '<span class="hint">not recorded</span>';
+  if (b.branch) {
+    rows.push(["Branch", `<code>${esc(b.branch)}</code>`
+      + (b.branch_inferred ? ' <span class="hint" title="This build predates branch tracking; these are the remote branches that contain its commit">· contains this commit (not recorded at build time)</span>' : "")
+      + (b.merge_from && !b.merge
+      ? ` <span class="hint">· merged <code>${esc(b.merge_from)}</code> in first</span>` : "")]);
+  } else {
+    rows.push(["Branch", loading ? pending : '<span class="hint">not recorded (built before this was tracked)</span>']);
+  }
+  if (b.commit_sha) {
+    const sha = esc(b.commit_short || b.commit_sha.slice(0, 8));
+    let v = b.commit_url
+      ? `<a href="${esc(b.commit_url)}" target="_blank" rel="noopener" title="Open this commit"><code>${sha}</code> ↗</a>`
+      : `<code>${sha}</code>`;
+    if (b.commit_subject) v += `<span class="bi-subj">${esc(b.commit_subject)}</span>`;
+    const by = [b.commit_author ? esc(b.commit_author) : "", b.commit_time ? ago(b.commit_time) : ""].filter(Boolean);
+    if (by.length) v += `<span class="hint">${by.join(" · ")}</span>`;
+    else if (loading) v += ` <span class="hint">loading…</span>`;
+    rows.push([b.merge && !b.merge.up_to_date ? "Built commit" : "Commit", v]);
+  } else {
+    rows.push(["Commit", live ? '<span class="hint">known once the build syncs git</span>' : pending]);
+  }
+  const mg = b.merge;
+  if (mg && mg.head) {
+    // The auto-merge: the merged-in branch's head as of this build, and what it brought.
+    const h = mg.head, hs = esc(h.short || (h.sha || "").slice(0, 8));
+    let v = (mg.branch ? `<code>${esc(mg.branch)}</code> at ` : "")
+      + (mg.head_url ? `<a href="${esc(mg.head_url)}" target="_blank" rel="noopener" title="Open this commit"><code>${hs}</code> ↗</a>`
+                     : `<code>${hs}</code>`);
+    if (h.subject) v += `<span class="bi-subj">${esc(h.subject)}</span>`;
+    const by = [h.author ? esc(h.author) : "", h.time ? ago(h.time) : ""].filter(Boolean);
+    if (by.length) v += `<span class="hint">${by.join(" · ")}</span>`;
+    if (mg.up_to_date) {
+      v += `<span class="hint" style="display:block;margin-top:4px">Nothing new to merge: <code>${esc(b.branch || "the branch")}</code> already had these commits.</span>`;
+    } else if (mg.count != null) {
+      const more = mg.count - (mg.commits || []).length;
+      v += `<span class="hint" style="display:block;margin-top:6px">Brought in ${mg.count} commit${mg.count === 1 ? "" : "s"}`
+        + (mg.compare_url ? ` · <a href="${esc(mg.compare_url)}" target="_blank" rel="noopener">compare ↗</a>` : "") + `</span>`;
+      if ((mg.commits || []).length) {
+        v += `<ul class="bi-commits">` + mg.commits.map(c =>
+          `<li><code>${esc(c.short)}</code> ${esc(c.subject)}<span class="hint"> · ${esc(c.author)}${c.time ? " · " + ago(c.time) : ""}</span></li>`).join("")
+          + (more > 0 ? `<li class="hint">…and ${more} more</li>` : "") + `</ul>`;
+      }
+    }
+    if (mg.inferred) v += `<span class="hint" style="display:block;margin-top:4px" title="This build predates merge tracking; read from its merge commit's parents">(read from the merge commit; not recorded at build time)</span>`;
+    rows.push(["Merged in", v]);
+  } else if (b.merge_from && loading) {
+    rows.push(["Merged in", `<code>${esc(b.merge_from)}</code> <span class="hint">loading…</span>`]);
+  }
+  if (b.version_label) rows.push(["Version", esc(b.version_label)]);
+  rows.push(["Started", esc(b.started_iso || b.created_iso || "")
+    + (b.elapsed != null ? ` <span class="hint">· ${live ? "running for " : "took "}${fmtDur(b.elapsed)}</span>` : "")]);
+  if (!ok && !live) rows.push(["Result", esc(b.state) + (b.returncode != null ? ` <span class="hint">(exit ${esc(String(b.returncode))})</span>` : "")]);
+  if (b.deploy) rows.push(["Deployed to", (b.device_names || []).length ? esc(b.device_names.join(", ")) : '<span class="hint">project defaults</span>']);
+  const ll = launchLabel(b);
+  if (ll) rows.push(["Launch", ll.replace(/^ · /, "")]);
+  if (b.from_build) rows.push([b.source === "distribute" ? "Uploaded from" : "Installed from",
+    `<a href="#" data-a="frombuild">${esc(b.from_build_label || b.from_build)}</a>`]);
+  if (b.log_run_url) rows.push(["Device logs", `<a href="${esc(b.log_run_url)}">open the run</a>`]);
+  rows.push(["Artifact", b.has_artifact ? "available" : '<span class="hint">none on disk</span>']);
+  rows.push(["Build ID", `<code>${esc(b.id)}</code>`]);
+  $("biInfo").innerHTML = rows.map(([k, v]) => `<b>${k}</b><span>${v}</span>`).join("");
+  const fb = $("biInfo").querySelector('[data-a="frombuild"]');
+  if (fb) fb.onclick = async (ev) => {
+    ev.preventDefault();
+    try { openBuildInfo(await api("GET", `/api/builds/${encodeURIComponent(b.from_build)}`)); }
+    catch(e) { $("biMsg").textContent = "That build is gone: " + e.message; }
+  };
+  const runLink = $("biInfo").querySelector('a[href^="#run="]');
+  if (runLink) runLink.addEventListener("click", closeBuildInfo);
+
+  // Actions
+  const acts = [];
+  acts.push(live && b.state === "running"
+    ? '<button data-a="log">● Watch live</button>'
+    : `<button ${ok ? 'class="sec"' : ""} data-a="log">📄 View log</button>`);
+  if (b.has_artifact) acts.push(`<a href="${esc(b.artifact_url)}"><button>⤓ Download</button></a>`);
+  if (ok) {
+    acts.push('<button class="sec" data-a="install">📲 Install</button>');
+    if (b.platform !== "android" && !b.sim) acts.push('<button class="sec" data-a="distribute">🚀 Distribute</button>');
+    acts.push('<button class="sec" data-a="tag">🏷 Tag</button>');
+  }
+  if (b.commit_sha && navigator.clipboard) acts.push('<button class="sec" data-a="copysha">📋 Copy commit</button>');
+  if (live) acts.push('<button class="danger" data-a="stop">■ Stop</button>');
+  else acts.push('<button class="danger" data-a="del">✕ Delete</button>');
+  const box = $("biActs");
+  box.innerHTML = acts.join("");
+  const on = (a, fn) => { const el = box.querySelector(`[data-a="${a}"]`); if (el) el.onclick = () => fn(el); };
+  on("log", () => { closeBuildInfo(); b.state === "running" ? reattach(b) : viewLog(b); });
+  on("install", (el) => installTo(b.project_id, b.id, el, b.sim));
+  on("distribute", async (el) => {
+    if (!confirm("Upload this build to TestFlight / App Store Connect?")) return;
+    el.disabled = true; el.textContent = "Uploading…";
+    try { await api("POST", `/build/${b.project_id}/distribute/${b.id}`); refreshStatus();
+          $("biMsg").textContent = "Distribute queued — it shows under active builds."; }
+    catch(e){ alert("Distribute failed: " + e.message); }
+    finally { el.disabled = false; el.textContent = "🚀 Distribute"; }
+  });
+  on("tag", async () => {
+    const name = prompt("Name / tag for this build:", b.label || "");
+    if (name === null) return;
+    try {
+      await api("PATCH", `/api/builds/${b.id}`, { label: name });
+      b.label = name;
+      const row = allLoaded.find(x => x.id === b.id); if (row) row.label = name;
+      renderAllBuilds(); if (biFor === b.id) renderBuildInfo(b, false);
+    } catch(e){ alert("Couldn't save tag: " + e.message); }
+  });
+  on("copysha", async (el) => {
+    try { await navigator.clipboard.writeText(b.commit_sha); el.textContent = "✓ Copied"; }
+    catch(e) { el.textContent = "Copy failed"; }
+    setTimeout(() => { el.textContent = "📋 Copy commit"; }, 1500);
+  });
+  on("stop", async () => {
+    if (!confirm("Stop this build?")) return;
+    try { await api("POST", `/cancel/${b.id}`); closeBuildInfo(); refreshStatus(); }
+    catch(e){ alert("Stop failed: " + e.message); }
+  });
+  on("del", async () => {
+    if (!confirm("Delete this build and its output?")) return;
+    try { await api("DELETE", `/api/builds/${b.id}`); closeBuildInfo(); loadAllBuilds(true); }
+    catch(e){ alert("Delete failed: " + e.message); }
+  });
+}
 // Filters: remembered on this device; the project list follows the registry.
 function fillProjectFilter() {
   const sel = $("fProject"), shown = sel.value, want = sel.value || (() => { try { return localStorage.getItem("ubs_f_project") || ""; } catch(e) { return ""; } })();

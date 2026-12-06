@@ -297,6 +297,20 @@ class Build:
     version: str = ""           # Unity bundleVersion, e.g. "1.4.2"
     build_number: str = ""      # the (auto-incremented) build number, e.g. "57"
     commit_sha: str = ""        # the git commit this build came from (short)
+    # Branch built (the project's branch when the build ran) and the auto-sync
+    # parent merged into it first, if any. Recorded so old builds can say what
+    # they were built from even after the target's branch is changed.
+    branch: str = ""
+    merge_from: str = ""
+    # With merge_from: origin/<merge_from>'s head as the build merged it, and
+    # origin/<branch>'s own tip before the merge (build.sh's merge-from.txt).
+    merge_from_sha: str = ""
+    branch_base_sha: str = ""
+    # The commit's subject / author / time, looked up lazily from the local
+    # clone by /api/builds/{id}/details and cached here.
+    commit_subject: str = ""
+    commit_author: str = ""
+    commit_time: int = 0
     label: str = ""             # user-assigned name/tag for this build
     platform: str = "ios"       # project platform at enqueue time (UI hides iOS-only actions)
     # Timing breakdown: one entry per ">>> " phase header build.sh prints, with
@@ -372,6 +386,7 @@ class Build:
         else:
             d["version_label"] = ""
         d["commit_short"] = (self.commit_sha or "")[:8]
+        d["merge_from_short"] = (self.merge_from_sha or "")[:8]
         d.pop("phases", None)
         d.pop("runner_pid", None)
         d.pop("deploy_transports", None)
@@ -786,6 +801,10 @@ async def run_build(build: Build, project: Project) -> None:
     out_dir = OUTPUT_ROOT / project.id / build.id
     out_dir.mkdir(parents=True, exist_ok=True)
     build.output_dir = str(out_dir)
+    if build.source not in ("install", "distribute"):
+        # What is actually built (the branch may have changed while queued).
+        build.branch = project.branch or ""
+        build.merge_from = (project.merge_from if project.merge_from != project.branch else "") or ""
     # Only the enabled pre-build steps, in order, as JSON for the build script.
     steps = [s for s in project.pre_build_steps if s.get("enabled", True)]
     # Claim a monotonic build number for a REAL build (not install/distribute,
@@ -1078,6 +1097,15 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
                 build.commit_sha = (Path(build.output_dir) / "commit.txt").read_text().strip()[:12]
             except OSError:
                 pass
+        # merge_from: the merged-in branch's head and the target's own tip.
+        try:
+            mf = (Path(build.output_dir) / "merge-from.txt").read_text().split()
+            if len(mf) >= 1:
+                build.merge_from_sha = mf[0][:40]
+            if len(mf) >= 2:
+                build.branch_base_sha = mf[1][:40]
+        except OSError:
+            pass
     HISTORY.appendleft(build)
     save_history()
     prune_outputs(build.project_id)
@@ -1386,7 +1414,9 @@ def enqueue(project: Project, source: str, deploy: bool, coalesce: bool = False,
             if deploy and source not in ("install", "distribute") else False
     b = Build(id=uuid.uuid4().hex[:12], project_id=project.id,
               project_name=project.name, source=source, deploy=deploy,
-              platform=project.platform or "ios", devices=list(devices or []), sim=bool(sim))
+              platform=project.platform or "ios", devices=list(devices or []), sim=bool(sim),
+              branch=project.branch or "",
+              merge_from=(project.merge_from if project.merge_from != project.branch else "") or "")
     QUEUE.append(b); _wakeup.set()
     save_active()
     return b
@@ -4337,6 +4367,7 @@ async def install_artifact(project_id: str, build_id: str, request: Request,
     nb = enqueue(proj, "install", True, devices=devs, sim=bool(b.sim))
     nb.artifact = b.artifact
     nb.from_build = b.id
+    _inherit_source(nb, b)
     apply_launch_choice(nb, body)
     save_active()
     return JSONResponse(nb.public())
@@ -4365,6 +4396,8 @@ async def distribute_build(project_id: str, build_id: str, x_build_token: str = 
         raise HTTPException(status_code=404, detail="no .xcarchive for this build to distribute")
     nb = enqueue(proj, "distribute", False)
     nb.artifact = archive   # the build script reads this as UBS_DISTRIBUTE_ARCHIVE
+    nb.from_build = b.id
+    _inherit_source(nb, b)
     save_active()
     return JSONResponse(nb.public())
 
@@ -4419,6 +4452,110 @@ async def get_build(build_id: str):
     if not b:
         raise HTTPException(status_code=404, detail="no such build")
     return b.public()
+
+
+def _inherit_source(nb: Build, b: Build) -> None:
+    """Install / distribute runs reuse another build's artifact: show that
+    build's branch, commit and version rather than the target's current ones."""
+    for f in ("branch", "merge_from", "merge_from_sha", "branch_base_sha", "commit_sha", "commit_subject", "commit_author",
+              "commit_time", "version", "build_number"):
+        setattr(nb, f, getattr(b, f))
+
+
+def _repo_web_url(repo_url: str) -> str:
+    """Browser URL of a git remote (GitHub, Gitea, GitLab...), or "" if it
+    can't be guessed. https://user:tok@host/a/b.git, git@host:a/b.git and
+    ssh://git@host:22/a/b.git all become https://host/a/b (http kept as is)."""
+    u = (repo_url or "").strip()
+    if not u or u.startswith(("/", "file:")):
+        return ""
+    m = re.match(r"^(https?)://(?:[^@/]+@)?([^/]+)/(.+?)(?:\.git)?/?$", u)
+    if m:
+        return f"{m.group(1)}://{m.group(2)}/{m.group(3)}"
+    m = re.match(r"^ssh://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.+?)(?:\.git)?/?$", u)
+    if m:
+        return f"https://{m.group(1)}/{m.group(2)}"
+    m = re.match(r"^(?:[^@/]+@)?([^/:]+):(?!\d+/)(.+?)(?:\.git)?/?$", u)
+    if m:
+        return f"https://{m.group(1)}/{m.group(2)}"
+    return ""
+
+
+async def _merge_details(b: Build, proj, web: str) -> Optional[dict]:
+    """What the auto-merge brought into this build: the merged-in branch's head
+    commit, the target's own tip, and the newest commits between them.
+
+    Recorded by build.sh (merge-from.txt) for new builds. For older ones it is
+    read off the build's commit: merges are --no-ff, so a merge commit's 2nd
+    parent is the merged-in head and its 1st the target's tip (inferred)."""
+    cwd = proj.local_path
+    if not cwd or not Path(cwd, ".git").exists():
+        return None
+    head, base, inferred = b.merge_from_sha, b.branch_base_sha, False
+    if not head and b.commit_sha:
+        p2 = await repostatus._resolve(cwd, f"{b.commit_sha}^2")
+        if p2:
+            head, base, inferred = p2, await repostatus._resolve(cwd, f"{b.commit_sha}^1"), True
+    if not head:
+        return None
+    name = b.merge_from or (proj.merge_from if inferred else "")
+    info = await repostatus._commit_info(cwd, head)
+    out = {"branch": name, "inferred": inferred, "head": info,
+           "head_url": f"{web}/commit/{info.get('sha') or head}" if web else "",
+           "count": None, "commits": [], "up_to_date": False}
+    if base:
+        # Commits the merge brought in (on the merged branch, not yet on ours).
+        out["count"] = await repostatus._count(cwd, f"{base}..{head}", no_merges=True)
+        out["commits"] = await repostatus._pending_commits(cwd, [head], [base], n=5)
+        # Nothing new: the target already had them, so no merge commit was made.
+        out["up_to_date"] = out["count"] == 0
+        if web:
+            out["compare_url"] = f"{web}/compare/{base[:12]}...{head[:12]}"
+    return out
+
+
+@app.get("/api/builds/{build_id}/details")
+async def build_details(build_id: str):
+    """One build plus what the build-info modal shows: the commit's subject /
+    author / time (from the local clone, cached on the build) and web links."""
+    b = find_build(build_id)
+    if not b:
+        raise HTTPException(status_code=404, detail="no such build")
+    proj = reg.get(b.project_id)
+    if b.commit_sha and not b.commit_subject and proj and proj.local_path \
+            and Path(proj.local_path, ".git").exists():
+        info = await repostatus._commit_info(proj.local_path, b.commit_sha)
+        if info.get("subject") or info.get("author"):
+            if len(info.get("sha", "")) > len(b.commit_sha):
+                b.commit_sha = info["sha"]
+            b.commit_subject = info.get("subject", "")
+            b.commit_author = info.get("author", "")
+            b.commit_time = int(info.get("time") or 0)
+            if b in HISTORY:
+                save_history()
+    d = b.public()
+    d["branch_inferred"] = False
+    if not b.branch and b.commit_sha and proj and proj.local_path \
+            and Path(proj.local_path, ".git").exists():
+        # Builds from before branches were recorded: name the remote branches
+        # that contain the commit, the target's own branch first. A guess, so
+        # it is shown as one and not saved.
+        rc, out = await repostatus._git(proj.local_path, "branch", "-r", "--contains", b.commit_sha,
+                                        "--format=%(refname:short)", timeout=10)
+        names = [n.split("/", 1)[1] for n in out.splitlines()
+                 if rc == 0 and "/" in n and not n.endswith("/HEAD")]
+        if proj.branch in names:
+            names = [proj.branch]
+        if names:
+            d["branch"] = ", ".join(names[:3]) + (" …" if len(names) > 3 else "")
+            d["branch_inferred"] = True
+    web = _repo_web_url(proj.repo_url) if proj else ""
+    d["merge"] = await _merge_details(b, proj, web) if proj else None
+    d["commit_url"] = f"{web}/commit/{b.commit_sha}" if web and b.commit_sha else ""
+    d["log_size"] = b.log_path.stat().st_size if b.log_path.exists() else 0
+    src = find_build(b.from_build) if b.from_build else None
+    d["from_build_label"] = (src.public().get("version_label") or src.id) if src else ""
+    return d
 
 
 @app.patch("/api/builds/{build_id}")
