@@ -15,6 +15,8 @@
 #   UBS_DEVICE_UDID      the first of UBS_DEVICES (legacy single-device name)
 #   UBS_RECLAIM_DISK     "1" to uninstall other editor versions when installing
 #   UBS_CLEAN_IGNORED    "1" for git clean -fdx (nukes Library/)
+#   UBS_GIT_TIMEOUT      seconds before a git network step is killed (default 900)
+#   UBS_GIT_TRIES        attempts for git network steps (default 3)
 #   UBS_XCODE_BUILD_DIR  where Unity writes the Xcode project
 #
 # Platform (set by the server from the project's `platform` field):
@@ -66,6 +68,76 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PAT
 
 log() { printf '\n\033[1m>>> %s\033[0m\n' "$*"; }
 mkdir -p "$OUTPUT_DIR"
+
+# --- Git against origin: never prompt, time out, retry --------------------- #
+# Nobody is at the keyboard during a build, so a credential helper that wants
+# to ask for a login (Git Credential Manager's sign-in window, a terminal
+# prompt) would wait forever — e.g. git-lfs fetching objects during a merge
+# hung a build for 45 min in `git-credential-manager get`. Make it fail instead.
+# The Gitea on the NAS also tends to reject the FIRST auth after idling and
+# accept the next, so network git steps are retried a couple of times.
+export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+GIT_NET_TIMEOUT="${UBS_GIT_TIMEOUT:-900}"   # seconds per attempt (LFS can be big)
+GIT_NET_TRIES="${UBS_GIT_TRIES:-3}"         # total attempts
+
+# with_timeout <secs> <cmd...>: run cmd in its own process group and, if it is
+# still running after <secs>, kill the whole group (git AND its git-lfs /
+# credential-helper children, which killing git alone would orphan).
+# Returns cmd's exit status, or 124 on timeout.
+with_timeout() {
+  local secs="$1"; shift
+  local pid wd rc=0 fired
+  fired="$(mktemp -t ubs-timeout.XXXXXX)"; rm -f "$fired"
+  set -m                    # job control: each background job gets its own pgid
+  "$@" &
+  pid=$!
+  ( sleep "$secs"; : > "$fired"; kill -TERM -- "-$pid" 2>/dev/null; sleep 5
+    kill -KILL -- "-$pid" 2>/dev/null ) &
+  wd=$!
+  set +m
+  wait "$pid" || rc=$?
+  kill -TERM -- "-$wd" 2>/dev/null || true     # stop the watchdog (and its sleep)
+  wait "$wd" 2>/dev/null || true
+  if [[ -e "$fired" ]]; then rc=124; rm -f "$fired"; fi
+  return "$rc"
+}
+
+# git_net <label> <cmd...>: a git command that talks to origin — timed out and
+# retried. Only use for steps that are safe to simply run again.
+git_net() {
+  local label="$1"; shift
+  local n=1 rc
+  while :; do
+    rc=0
+    with_timeout "$GIT_NET_TIMEOUT" "$@" || rc=$?
+    [[ $rc -eq 0 ]] && return 0
+    if (( n >= GIT_NET_TRIES )); then
+      log "ERROR: $label failed after $n attempts (exit $rc)"
+      if [[ $rc -ne 124 ]]; then
+        echo "  If every attempt says 'Authentication failed', the saved login may" >&2
+        echo "  have been dropped: run 'git fetch' / 'git lfs fetch' once by hand in" >&2
+        echo "  $PROJECT_DIR and sign in (a Gitea access token works as the password)." >&2
+      fi
+      return "$rc"
+    fi
+    if [[ $rc -eq 124 ]]; then
+      log "$label timed out after ${GIT_NET_TIMEOUT}s — retrying ($((n + 1))/$GIT_NET_TRIES)"
+    else
+      log "$label failed (exit $rc) — retrying in $((n * 5))s ($((n + 1))/$GIT_NET_TRIES)"
+    fi
+    sleep $((n * 5))
+    n=$((n + 1))
+  done
+}
+
+# Pre-download the LFS objects a ref needs, so the checkout/merge that follows
+# smudges from the local cache instead of hitting the network (and the
+# credential helper) mid-checkout, where a failure can't be retried cleanly.
+lfs_prefetch() {   # <ref>
+  git lfs version >/dev/null 2>&1 || return 0
+  grep -qs 'filter=lfs' .gitattributes || return 0
+  git_net "LFS fetch for $1" git lfs fetch origin "$1"
+}
 
 # Deploy targets. NOTE: macOS /bin/bash is 3.2, where "${arr[@]}" on an EMPTY
 # array trips `set -u` — always guard with ${#DEVICES[@]} first.
@@ -741,7 +813,7 @@ fi
 # not exist on the remote at all.
 log "Syncing $PROJECT_DIR to origin/$BRANCH"
 cd "$PROJECT_DIR"
-git fetch --prune origin
+git_net "git fetch" git fetch --prune origin
 if ! git rev-parse --verify --quiet "origin/$BRANCH" >/dev/null; then
   log "ERROR: branch '$BRANCH' does not exist on origin."
   echo "  Push it first, or pick an existing branch in the project's settings." >&2
@@ -754,7 +826,10 @@ fi
 # that upstream later deleted (or untracked + gitignored) blocks the checkout
 # with "would be overwritten", and the reset below never gets to run.
 git merge --abort 2>/dev/null || true
-git checkout -f -B "$BRANCH" "origin/$BRANCH"
+lfs_prefetch "origin/$BRANCH"
+# Timed out + retried in case the prefetch missed an object and the smudge goes
+# to the network anyway; checkout -f -B is safe to repeat.
+git_net "git checkout" git checkout -f -B "$BRANCH" "origin/$BRANCH"
 git reset --hard "origin/$BRANCH"
 if [[ "${UBS_CLEAN_IGNORED:-0}" == "1" ]]; then
   git clean -fdx   # removes Library/ too — slow next build
@@ -774,15 +849,31 @@ if [[ -n "${UBS_MERGE_FROM:-}" && "$UBS_MERGE_FROM" != "$BRANCH" ]]; then
   if ! git rev-parse --verify --quiet "origin/$MF" >/dev/null; then
     log "ERROR: merge source 'origin/$MF' does not exist."; exit 1
   fi
+  # The merge checks out main's new LFS files; fetch them first, with retries.
+  lfs_prefetch "origin/$MF"
   # If already up to date (nothing to merge), this is a no-op and succeeds.
-  if git merge --no-edit --no-ff "origin/$MF"; then
+  # A failure that is NOT a conflict (network/auth during the LFS smudge, a
+  # timeout) is retried from a clean reset; a real conflict is not.
+  merge_ok=0; merge_try=1
+  while :; do
+    merge_rc=0
+    with_timeout "$GIT_NET_TIMEOUT" git merge --no-edit --no-ff "origin/$MF" || merge_rc=$?
+    [[ $merge_rc -eq 0 ]] && { merge_ok=1; break; }
+    [[ -n "$(git diff --name-only --diff-filter=U 2>/dev/null)" ]] && break   # conflict
+    (( merge_try >= GIT_NET_TRIES )) && break
+    log "Merge failed (exit $merge_rc, not a conflict) — retrying ($((merge_try + 1))/$GIT_NET_TRIES)"
+    git merge --abort 2>/dev/null || true
+    git reset --hard "origin/$BRANCH"
+    sleep $((merge_try * 5)); merge_try=$((merge_try + 1))
+  done
+  if [[ $merge_ok -eq 1 ]]; then
     # Did the merge actually add commits? If so, push it back so it persists
     # (unless the target says not to: then this build uses the merge locally).
     if [[ -n "$(git rev-list "origin/$BRANCH..HEAD" 2>/dev/null)" && "${UBS_MERGE_PUSH:-1}" != "1" ]]; then
       log "Merge clean — building the merged tree; not pushing it (push after merge is off for this target)"
     elif [[ -n "$(git rev-list "origin/$BRANCH..HEAD" 2>/dev/null)" ]]; then
       log "Merge clean — pushing updated $BRANCH back to origin"
-      if ! git push origin "$BRANCH"; then
+      if ! git_net "git push" git push origin "$BRANCH"; then
         log "WARNING: merge succeeded locally but push to origin/$BRANCH failed."
         echo "  Building the merged tree anyway, but origin was NOT updated." >&2
       fi
@@ -792,12 +883,20 @@ if [[ -n "${UBS_MERGE_FROM:-}" && "$UBS_MERGE_FROM" != "$BRANCH" ]]; then
   else
     # Conflict (or other merge failure): abort cleanly and stop. Do NOT build a
     # half-merged tree, and do NOT touch origin.
+    conflicts="$(git diff --name-only --diff-filter=U 2>/dev/null || true)"
     git merge --abort 2>/dev/null || true
-    log "MERGE CONFLICT: origin/$MF does not merge cleanly into $BRANCH."
-    echo "  The build is aborted and origin/$BRANCH is untouched." >&2
-    echo "  Resolve by hand:  git checkout $BRANCH && git merge origin/$MF" >&2
-    echo "  …fix conflicts, commit, push, then rebuild." >&2
-    git status --short | sed 's/^/    /' >&2 || true
+    if [[ -n "$conflicts" ]]; then
+      log "MERGE CONFLICT: origin/$MF does not merge cleanly into $BRANCH."
+      echo "  The build is aborted and origin/$BRANCH is untouched." >&2
+      echo "  Resolve by hand:  git checkout $BRANCH && git merge origin/$MF" >&2
+      echo "  …fix conflicts, commit, push, then rebuild." >&2
+      printf '%s\n' "$conflicts" | sed 's/^/    /' >&2
+    else
+      [[ $merge_rc -eq 124 ]] && why="timed out after ${GIT_NET_TIMEOUT}s" || why="exit $merge_rc"
+      log "ERROR: merging origin/$MF into $BRANCH failed ($why) — NOT a conflict."
+      echo "  Usually network/auth to origin while git-lfs fetched files (see git's" >&2
+      echo "  error above). origin/$BRANCH is untouched; rebuild to try again." >&2
+    fi
     exit 2
   fi
   git log -1 --oneline
