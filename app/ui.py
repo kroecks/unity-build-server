@@ -121,6 +121,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .bi-subj + .hint { display:block; }
   .bi-commits { margin:4px 0 0; padding-left:16px; font-size:12px; }
   .bi-commits li { margin:2px 0; }
+  .bi-tag { margin-top:14px; padding-top:12px; border-top:1px solid #2a2f3a; }
+  .bi-tag .row { display:flex; gap:8px; align-items:center; }
+  .bi-tag input[type=text] { flex:1; min-width:0; }
+  .bi-tag .toggle { margin-top:10px; font-size:13px; }
   .bi-acts { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; padding-top:12px; border-top:1px solid #2a2f3a; }
   .bi-acts button { flex:1 1 140px; }
   .bi-acts a { flex:1 1 140px; display:flex; }
@@ -600,7 +604,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <h2 style="margin:0">All builds</h2>
     <span>
       <button class="sec" id="selectMode">Select</button>
-      <button class="sec" id="cleanupOld" title="Delete builds older than 7 days">Clean &gt;7d</button>
+      <button class="sec" id="cleanupOld" title="Delete every failed build, every install run, every build older than its target's most recent successful build, and old deployment logs (locked builds are kept)">Trim to current</button>
     </span>
   </div>
   <div id="batchBar" class="logbar" style="display:none; background:#1a1d24; border-radius:8px; padding:8px 10px">
@@ -803,6 +807,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="biBadges"></div>
     <div class="bi-kv" id="biInfo"></div>
+    <div class="bi-tag" id="biTag"></div>
     <div class="meta" id="biMsg"></div>
     <div class="bi-acts" id="biActs"></div>
   </div>
@@ -3442,7 +3447,8 @@ function allBuildRow(b) {
   // Show for any SUCCESSFUL build (e.g. build ok but install failed while the
   // phone was away) — the server returns a clean error if the artifact is gone.
   // Download is gated on has_artifact since there must be a file to fetch.
-  // Install / distribute runs only get Tag: their artifact is the source build's.
+  // Install / distribute runs get none: their artifact is the source build's.
+  // Tag and lock live in the build details modal.
   const showActions = !selectModeOn && b.state === 'success';
   const isBuild = !isDerivedRun(b);
   const actions = showActions ? `
@@ -3450,8 +3456,8 @@ function allBuildRow(b) {
       ${isBuild && b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>` : ""}
       ${isBuild ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
       ${!isBuild || b.platform === "android" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
-      <button class="sec" data-a="tag" title="Name / tag this build">🏷 Tag</button>
     </div>` : "";
+  const hasActs = showActions && isBuild;
   // Version + commit line (only when we have them). version_label is "1.4.2 (57)".
   const idbits = [];
   if (b.version_label) idbits.push(`<b style="color:#cbd5e1">${esc(b.version_label)}</b>`);
@@ -3464,13 +3470,13 @@ function allBuildRow(b) {
       <div style="display:flex;align-items:center;gap:8px">
         ${selectModeOn ? `<input type="checkbox" class="selbox" ${selected.has(b.id)?"checked":""}>` : ""}
         <span class="${b.state}">${ICON[b.state]||"•"}</span>
-        <b>${esc(b.project_name)}</b>
+        <b>${esc(b.project_name)}</b>${b.locked ? ' <span title="Locked: kept by Trim to current">🔒</span>' : ""}
       </div>
       <span>${b.sim ? '<span class="badge" title="Built with the iOS Simulator SDK — runs on simulators only">Simulator</span> ' : ""}<span class="badge">${esc(b.source)}</span></span>
     </div>
     ${idline}${labelline}
     <div class="meta">${when}${dur} · ${esc(b.state)}${rc}${
-      b.deploy && (b.device_names||[]).length ? " · → " + esc(b.device_names.join(", ")) : ""}${launchLabel(b)}</div>${actions}`;
+      b.deploy && (b.device_names||[]).length ? " · → " + esc(b.device_names.join(", ")) : ""}${launchLabel(b)}</div>${hasActs ? actions : ""}`;
   if (selectModeOn) {
     const cb = el.querySelector(".selbox");
     cb.onclick = (ev) => { ev.stopPropagation();
@@ -3492,15 +3498,6 @@ function allBuildRow(b) {
         try { await api("POST", `/build/${b.project_id}/distribute/${b.id}`); refreshStatus(); }
         catch(e){ alert("Distribute failed: " + e.message); }
         finally { dist.disabled = false; dist.textContent = "🚀 Distribute"; }
-      };
-      const tag = el.querySelector('[data-a="tag"]');
-      if (tag) tag.onclick = async (ev) => { ev.stopPropagation();
-        const name = prompt("Name / tag for this build:", b.label || "");
-        if (name === null) return;   // cancelled
-        try {
-          await api("PATCH", `/api/builds/${b.id}`, { label: name });
-          b.label = name; renderAllBuilds();
-        } catch(e){ alert("Couldn't save tag: " + e.message); }
       };
       // The download link shouldn't bubble up to the row's click handler either.
       const dl = el.querySelector("a");
@@ -3547,6 +3544,7 @@ function renderBuildInfo(b, loading) {
   if (b.sim) badges.push('<span class="badge" title="Built with the iOS Simulator SDK — runs on simulators only">Simulator</span>');
   if (b.platform) badges.push(`<span class="badge">${esc(b.platform)}</span>`);
   if (b.label) badges.push(`<span class="badge" style="color:#fbbf24">🏷 ${esc(b.label)}</span>`);
+  if (b.locked) badges.push('<span class="badge" title="Locked: kept by Trim to current and can\'t be deleted">🔒 locked</span>');
   $("biBadges").innerHTML = `<div style="margin-top:6px">${badges.join(" ")}</div>`;
 
   const rows = [];
@@ -3621,6 +3619,8 @@ function renderBuildInfo(b, loading) {
   const runLink = $("biInfo").querySelector('a[href^="#run="]');
   if (runLink) runLink.addEventListener("click", closeBuildInfo);
 
+  renderBuildTag(b, live);
+
   // Actions
   const acts = [];
   acts.push(live && b.state === "running"
@@ -3633,11 +3633,12 @@ function renderBuildInfo(b, loading) {
       acts.push('<button class="sec" data-a="install">📲 Install</button>');
       if (b.platform !== "android" && !b.sim) acts.push('<button class="sec" data-a="distribute">🚀 Distribute</button>');
     }
-    acts.push('<button class="sec" data-a="tag">🏷 Tag</button>');
   }
   if (b.commit_sha && navigator.clipboard) acts.push('<button class="sec" data-a="copysha">📋 Copy commit</button>');
   if (live) acts.push('<button class="danger" data-a="stop">■ Stop</button>');
-  else acts.push('<button class="danger" data-a="del">✕ Delete</button>');
+  else acts.push(b.locked
+    ? '<button class="danger" disabled title="Unlock this build to delete it">✕ Delete</button>'
+    : '<button class="danger" data-a="del">✕ Delete</button>');
   const box = $("biActs");
   box.innerHTML = acts.join("");
   const on = (a, fn) => { const el = box.querySelector(`[data-a="${a}"]`); if (el) el.onclick = () => fn(el); };
@@ -3650,16 +3651,6 @@ function renderBuildInfo(b, loading) {
           $("biMsg").textContent = "Distribute queued — it shows under active builds."; }
     catch(e){ alert("Distribute failed: " + e.message); }
     finally { el.disabled = false; el.textContent = "🚀 Distribute"; }
-  });
-  on("tag", async () => {
-    const name = prompt("Name / tag for this build:", b.label || "");
-    if (name === null) return;
-    try {
-      await api("PATCH", `/api/builds/${b.id}`, { label: name });
-      b.label = name;
-      const row = allLoaded.find(x => x.id === b.id); if (row) row.label = name;
-      renderAllBuilds(); if (biFor === b.id) renderBuildInfo(b, false);
-    } catch(e){ alert("Couldn't save tag: " + e.message); }
   });
   on("copysha", async (el) => {
     try { await navigator.clipboard.writeText(b.commit_sha); el.textContent = "✓ Copied"; }
@@ -3677,6 +3668,50 @@ function renderBuildInfo(b, loading) {
     catch(e){ alert("Delete failed: " + e.message); }
   });
 }
+// Tag + lock editor in the build details modal. Saves through PATCH
+// /api/builds/{id}; a locked build survives "Trim to current" and output
+// pruning, and can't be deleted until it's unlocked.
+function renderBuildTag(b, live) {
+  const box = $("biTag");
+  if (live) { box.style.display = "none"; box.innerHTML = ""; return; }
+  box.style.display = "block";
+  // Don't clobber a tag being typed when the details refresh lands.
+  const cur = box.querySelector("input[type=text]");
+  if (cur && cur.dataset.id === b.id && document.activeElement === cur) return;
+  box.innerHTML = `
+    <label style="margin-top:0">Tag</label>
+    <div class="row">
+      <input type="text" maxlength="120" placeholder="e.g. demo for Dan, good RC" autocomplete="off">
+      <button class="sec" data-t="save" style="flex:0 0 auto">Save</button>
+    </div>
+    <label class="toggle"><input type="checkbox" data-t="lock"> 🔒 Locked
+      <small class="hint">— kept by “Trim to current” and can't be deleted</small></label>`;
+  const inp = box.querySelector("input[type=text]"), save = box.querySelector('[data-t="save"]');
+  const lock = box.querySelector('[data-t="lock"]');
+  inp.dataset.id = b.id; inp.value = b.label || ""; lock.checked = !!b.locked;
+  const sync = () => { save.disabled = inp.value.trim() === (b.label || ""); };
+  sync(); inp.oninput = sync;
+  const patch = async (fields) => {
+    const r = await api("PATCH", `/api/builds/${b.id}`, fields);
+    b.label = r.label; b.locked = r.locked;
+    const row = allLoaded.find(x => x.id === b.id); if (row) { row.label = r.label; row.locked = r.locked; }
+    renderAllBuilds(); if (biFor === b.id) renderBuildInfo(b, false);
+  };
+  const doSave = async () => {
+    save.disabled = true;
+    try { await patch({ label: inp.value }); $("biMsg").textContent = "✓ Tag saved."; }
+    catch(e) { $("biMsg").textContent = "Couldn't save tag: " + e.message; sync(); }
+  };
+  save.onclick = doSave;
+  inp.onkeydown = (e) => { if (e.key === "Enter" && !save.disabled) doSave(); };
+  lock.onchange = async () => {
+    lock.disabled = true;
+    try { await patch({ locked: lock.checked }); }
+    catch(e) { lock.checked = !lock.checked; lock.disabled = false;
+               $("biMsg").textContent = "Couldn't change lock: " + e.message; }
+  };
+}
+
 // Filters: remembered on this device; the project list follows the registry.
 function fillProjectFilter() {
   const sel = $("fProject"), shown = sel.value, want = sel.value || (() => { try { return localStorage.getItem("ubs_f_project") || ""; } catch(e) { return ""; } })();
@@ -3944,16 +3979,21 @@ $("batchDelete").onclick = async () => {
   if (!confirm(`Delete ${selected.size} build(s)? Output and logs are removed.`)) return;
   try {
     const r = await api("POST", "/api/builds/delete", { ids: [...selected] });
-    alert(`Deleted ${r.removed} of ${r.requested}.`);
+    alert(`Deleted ${r.removed} of ${r.requested}.` + (r.locked ? ` Skipped ${r.locked} locked.` : ""));
     selectModeOn = false; selected.clear(); $("batchBar").style.display = "none";
     loadAllBuilds(true);
   } catch(e){ alert("Batch delete failed: " + e.message); }
 };
 $("cleanupOld").onclick = async () => {
-  if (!confirm("Delete all builds older than 7 days?")) return;
+  if (!confirm("Trim to current?\n\nDeletes (output and logs):\n"
+    + "• every failed / cancelled build and every install run\n"
+    + "• for each target, every build older than its most recent successful build\n"
+    + "• the deployment logs of finished launch runs (except those of builds that are kept)\n\n"
+    + "Locked 🔒 builds and anything still running are kept.")) return;
   try {
-    const r = await api("POST", "/api/builds/delete", { older_than_days: 7 });
-    alert(`Deleted ${r.removed} old build(s).`);
+    const r = await api("POST", "/api/builds/delete", { keep_current: true, clear_launch_runs: true });
+    alert(`Deleted ${r.removed} build(s) and ${r.runs_removed || 0} deployment log run(s).`
+      + (r.locked ? ` Kept ${r.locked} locked.` : ""));
     loadAllBuilds(true);
   } catch(e){ alert("Cleanup failed: " + e.message); }
 };

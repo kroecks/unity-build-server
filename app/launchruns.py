@@ -729,6 +729,21 @@ class LaunchRuns:
         shutil.rmtree(d, ignore_errors=True)
         return True
 
+    def clear(self, keep: set = frozenset()) -> int:
+        """Delete every finished run's directory except the ids in keep.
+        Active runs are never touched. Returns how many were removed."""
+        n = 0
+        try:
+            dirs = [p for p in self.dir.iterdir() if p.is_dir()]
+        except OSError:
+            return 0
+        for p in dirs:
+            if p.name in self.active or p.name in keep:
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+            n += 1
+        return n
+
     # ---- the per-run driver ----------------------------------------------- #
     async def _drive(self, run: dict) -> None:
         rid = run["id"]

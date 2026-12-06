@@ -313,6 +313,7 @@ class Build:
     commit_author: str = ""
     commit_time: int = 0
     label: str = ""             # user-assigned name/tag for this build
+    locked: bool = False        # protected from rule-based cleanup (trim / prune)
     platform: str = "ios"       # project platform at enqueue time (UI hides iOS-only actions)
     # Timing breakdown: one entry per ">>> " phase header build.sh prints, with
     # its start offset (seconds since started_at). Durations are derived.
@@ -1323,14 +1324,17 @@ def avg_duration(build: "Build", n: int = 5) -> Optional[float]:
 
 
 def prune_outputs(project_id: str) -> None:
-    """Keep only the most recent KEEP_BUILDS_PER_PROJECT output dirs for a project."""
+    """Keep only the most recent KEEP_BUILDS_PER_PROJECT output dirs for a project.
+    Locked builds' output dirs are never pruned and don't count toward the limit."""
     if KEEP_BUILDS_PER_PROJECT <= 0:
         return
     proj_dir = OUTPUT_ROOT / project_id
     if not proj_dir.exists():
         return
     try:
-        dirs = sorted([d for d in proj_dir.iterdir() if d.is_dir()],
+        locked = {Path(b.output_dir).resolve() for b in HISTORY
+                  if b.locked and b.project_id == project_id and b.output_dir}
+        dirs = sorted([d for d in proj_dir.iterdir() if d.is_dir() and d.resolve() not in locked],
                       key=lambda d: d.stat().st_mtime, reverse=True)
         for old in dirs[KEEP_BUILDS_PER_PROJECT:]:
             shutil.rmtree(old, ignore_errors=True)
@@ -4731,13 +4735,18 @@ async def build_details(build_id: str):
 
 @app.patch("/api/builds/{build_id}")
 async def label_build(build_id: str, request: Request, x_build_token: str = Header(default="")):
-    """Set a user-assigned label/tag on a build (e.g. 'demo for Dan', 'good RC')."""
+    """Update a build's user metadata. Body (any subset):
+    {"label": "demo for Dan"} sets the tag; {"locked": true} protects it from
+    "trim to current" / output pruning and from deletion until unlocked."""
     _check_token(x_build_token)
     b = find_build(build_id)
     if not b:
         raise HTTPException(status_code=404, detail="no such build")
     body = await request.json()
-    b.label = str(body.get("label", ""))[:120]
+    if "label" in body:
+        b.label = str(body.get("label") or "").strip()[:120]
+    if "locked" in body:
+        b.locked = bool(body.get("locked"))
     save_history(); save_active()
     return b.public()
 
@@ -4748,6 +4757,8 @@ async def delete_build(build_id: str, x_build_token: str = Header(default="")):
     b = find_build(build_id)
     if not b:
         raise HTTPException(status_code=404, detail="no such build")
+    if b.locked:
+        raise HTTPException(status_code=409, detail="build is locked; unlock it first")
     if not _delete_one_build(b):
         raise HTTPException(status_code=409, detail="build is running or queued; cancel it first")
     save_history()
@@ -4757,19 +4768,42 @@ async def delete_build(build_id: str, x_build_token: str = Header(default="")):
 @app.post("/api/builds/delete")
 async def batch_delete_builds(request: Request, x_build_token: str = Header(default="")):
     """Delete many builds at once. Body: {"ids": [...]} to delete specific builds,
-    or {"older_than_days": N} / {"keep_newest": N} / {"project_id": "..."} to
-    delete by rule. In-flight builds are always skipped."""
+    or a rule: {"keep_current": true} (per target, everything older than its
+    newest successful build, plus every failed / cancelled / interrupted
+    build and every install run), {"older_than_days": N} or {"keep_newest": N}; optionally scoped
+    with {"project_id": "..."}. Add {"clear_launch_runs": true} to also delete
+    the deployment logs of finished launch runs (except those attached to a
+    build that's kept). In-flight and locked builds are always skipped."""
     _check_token(x_build_token)
     body = await request.json()
     ids = set(body.get("ids") or [])
     older_than = body.get("older_than_days")
     keep_newest = body.get("keep_newest")
+    keep_current = bool(body.get("keep_current"))
+    clear_runs = bool(body.get("clear_launch_runs"))
     project_id = body.get("project_id") or ""
 
     candidates = [b for b in list(HISTORY) if not project_id or b.project_id == project_id]
     to_delete = []
     if ids:
         to_delete = [b for b in candidates if b.id in ids]
+    elif keep_current:
+        # Newest successful real build (not an install / distribute run) per
+        # target; everything created before it goes, and so does every
+        # unsuccessful build and every install run at any age (targets that
+        # never succeeded too). Distribute runs past the cutoff are kept as a
+        # record of what went to TestFlight.
+        current: dict = {}
+        for b in candidates:
+            if b.state == "success" and not is_derived(b):
+                c = current.get(b.project_id)
+                if c is None or b.created_at > c.created_at:
+                    current[b.project_id] = b
+        failed = {"failed", "cancelled", "interrupted"}
+        to_delete = [b for b in candidates
+                     if b.state in failed or b.source == "install"
+                     or (b.project_id in current and b is not current[b.project_id]
+                         and b.created_at < current[b.project_id].created_at)]
     elif older_than is not None:
         cutoff = time.time() - float(older_than) * 86400
         to_delete = [b for b in candidates if b.created_at < cutoff]
@@ -4777,11 +4811,19 @@ async def batch_delete_builds(request: Request, x_build_token: str = Header(defa
         # candidates are newest-first in HISTORY; keep the first N, delete the rest.
         to_delete = candidates[int(keep_newest):]
     else:
-        raise HTTPException(status_code=400, detail="specify ids, older_than_days, or keep_newest")
+        raise HTTPException(status_code=400, detail="specify ids, keep_current, older_than_days, or keep_newest")
 
+    locked = [b for b in to_delete if b.locked]
+    to_delete = [b for b in to_delete if not b.locked]
     removed = 0
     for b in to_delete:
         if _delete_one_build(b):
             removed += 1
     save_history()
-    return {"removed": removed, "requested": len(to_delete)}
+    runs_removed = 0
+    if clear_runs:
+        # Keep the device logs a surviving build links to ("Device logs").
+        keep = {b.log_run for b in HISTORY if b.log_run}
+        runs_removed = LAUNCH_RUNS.clear(keep)
+    return {"removed": removed, "requested": len(to_delete), "locked": len(locked),
+            "runs_removed": runs_removed}
