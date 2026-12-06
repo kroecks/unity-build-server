@@ -64,6 +64,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from collections import deque
 from dataclasses import dataclass, field, asdict
@@ -89,6 +90,7 @@ from . import virtual as virtmod
 from . import settings as settingsmod
 from . import configfiles
 from . import hostos
+from . import peers as peersmod
 from .hostos import proc as hproc, Sig
 from .ui import INDEX_HTML
 
@@ -1469,6 +1471,7 @@ async def _startup() -> None:
     except Exception as e:
         print(f"[launch profiles] migration skipped: {e!r}", flush=True)
     asyncio.create_task(worker_loop())
+    asyncio.create_task(PEERS.start_discovery(_peer_discovery_on()))
     asyncio.create_task(hoststats.sampler(_build_pid))
     asyncio.create_task(POWER.run())
     asyncio.create_task(VIRTUAL.run())      # shuts down idle simulators / emulators
@@ -2188,7 +2191,10 @@ def _apply_live(cfg: dict) -> None:
     global ANDROID_KEYSTORES, ADB_CFG, KEEP_BUILDS_PER_PROJECT, BROWSE_ROOT, REPO_STATUS_TTL
     global DEPLOY_CAPTURE_LOGS, DEPLOY_LOG_MINUTES, DEPLOY_RECORD_SCREENS, UNLOCK_WAIT_S
     CFG = cfg
+    token_changed = bool(BUILD_TOKEN) and cfg.get("build_token", "") != BUILD_TOKEN
     BUILD_TOKEN = cfg.get("build_token", "")
+    if token_changed and BUILD_TOKEN and PEERS.peers:
+        _announce_token_soon()
     GITEA_WEBHOOK_SECRET = cfg.get("gitea_webhook_secret", "").encode()
     ASC_KEY_ID = cfg.get("asc_key_id", "")
     ASC_ISSUER_ID = cfg.get("asc_issuer_id", "")
@@ -2413,6 +2419,164 @@ async def api_server_restart(x_build_token: str = Header(default="")):
 
     asyncio.get_running_loop().call_later(0.5, _reexec)
     return {"restarting": True}
+
+
+# --------------------------------------------------------------------------- #
+# Other build machines (peers) — see app/peers.py
+# --------------------------------------------------------------------------- #
+
+
+def _own_port() -> int:
+    """The port this server listens on: uvicorn's --port, else config / env."""
+    argv = sys.argv
+    for i, a in enumerate(argv):
+        if a == "--port" and i + 1 < len(argv):
+            try:
+                return int(argv[i + 1])
+            except ValueError:
+                break
+        if a.startswith("--port="):
+            try:
+                return int(a.split("=", 1)[1])
+            except ValueError:
+                break
+    try:
+        return int(os.environ.get("UBS_PORT") or CFG.get("port") or peersmod.DEFAULT_PORT)
+    except (TypeError, ValueError):
+        return peersmod.DEFAULT_PORT
+
+
+def _peer_discovery_on() -> bool:
+    if os.environ.get("UBS_NO_DISCOVERY") == "1":
+        return False
+    return bool(CFG.get("peer_discovery", True))
+
+
+PEERS = peersmod.PeerHub(
+    Path(CFG.get("peers_path", str(REGISTRY_PATH.parent / "peers.json"))).expanduser(),
+    name=lambda: str(CFG.get("node_name") or ""),
+    port=_own_port,
+    os_name=hostos.OS_NAME,
+    platforms=lambda: hostos.host_info().get("build_platforms", []),
+    token=lambda: BUILD_TOKEN,
+)
+
+
+def _announce_token_soon() -> None:
+    """This server's token changed: hand the new one to each paired machine."""
+    async def go():
+        missed = await PEERS.announce_token()
+        if missed:
+            print(f"[peers] couldn't give the new token to: {', '.join(missed)} (pair them again)", flush=True)
+    try:
+        asyncio.get_running_loop().create_task(go())
+    except RuntimeError:
+        pass
+
+
+@app.on_event("shutdown")
+async def _peers_shutdown() -> None:
+    await PEERS.stop_discovery()
+
+
+def _peer_http(e: peersmod.PeerError) -> HTTPException:
+    return HTTPException(status_code=e.status, detail=str(e))
+
+
+@app.get("/api/node/info")
+async def api_node_info():
+    """No token: who this server is (other machines read it before pairing)."""
+    return PEERS.info()
+
+
+@app.get("/api/peers")
+async def api_peers():
+    """Paired machines (with whether they answered last time) and machines
+    found on the LAN that aren't paired yet. Never includes tokens."""
+    return PEERS.listing()
+
+
+@app.post("/api/peers/pair")
+async def api_peers_pair(request: Request, x_build_token: str = Header(default="")):
+    """{"node_id": "..."} for a machine found on the LAN, or {"address":
+    "192.168.1.20:8712"}; "token" = that machine's access token (empty = try
+    this server's own). Pairs both ways."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    try:
+        return await PEERS.pair(address=str(body.get("address") or ""), node_id=str(body.get("node_id") or ""),
+                                token=str(body.get("token") or ""))
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+
+
+@app.post("/api/peers/hello")
+async def api_peers_hello(request: Request, x_build_token: str = Header(default="")):
+    """Another build server pairing with this one. It proves it has our token
+    and gives us its own, so we can reach it back."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    try:
+        return PEERS.accept_hello(body, request.client.host if request.client else "")
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+
+
+@app.post("/api/peers/bye")
+async def api_peers_bye(request: Request, x_build_token: str = Header(default="")):
+    """A paired machine forgot this one; forget it back."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    return PEERS.accept_bye(str(body.get("node_id") or ""))
+
+
+@app.delete("/api/peers/{node_id}")
+async def api_peers_forget(node_id: str, x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    try:
+        return await PEERS.forget(node_id)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+
+
+@app.get("/api/peers/{node_id}/overview")
+async def api_peer_overview(node_id: str):
+    """A paired machine's targets with their build status, and its running and
+    queued builds. Readable without a token, like this server's own lists.
+    An unreachable machine is an answer ({"online": false, "error": …}), not an error."""
+    try:
+        return await PEERS.overview(node_id)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+
+
+@app.post("/api/peers/{node_id}/build/{project_id}")
+async def api_peer_build(node_id: str, project_id: str, request: Request,
+                         x_build_token: str = Header(default=""), deploy: Optional[bool] = Query(default=None)):
+    """Start a build on a paired machine, exactly as its own Build button does
+    (same body: devices, simulator, launch choice)."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    q = "" if deploy is None else f"?deploy={'true' if deploy else 'false'}"
+    try:
+        res = await PEERS.call(node_id, "POST", f"/build/{urllib.parse.quote(project_id, safe='')}{q}",
+                               body, timeout=15)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+    PEERS.forget_cache(node_id)
+    return res
+
+
+@app.post("/api/peers/{node_id}/cancel/{build_id}")
+async def api_peer_cancel(node_id: str, build_id: str, x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    try:
+        res = await PEERS.call(node_id, "POST", f"/cancel/{urllib.parse.quote(build_id, safe='')}", None,
+                               timeout=15)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+    PEERS.forget_cache(node_id)
+    return res
 
 
 # --------------------------------------------------------------------------- #

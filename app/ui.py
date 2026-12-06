@@ -171,6 +171,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
   /* Project (repo) -> Branch -> Target hierarchy */
   .proj-section { border:1px solid #2a2f3a; border-radius:14px; margin:12px 0; padding:8px 10px 4px;
                   background:#14171d; }
+  .peer-section { border-style:dashed; }
+  .peer-section .sec-head a { font-size:13px; white-space:nowrap; }
+  .peer-card { padding:10px 12px; }
+  .peer-card .proj-name { font-weight:600; }
+  .peer-card .pc-lines { font-size:13px; margin-top:6px; }
+  .peer-card .pc-lines > div { margin-top:2px; }
+  .peer-card .pc-btns { display:flex; gap:6px; flex:0 0 auto; }
+  .peer-card .pc-btns button { padding:7px 14px; font-size:14px; }
+  .dot-on { color:#22c55e; } .dot-off { color:#6b7280; } .dot-warn { color:#f59e0b; }
+  .mc-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 0; border-top:1px solid #2a2f3a; }
+  .mc-row:first-child { border-top:0; }
+  .mc-row .mc-name { font-weight:600; }
+  .mc-row .mc-grow { flex:1; min-width:140px; }
+  .mc-row button { padding:7px 12px; font-size:14px; }
   .sec-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
   .sec-head .collapser { font-size:17px; font-weight:700; padding:4px 2px; }
   .sec-tools { display:flex; gap:6px; }
@@ -425,7 +439,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
   <div id="unlockWrap" class="unlock-wrap" aria-live="polite"></div>
-  <h1>Unity build machine</h1>
+  <h1>Unity build machine <span class="hint" id="nodeName" style="font-weight:400"></span></h1>
 
   <div id="hostBar" class="hostbar" role="button" tabindex="0" aria-expanded="false"
        title="Build machine load — tap for details">
@@ -541,6 +555,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   <div id="paneBuilds">
   <div id="projects"></div>
+  <div id="peerProjects"></div>
 
   <button class="full sec" id="toggleAdd" title="Clone a repo the server doesn't have yet. For another build of a repo you already have, use + Target on its project.">+ New project (another repo)</button>
 
@@ -760,6 +775,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button id="tokenApply" style="flex:0 0 auto">Use</button>
     </div>
     <div class="meta" id="tokenMsg"></div>
+  </div>
+  <div class="card" id="machinesCard">
+    <h2 style="margin-top:0">Other build machines</h2>
+    <div class="meta">Paired machines show their targets under yours on the Builds tab, where you can start and
+      cancel their builds. Pairing needs the other machine's access token and pairs both ways.</div>
+    <div class="meta" id="mcSelf"></div>
+    <div id="mcPaired"></div>
+    <div id="mcFound"></div>
+    <details id="mcAdd" style="margin-top:8px">
+      <summary style="cursor:pointer" class="meta">Not listed? Add a machine by address</summary>
+      <div class="row" style="margin-top:6px">
+        <input id="mcAddr" type="text" placeholder="192.168.1.20 or pc.local:8712" autocomplete="off">
+        <input id="mcAddrTok" type="password" placeholder="its access token (blank = same as this one)" autocomplete="off">
+        <button id="mcAddBtn" style="flex:0 0 auto">Pair</button>
+      </div>
+    </details>
+    <div class="meta" id="mcMsg"></div>
   </div>
   <div class="st-banner" id="stRestart" style="display:none"></div>
   <div class="logbar" style="margin-top:0">
@@ -2122,6 +2154,7 @@ async function loadProjects() {
     }
   }
   renderGroupBar();
+  if (typeof renderPeers === "function") renderPeers();
   renderDevices();   // refresh the "default for" lines
   fillProjectFilter();
   scheduleOnboardPoll();
@@ -5436,6 +5469,227 @@ async function refreshHost(){
   bar.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshHost(); });
 })();
+// ---- Other build machines (app/peers.py) --------------------------------- //
+// Paired machines' targets, under this machine's. Their status comes through
+// this server (/api/peers/<id>/overview); Build / Cancel go through it too,
+// with the token it saved when the machines were paired. Logs, artifacts and
+// everything else open on the other machine's own page.
+const PEER = { list: null, ov: {}, msg: {} };
+const OS_LABEL = { macos: "Mac", windows: "Windows", linux: "Linux" };
+const repoKey = u => String(u || "").trim().toLowerCase().replace(/\.git$/, "").replace(/\/+$/, "");
+const peerUrl = (base, path) => esc(String(base || "").replace(/\/+$/, "") + (path || "/"));
+const peersVisible = () => !document.hidden && $("paneBuilds").style.display !== "none";
+
+async function loadPeers(force) {
+  try { PEER.list = await (await fetch("/api/peers")).json(); } catch(e) { return; }
+  const me = PEER.list.self || {};
+  $("nodeName").textContent = me.name ? "· " + me.name : "";
+  document.title = me.name ? `Unity Build · ${me.name}` : "Unity Build";
+  if (force || peersVisible()) {
+    await Promise.all((PEER.list.paired || []).map(async p => {
+      try {
+        const r = await fetch(`/api/peers/${encodeURIComponent(p.node_id)}/overview`);
+        if (r.ok) PEER.ov[p.node_id] = await r.json();
+      } catch(e) {}
+    }));
+  }
+  renderPeers();
+  if ($("paneSettings").style.display !== "none") renderMachines();
+}
+
+function renderPeers() {
+  const wrap = $("peerProjects");
+  if (!wrap || !PEER.list) return;
+  const g = CUR_GROUP ? groupById(CUR_GROUP) : null;
+  const want = g ? repoKey(g.repo_url) : "";
+  const open = new Set([...wrap.querySelectorAll(".peer-card[data-open]")].map(e => e.dataset.key));
+  wrap.innerHTML = "";
+  for (const p of PEER.list.paired || []) {
+    const ov = PEER.ov[p.node_id] || { online: p.online, error: p.error, projects: [], groups: [], queued: [] };
+    let projs = ov.projects || [];
+    // One project picked: show the other machine's targets of the same repo.
+    if (CUR_GROUP) { projs = want ? projs.filter(t => repoKey(t.repo_url) === want) : []; if (!projs.length) continue; }
+    wrap.appendChild(peerSection(p, ov, projs));
+  }
+  if (!CUR_GROUP) for (const f of PEER.list.found || []) {
+    const el = document.createElement("div"); el.className = "card meta";
+    el.innerHTML = `🖥 Found <b>${esc(f.name)}</b>${f.os ? ` (${esc(OS_LABEL[f.os] || f.os)})` : ""} on the network.
+      <a href="#settings" data-pair>Pair it</a> to see its builds here.`;
+    el.querySelector("[data-pair]").onclick = ev => { ev.preventDefault(); history.replaceState(null, "", "#settings");
+      switchMain("settings"); $("machinesCard").scrollIntoView({ block: "start" }); };
+    wrap.appendChild(el);
+  }
+}
+
+function peerSection(p, ov, projs) {
+  const key = "peer_" + p.node_id;
+  const sec = document.createElement("div"); sec.className = "proj-section peer-section";
+  const os = OS_LABEL[ov.os || p.os] || ov.os || p.os || "";
+  const state = ov.online === false ? `<span class="dot-off">○ offline</span>`
+    : ov.error ? `<span class="dot-warn">● ${esc(ov.error.includes("token") ? "pair again" : "problem")}</span>`
+    : ov.online ? `<span class="dot-on">● online</span>` : `<span class="dot-off">○ checking…</span>`;
+  const busy = ov.current ? ` · building ${esc(ov.current.project_name || "")}` : "";
+  sec.innerHTML = `
+    <div class="sec-head">
+      <button class="sec collapser" data-act="sec" aria-expanded="true">
+        <span class="caret">▸</span> 🖥 ${esc(ov.name || p.name)}
+        <span class="hint" style="font-weight:400">${os ? esc(os) + " · " : ""}${plural(projs.length, "target")}</span></button>
+      <span class="hint">${state}${busy} · <a href="${peerUrl(ov.url || p.url, "/")}" target="_blank" rel="noopener"
+        title="Everything else (Edit, Install, devices, logs) on that machine's own page">Open its page ↗</a></span>
+    </div>
+    ${ov.error ? `<div class="meta" style="color:#fbbf24">${esc(ov.error)}</div>` : ""}
+    <div class="sec-body"></div>`;
+  const body = sec.querySelector(".sec-body");
+  const gname = id => ((ov.groups || []).find(x => x.id === id) || {}).name;
+  const byGroup = new Map();
+  for (const t of projs) {
+    const n = gname(t.group) || "Other targets";
+    if (!byGroup.has(n)) byGroup.set(n, []);
+    byGroup.get(n).push(t);
+  }
+  for (const [name, ts] of byGroup) {
+    if (byGroup.size > 1 || name !== "Other targets") {
+      const h = document.createElement("div"); h.className = "branch-head"; h.innerHTML = `<b>${esc(name)}</b>`;
+      body.appendChild(h);
+    }
+    for (const t of ts) body.appendChild(peerCard(p, ov, t));
+  }
+  if (!projs.length && !ov.error && ov.online)
+    body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No targets on ${esc(ov.name || p.name)} yet.</div>`;
+  const tog = sec.querySelector('[data-act="sec"]');
+  const setOpen = o => { body.style.display = o ? "" : "none"; tog.setAttribute("aria-expanded", o ? "true" : "false"); };
+  tog.onclick = () => {
+    const o = body.style.display === "none";
+    try { localStorage.setItem("ubs_sec_" + key, o ? "1" : "0"); } catch(e) {}
+    setOpen(o);
+  };
+  setOpen(secOpen(key));
+  return sec;
+}
+
+function peerBuildLine(base, b, label) {
+  if (!b) return "";
+  const icon = `<span class="${esc(b.state)}">${ICON[b.state] || "•"}</span>`;
+  const bits = [ago(b.finished_at || b.created_at)];
+  if (b.version_label) bits.push(esc(b.version_label));
+  if (b.commit_short) bits.push(`<span class="sha">${esc(b.commit_short)}</span>`);
+  return `<div>${label} ${icon} <a href="${peerUrl(base, "/#build=" + encodeURIComponent(b.id))}" target="_blank" rel="noopener"
+    title="Open the log on that machine">${esc(b.state)} ↗</a> <span class="hint">· ${bits.join(" · ")}</span>${
+    b.has_artifact && b.artifact_url ? ` · <a href="${peerUrl(base, b.artifact_url)}" title="Download the artifact from that machine">⤓</a>` : ""}</div>`;
+}
+
+function peerCard(p, ov, t) {
+  const s = t.status || {};
+  const base = ov.url || p.url;
+  const queued = (ov.queued || []).filter(b => b.project_id === t.id);
+  const run = s.running;
+  const el = document.createElement("div"); el.className = "card peer-card";
+  const lines = [];
+  if (run) lines.push(`<div><span class="running">●</span> <b>building</b> · ${fmtDur(run.elapsed || 0)}${
+    run.version_label ? " · " + esc(run.version_label) : ""} · <a href="${peerUrl(base, "/#build=" + encodeURIComponent(run.id))}"
+    target="_blank" rel="noopener">live log ↗</a></div>`);
+  if (queued.length) lines.push(`<div><span class="queued">…</span> ${plural(queued.length, "build")} queued</div>`);
+  if (!run) lines.push(peerBuildLine(base, s.last, "Last:") || `<div class="hint">No builds yet</div>`);
+  if (s.last_success && (!s.last || s.last_success.id !== s.last.id)) lines.push(peerBuildLine(base, s.last_success, "Last success:"));
+  const why = !ov.online ? "That machine isn't answering" : t.onboard_state ? "Still being set up on that machine"
+    : t.host_block || "";
+  const msg = PEER.msg[p.node_id + "/" + t.id];
+  el.innerHTML = `
+    <div class="proj-head">
+      <span class="proj-name">${esc(t.name)}</span>
+      <span class="pc-btns">
+        ${run || queued.length ? `<button class="danger" data-act="cancel" title="Cancel ${run ? "the running build" : "the queued build"} on that machine">Cancel</button>` : ""}
+        <button data-act="build" ${why ? `disabled title="${esc(why)}"` : `title="Build it on ${esc(ov.name || p.name)}, as its own Build button does"`}>Build</button>
+      </span>
+    </div>
+    <div class="sum-badges"><span class="badge">${PLATFORM_LABEL[t.platform || "ios"] || esc(t.platform)}</span>
+      <span class="badge">⎇ ${esc(t.branch || "")}</span>${t.channel === "release" ? ` <span class="badge ok">RELEASE</span>`
+      : t.channel === "dev" ? ` <span class="badge amber">DEV</span>` : ""}</div>
+    <div class="pc-lines">${lines.join("")}</div>
+    ${msg ? `<div class="meta" style="color:${msg.ok ? "#86efac" : "#fca5a5"}">${esc(msg.text)}</div>` : ""}`;
+  const act = async (what, fn) => {
+    const btns = el.querySelectorAll("button"); btns.forEach(b => b.disabled = true);
+    const k = p.node_id + "/" + t.id;
+    try { PEER.msg[k] = { ok: true, text: await fn() }; }
+    catch(e) { PEER.msg[k] = { ok: false, text: `${what} failed: ${e.message}` }; }
+    setTimeout(() => { delete PEER.msg[k]; renderPeers(); }, 8000);
+    await loadPeers(true);
+  };
+  el.querySelector('[data-act="build"]').onclick = () => act("Build", async () => {
+    const b = await api("POST", `/api/peers/${encodeURIComponent(p.node_id)}/build/${encodeURIComponent(t.id)}`, {});
+    return b.state === "queued" && ov.current ? "Queued behind the build running there." : "Build started.";
+  });
+  const c = el.querySelector('[data-act="cancel"]');
+  if (c) c.onclick = () => {
+    const id = run ? run.id : queued[queued.length - 1].id;
+    if (!confirm(`Cancel the ${run ? "running" : "queued"} ${t.name} build on ${ov.name || p.name}?`)) return;
+    act("Cancel", async () => { await api("POST", `/api/peers/${encodeURIComponent(p.node_id)}/cancel/${encodeURIComponent(id)}`); return "Cancelling."; });
+  };
+  return el;
+}
+
+// Settings → Other build machines
+function renderMachines() {
+  const L = PEER.list; if (!L) return;
+  const card = $("machinesCard");
+  if (card.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;   // don't wipe typing
+  const me = L.self || {};
+  const disc = L.discovery === "on" ? "looking for other machines on the network"
+    : L.discovery === "off" ? "network discovery is off (Settings below); add machines by address"
+    : "can't look on the network (" + esc(String(L.discovery).replace(/^unavailable: /, "")) + "); add machines by address";
+  $("mcSelf").innerHTML = `This machine: <b>${esc(me.name || "?")}</b> (${esc(OS_LABEL[me.os] || me.os || "")}, port ${esc(String(me.port || ""))}) · ${disc}`;
+  $("mcPaired").innerHTML = (L.paired || []).map(p => `
+    <div class="mc-row" data-id="${esc(p.node_id)}">
+      <span class="${p.online === false ? "dot-off" : p.error ? "dot-warn" : "dot-on"}">●</span>
+      <span class="mc-grow"><span class="mc-name">${esc(p.name)}</span>
+        <span class="hint">${esc(OS_LABEL[p.os] || p.os || "")} · ${esc(p.url)}${p.online === false ? " · not answering" : ""}</span>
+        ${p.error ? `<div class="meta" style="color:#fbbf24">${esc(p.error)}</div>` : ""}</span>
+      <a href="${peerUrl(p.url, "/")}" target="_blank" rel="noopener">Open ↗</a>
+      <button class="sec" data-act="forget">Forget</button>
+    </div>`).join("") || `<div class="meta">No paired machines yet.</div>`;
+  $("mcFound").innerHTML = (L.found || []).map(f => `
+    <div class="mc-row" data-id="${esc(f.node_id)}">
+      <span class="dot-off">○</span>
+      <span class="mc-grow"><span class="mc-name">${esc(f.name)}</span>
+        <span class="hint">${esc(OS_LABEL[f.os] || f.os || "")} · ${esc(f.url)} · found on the network</span></span>
+      <input type="password" data-tok placeholder="its access token (blank = same as this one)" autocomplete="off" style="flex:1; min-width:180px">
+      <button data-act="pair">Pair</button>
+    </div>`).join("");
+  for (const row of $("mcPaired").querySelectorAll(".mc-row")) {
+    row.querySelector('[data-act="forget"]').onclick = async () => {
+      const p = L.paired.find(x => x.node_id === row.dataset.id);
+      if (!confirm(`Forget ${p.name}? Its builds stop showing here, and it forgets this machine too.`)) return;
+      try { await api("DELETE", `/api/peers/${encodeURIComponent(p.node_id)}`); delete PEER.ov[p.node_id]; mcSay(true, `Forgot ${p.name}.`); }
+      catch(e) { mcSay(false, "Forget failed: " + e.message); }
+      loadPeers(true);
+    };
+  }
+  for (const row of $("mcFound").querySelectorAll(".mc-row")) {
+    const go = () => mcPair({ node_id: row.dataset.id, token: row.querySelector("[data-tok]").value }, row.querySelector("button"));
+    row.querySelector('[data-act="pair"]').onclick = go;
+    row.querySelector("[data-tok]").addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+  }
+}
+function mcSay(ok, text) { $("mcMsg").style.color = ok ? "#86efac" : "#fca5a5"; $("mcMsg").textContent = (ok ? "✓ " : "✕ ") + text; }
+async function mcPair(body, btn) {
+  if (btn) btn.disabled = true;
+  $("mcMsg").style.color = ""; $("mcMsg").textContent = "Pairing…";
+  try {
+    const r = await api("POST", "/api/peers/pair", body);
+    mcSay(true, `Paired with ${r.name}${r.paired_back ? "; it paired back with this machine too" : ""}. Its targets are on the Builds tab.`);
+    $("mcAddr").value = $("mcAddrTok").value = "";
+    if (document.activeElement) document.activeElement.blur();
+  } catch(e) { mcSay(false, e.message); }
+  finally { if (btn) btn.disabled = false; }
+  loadPeers(true);
+}
+$("mcAddBtn").onclick = () => mcPair({ address: $("mcAddr").value.trim(), token: $("mcAddrTok").value }, $("mcAddBtn"));
+$("mcAddrTok").addEventListener("keydown", e => { if (e.key === "Enter") $("mcAddBtn").click(); });
+$("mtSettings").addEventListener("click", () => loadPeers());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadPeers(); });
+loadPeers(true);
+setInterval(() => loadPeers(), 5000);
+
 refreshHost();
 setInterval(refreshHost, 3000);
 refreshStatus();

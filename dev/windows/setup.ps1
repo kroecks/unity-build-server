@@ -96,6 +96,20 @@ if ($rule) {
         "      New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Private,Domain")
 }
 
+# 4b. Firewall for finding the other build machines on the network (mDNS,
+#     UDP 5353). Without it, pairing still works by typing the address.
+$mdnsRule = "Unity build server (mDNS)"
+if (Get-NetFirewallRule -DisplayName $mdnsRule -ErrorAction SilentlyContinue) {
+    Write-Host "Firewall: '$mdnsRule' already allows discovery."
+} elseif ($isAdmin) {
+    New-NetFirewallRule -DisplayName $mdnsRule -Direction Inbound -Protocol UDP -LocalPort 5353 `
+        -Action Allow -Profile Private,Domain | Out-Null
+    Write-Host "Firewall: added '$mdnsRule' so the Mac can find this PC."
+} else {
+    $problems += ("The firewall may stop the other build machines from finding this one (they can still be added by address). From an Administrator PowerShell, run:`n" +
+        "      New-NetFirewallRule -DisplayName '$mdnsRule' -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private,Domain")
+}
+
 # 5. Config. No config.json is fine: the server starts with defaults and
 #    Settings in the UI writes it.
 $cfg = Join-Path $UbsRoot "config\config.json"

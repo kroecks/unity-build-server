@@ -1,0 +1,319 @@
+"""
+Other build machines (app/peers.py): pairing, the overview, and build /
+cancel on a paired machine.
+
+    python3 -m unittest tests.test_peers -v
+
+TwoServers starts two real servers (uvicorn, free ports, discovery off) with
+different tokens and pairs them by address, so the HTTP between them is real.
+UBS_TEST_MDNS=1 also runs the LAN discovery test (needs multicast).
+"""
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app import peers                                       # noqa: E402
+
+
+def _hub(tmp: Path, name="a", token="tok", port=8712) -> peers.PeerHub:
+    return peers.PeerHub(tmp / "peers.json", name=lambda: name, port=lambda: port, os_name="linux",
+                         platforms=lambda: ["android"], token=lambda: token)
+
+
+class Addresses(unittest.TestCase):
+    def test_forms(self):
+        n = peers.normalize_address
+        self.assertEqual(n("192.168.1.20"), "http://192.168.1.20:8712")
+        self.assertEqual(n("pc.local:9000"), "http://pc.local:9000")
+        self.assertEqual(n(" http://pc:8712/ "), "http://pc:8712")
+        self.assertEqual(n("https://pc"), "https://pc:8712")
+        self.assertEqual(n("[fe80::1]:8712"), "http://[fe80::1]:8712")
+
+    def test_bad(self):
+        for a in ("", "   ", "ftp://pc", "http://", "pc:notaport"):
+            with self.assertRaises(ValueError, msg=a):
+                peers.normalize_address(a)
+
+    def test_url_for(self):
+        self.assertEqual(peers.url_for("10.0.0.2", 8712), "http://10.0.0.2:8712")
+        self.assertEqual(peers.url_for("::1", 8712), "http://[::1]:8712")
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ubs-peers-"))
+
+    def test_machine_id_is_stable(self):
+        a = _hub(self.tmp)
+        self.assertTrue(a.node_id)
+        self.assertEqual(_hub(self.tmp).node_id, a.node_id)
+
+    def test_hello_pairs_from_the_callers_address(self):
+        a = _hub(self.tmp)
+        r = a.accept_hello({"node_id": "pc1", "name": "PC", "os": "windows", "port": 8800, "token": "t2"}, "10.0.0.9")
+        self.assertTrue(r["paired"])
+        self.assertEqual(a.peers["pc1"]["url"], "http://10.0.0.9:8800")
+        self.assertEqual(a.peers["pc1"]["token"], "t2")
+        # Persisted, owner-only where the OS has modes.
+        saved = json.loads((self.tmp / "peers.json").read_text())
+        self.assertEqual(saved["peers"]["pc1"]["token"], "t2")
+        if os.name == "posix":
+            self.assertEqual((self.tmp / "peers.json").stat().st_mode & 0o777, 0o600)
+
+    def test_hello_needs_id_and_token_and_isnt_self(self):
+        a = _hub(self.tmp)
+        for body in ({"token": "x"}, {"node_id": "pc1"}, {"node_id": a.node_id, "token": "x"}):
+            with self.assertRaises(peers.PeerError):
+                a.accept_hello(body, "10.0.0.9")
+
+    def test_listing_never_shows_tokens(self):
+        a = _hub(self.tmp)
+        a.accept_hello({"node_id": "pc1", "name": "PC", "port": 8800, "token": "secret-token"}, "10.0.0.9")
+        a.note_found("mac2", "Mac", "macos", ["10.0.0.3"], 8712)
+        L = a.listing()
+        self.assertNotIn("secret-token", json.dumps(L))
+        self.assertEqual([p["name"] for p in L["paired"]], ["PC"])
+        self.assertEqual([f["name"] for f in L["found"]], ["Mac"])
+
+    def test_found_machine_that_is_paired_isnt_listed_twice_and_follows_its_address(self):
+        a = _hub(self.tmp)
+        a.accept_hello({"node_id": "pc1", "name": "PC", "port": 8800, "token": "t"}, "10.0.0.9")
+        a.note_found("pc1", "PC", "windows", ["10.0.0.50"], 8800)       # DHCP gave it a new address
+        self.assertEqual(a.listing()["found"], [])
+        self.assertEqual(a.peers["pc1"]["url"], "http://10.0.0.50:8800")
+        # Keeps the current address while it's still one of the machine's addresses.
+        a.note_found("pc1", "PC", "windows", ["10.0.0.7", "10.0.0.50"], 8800)
+        self.assertEqual(a.peers["pc1"]["url"], "http://10.0.0.50:8800")
+
+    def test_self_is_never_found(self):
+        a = _hub(self.tmp)
+        a.note_found(a.node_id, "me", "linux", ["10.0.0.1"], 8712)
+        self.assertEqual(a.listing()["found"], [])
+
+    def test_bye(self):
+        a = _hub(self.tmp)
+        a.accept_hello({"node_id": "pc1", "name": "PC", "port": 8800, "token": "t"}, "10.0.0.9")
+        self.assertTrue(a.accept_bye("pc1")["forgotten"])
+        self.assertFalse(a.accept_bye("pc1")["forgotten"])
+        self.assertEqual(_hub(self.tmp).peers, {})
+
+    def test_a_corrupt_file_starts_empty(self):
+        (self.tmp / "peers.json").write_text("{nope")
+        a = _hub(self.tmp)
+        self.assertEqual(a.peers, {})
+        self.assertTrue(a.node_id)
+
+    def test_unreachable_peer_is_an_answer_not_an_error(self):
+        a = _hub(self.tmp)
+        a.peers["gone"] = {"name": "Gone", "url": "http://127.0.0.1:9", "token": "t"}
+        ov = asyncio.run(a.overview("gone"))
+        self.assertFalse(ov["online"])
+        self.assertIn("Gone", ov["error"])
+        self.assertFalse(a.health["gone"]["online"])
+
+    def test_pair_needs_this_servers_token(self):
+        a = _hub(self.tmp, token="")
+        with self.assertRaises(peers.PeerError) as cm:
+            asyncio.run(a.pair(address="127.0.0.1:9"))
+        self.assertIn("access token", str(cm.exception))
+
+
+def _free_port() -> int:
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    return port
+
+
+def _req(method, url, token="", body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    h = {"content-type": "application/json"}
+    if token:
+        h["x-build-token"] = token
+    r = urllib.request.Request(url, data=data, method=method, headers=h)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(r, timeout=20) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+try:
+    import uvicorn                                          # noqa: F401
+    import fastapi                                          # noqa: F401
+    HAVE_SERVER = True
+except ImportError:                                         # pragma: no cover
+    HAVE_SERVER = False
+
+
+@unittest.skipUnless(HAVE_SERVER, "server deps missing")
+class TwoServers(unittest.TestCase):
+    """Two real servers, "mac" and "pc", with different tokens."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="ubs-two-"))
+        cls.procs, cls.logs, cls.url, cls.tok, cls.pid = [], [], {}, {"mac": "tokMac", "pc": "tokPc"}, {}
+        for name in ("mac", "pc"):
+            root = cls.tmp / name
+            (root / "config").mkdir(parents=True)
+            cfg = {k: str(root / k) for k in ("log_dir", "builds_root", "output_root",
+                                              "ios_sim_device_set", "android_emulator_sdk")}
+            cfg.update(registry_path=str(root / "config" / "projects.json"), browse_root=str(root),
+                       build_token=cls.tok[name], adb_path="/nonexistent/adb", node_name=name,
+                       build_script=str(root / "never-runs.sh"))
+            (root / "config.json").write_text(json.dumps(cfg))
+            port = _free_port()
+            env = dict(os.environ, UBS_CONFIG=str(root / "config.json"), UBS_NO_DISCOVERY="1",
+                       NO_PROXY="*", no_proxy="*")
+            log = open(root / "server.log", "w")
+            cls.logs.append(log)
+            cls.procs.append(subprocess.Popen(
+                [sys.executable, "-m", "uvicorn", "app.server:app", "--host", "127.0.0.1", "--port", str(port)],
+                cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT))
+            cls.url[name] = f"http://127.0.0.1:{port}"
+        for name in ("mac", "pc"):
+            for _ in range(150):
+                try:
+                    st, info = _req("GET", cls.url[name] + "/api/node/info")
+                    if st == 200:
+                        cls.pid[name] = info["node_id"]
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            else:
+                raise RuntimeError(f"{name} didn't start: " + (cls.tmp / name / "server.log").read_text()[-2000:])
+        # A target on the PC: an adopted folder (Android builds on every OS).
+        d = cls.tmp / "pc" / "game"
+        (d / "ProjectSettings").mkdir(parents=True)
+        (d / "ProjectSettings/ProjectVersion.txt").write_text("m_EditorVersion: 2022.3.40f1\n")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True)
+        st, p = _req("POST", cls.url["pc"] + "/api/projects/adopt", cls.tok["pc"],
+                     {"name": "PcGame", "local_path": str(d), "platform": "android"})
+        assert st == 200, p
+        cls.project = p["id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in cls.procs:
+            p.terminate()
+        for p in cls.procs:
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        for f in cls.logs:
+            f.close()
+
+    def mac(self, method, path, body=None, token=None):
+        return _req(method, self.url["mac"] + path, self.tok["mac"] if token is None else token, body)
+
+    def pair(self):
+        return self.mac("POST", "/api/peers/pair", {"address": self.url["pc"], "token": self.tok["pc"]})
+
+    def test_1_pairing_errors(self):
+        st, r = self.mac("POST", "/api/peers/pair", {"address": self.url["pc"]})
+        self.assertEqual(st, 400)
+        self.assertIn("different access token", r["detail"])
+        st, r = self.mac("POST", "/api/peers/pair", {"address": self.url["pc"], "token": "wrong"})
+        self.assertEqual(st, 400)
+        self.assertIn("didn't accept that token", r["detail"])
+        st, r = self.mac("POST", "/api/peers/pair", {"address": self.url["mac"]})
+        self.assertEqual(st, 400)
+        self.assertIn("this server", r["detail"])
+        st, _ = self.mac("POST", "/api/peers/pair", {"address": self.url["pc"], "token": self.tok["pc"]}, token="")
+        self.assertEqual(st, 401)
+
+    def test_2_pairing_is_both_ways(self):
+        st, r = self.pair()
+        self.assertEqual(st, 200, r)
+        self.assertEqual(r["name"], "pc")
+        self.assertTrue(r["paired_back"])
+        st, L = _req("GET", self.url["pc"] + "/api/peers")
+        self.assertEqual([p["node_id"] for p in L["paired"]], [self.pid["mac"]])
+
+    def test_3_overview_build_and_cancel(self):
+        self.pair()
+        pc = self.pid["pc"]
+        st, ov = _req("GET", f"{self.url['mac']}/api/peers/{pc}/overview")
+        self.assertEqual(st, 200)
+        self.assertTrue(ov["online"], ov)
+        self.assertEqual([p["name"] for p in ov["projects"]], ["PcGame"])
+        self.assertIn("status", ov["projects"][0])
+        # Build needs this server's token, not the peer's.
+        st, _ = self.mac("POST", f"/api/peers/{pc}/build/{self.project}", {}, token="")
+        self.assertEqual(st, 401)
+        st, r = self.mac("POST", f"/api/peers/{pc}/build/nope", {})
+        self.assertEqual(st, 404)
+        self.assertIn("pc:", r["detail"])
+        st, b = self.mac("POST", f"/api/peers/{pc}/build/{self.project}?deploy=false", {})
+        self.assertEqual(st, 200, b)
+        self.assertEqual(b["project_id"], self.project)
+        self.assertFalse(b["deploy"])
+        # It's the PC's build: cancel it from the Mac (running or still queued).
+        st, r = self.mac("POST", f"/api/peers/{pc}/cancel/{b['id']}")
+        if st == 404:                       # already over (no Unity here): nothing to cancel
+            self.assertIn("not running or queued", r["detail"])
+        else:
+            self.assertEqual(st, 200, r)
+
+    def test_4_new_token_is_handed_over(self):
+        self.pair()
+        st, _ = _req("PUT", self.url["pc"] + "/api/settings", self.tok["pc"], {"build_token": {"set": "tokPc2"}})
+        self.assertEqual(st, 200)
+        type(self).tok["pc"] = "tokPc2"
+        for _ in range(50):                 # the hello is sent in the background
+            st, ov = _req("GET", f"{self.url['mac']}/api/peers/{self.pid['pc']}/overview")
+            if ov.get("online") and not ov.get("error"):
+                break
+            time.sleep(0.2)
+        st, ov = _req("GET", f"{self.url['mac']}/api/peers/{self.pid['pc']}/overview")
+        self.assertTrue(ov["online"] and not ov["error"], ov)
+
+    def test_5_forget_is_both_ways(self):
+        self.pair()
+        st, r = self.mac("DELETE", f"/api/peers/{self.pid['pc']}")
+        self.assertEqual(st, 200)
+        self.assertTrue(r["told_peer"])
+        for side in ("mac", "pc"):
+            st, L = _req("GET", self.url[side] + "/api/peers")
+            self.assertEqual(L["paired"], [], side)
+
+
+@unittest.skipUnless(os.environ.get("UBS_TEST_MDNS") == "1", "set UBS_TEST_MDNS=1 (needs LAN multicast)")
+class Discovery(unittest.TestCase):
+    def test_two_hubs_find_each_other(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ubs-mdns-"))
+        a, b = _hub(tmp / "a", "alpha", port=18001), _hub(tmp / "b", "beta", port=18002)
+
+        async def go():
+            await a.start_discovery(); await b.start_discovery()
+            try:
+                for _ in range(50):
+                    if a.listing()["found"] and b.listing()["found"]:
+                        break
+                    await asyncio.sleep(0.2)
+                return a.listing()["found"], b.listing()["found"]
+            finally:
+                await a.stop_discovery(); await b.stop_discovery()
+        fa, fb = asyncio.run(go())
+        self.assertEqual([f["name"] for f in fa], ["beta"])
+        self.assertEqual([f["name"] for f in fb], ["alpha"])
+        self.assertTrue(fa[0]["url"].endswith(":18002"))
+
+
+if __name__ == "__main__":
+    unittest.main()

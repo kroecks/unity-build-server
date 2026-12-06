@@ -326,8 +326,50 @@ deploys and device logs don't apply, and Distribute is TestFlight-only.
   number; the exe's version is `bundleVersion`.
 - The server runs on the Windows PC itself (see **One-time setup on a
   Windows build machine**). For now each machine is its own server with its
-  own projects: add the repo there too, with a Windows target. Pairing the
-  Mac and the PC so one UI drives both comes next.
+  own projects: add the repo there too, with a Windows target. Pair the
+  machines to see and build each other's targets from either page (see
+  **Other build machines**).
+
+## Other build machines (Mac + PC)
+
+Each build machine is its own server with its own projects. Pair them and each
+one's page shows the other's targets too, under its own, with their build status
+(building with a live-log link, queued, last build, last success, ⤓ artifact)
+and **Build** / **Cancel** buttons. Everything else (Edit, Install, devices, the
+Launch tab, full logs) is on that machine's own page: **Open its page ↗**.
+Picking one project in the project menu also shows the other machine's targets
+of the same repo, so a game's iOS target on the Mac and its Windows target on
+the PC appear together.
+
+**Pairing** (Settings → Other build machines):
+- Machines on the same network find each other (Bonjour / mDNS) and are listed
+  there with a **Pair** button. Not listed? Type its address
+  (`192.168.1.20`, `pc.local:8712`).
+- Pairing needs the *other* machine's access token. Leave it blank if both
+  machines use the same token. Pairing from either side pairs both, so you only
+  do it once.
+- **Forget** unpairs both sides. If a machine's access token changes, it gives
+  the new one to the machines it's paired with.
+- A paired machine whose address changes (DHCP) is followed automatically while
+  discovery can see it. Otherwise pair it again by address.
+
+The browser only talks to its own server, which forwards to the other machine
+with the token saved at pairing. That's stored in `config/peers.json` (with this
+machine's id), owner-only. Name a machine in Settings → Other build machines →
+*This machine's name* (default: the computer's name).
+
+**If they don't find each other:**
+- *Mac:* macOS's Local Network privacy can block Bonjour for a launchd service,
+  even after `dev/allow-local-network.sh`. Pair from the PC by the Mac's
+  address instead. Discovery only has to work in one direction, or neither.
+- *PC:* `dev\windows\setup.ps1` (as Administrator) opens UDP 5353 for discovery
+  as well as the server's TCP port. Windows must treat the network as Private.
+- Turn discovery off with `"peer_discovery": false` (Settings; needs a restart).
+
+API: `GET /api/node/info` (who this server is, no token), `GET /api/peers`,
+`POST /api/peers/pair {"node_id"|"address", "token"}`, `DELETE /api/peers/{id}`,
+`GET /api/peers/{id}/overview`, `POST /api/peers/{id}/build/{project_id}`
+(same body and `?deploy=` as `/build/{id}`), `POST /api/peers/{id}/cancel/{build_id}`.
 
 ## Simulators and emulators
 
@@ -942,6 +984,7 @@ app/hostdisk.py      storage breakdown, who-needs-what, cleanup, capacity
 app/virtual.py       iOS Simulators / Android Emulators: create, boot (capped), shut down, idle reaper
 app/hostos/          what differs per host OS: process control (procs.py), Unity editor layout (unity.py), host_info
 app/winservice.py    Windows supervisor: keeps the server running, restarts it on request
+app/peers.py         other build machines: LAN discovery, pairing, requests to them
 tests/               python3 -m unittest discover -s tests
 dev/windows/*.ps1    Windows: setup, start, install-service / uninstall-service, service, upgrade
 .github/workflows/windows.yml   tests + supervisor smoke test on a Windows runner

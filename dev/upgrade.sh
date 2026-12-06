@@ -68,7 +68,8 @@ else
   ZIP="${ZIP:-$HOME/Downloads/unity-build-server.zip}"
   [[ -f "$ZIP" ]] || { echo "No zip at $ZIP. Set ZIP=/path/to/zip and retry."; exit 1; }
   echo "applying $ZIP (config/ and .venv preserved)..."
-  # Unzip into a temp dir, then rsync everything EXCEPT config + venv over the top.
+  # Unzip into a temp dir, then rsync everything EXCEPT the server's own files
+  # (config, registries, paired machines, keys) and the venv over the top.
   TMP="$(mktemp -d)"
   unzip -q "$ZIP" -d "$TMP"
   SRC="$TMP/unity-build-server"
@@ -76,6 +77,13 @@ else
   rsync -a --delete \
     --exclude 'config/config.json' \
     --exclude 'config/projects.json' \
+    --exclude 'config/devices.json' \
+    --exclude 'config/groups.json' \
+    --exclude 'config/launch_profiles.json' \
+    --exclude 'config/launch_plans.json' \
+    --exclude 'config/peers.json' \
+    --exclude 'config/hostdisk_*.json' \
+    --exclude 'config/.backups/' \
     --exclude 'config/keys/' \
     --exclude '.venv/' \
     --exclude 'logs/' \

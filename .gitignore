@@ -12,6 +12,8 @@ config/devices.json
 config/launch_profiles.json
 config/launch_plans.json
 config/groups.json
+# Paired build machines and their access tokens.
+config/peers.json
 # Any stray env files
 .env
 *.env

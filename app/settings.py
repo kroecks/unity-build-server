@@ -34,6 +34,14 @@ SCHEMA = [
      "live": True, "generate": True,
      "help": "The Secret in each Gitea repo's webhook (Settings → Webhooks). Empty = webhooks aren't verified."},
 
+    # ---- other build machines ---------------------------------------------
+    {"key": "node_name", "group": "Other build machines", "label": "This machine's name", "type": "text",
+     "live": True, "placeholder": "the computer's name",
+     "help": "What the other build machines call this one."},
+    {"key": "peer_discovery", "group": "Other build machines", "label": "Find other build machines on the network",
+     "type": "bool", "default": True, "live": False,
+     "help": "Bonjour / mDNS. Off: add machines by address. Pairing works either way."},
+
     # ---- unity --------------------------------------------------------------
     {"key": "unity_service_account_id", "group": "Unity", "label": "Unity service account ID", "type": "text",
      "live": True, "help": "Signs the Unity CLI in for unattended builds (Unity Cloud → Service accounts). "
