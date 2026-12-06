@@ -71,6 +71,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .progfill { height:100%; width:0%; background:#3b82f6; border-radius:6px;
               transition:width .9s linear; }
   .progfill.over { background:#f59e0b; }   /* past the ETA */
+  .progfill.idle { opacity:.35; }          /* no average yet: elapsed only */
   #state { font-weight:600; margin:10px 0; }
   .queued{color:#f59e0b} .running{color:#3b82f6} .success{color:#22c55e} .failed{color:#ef4444}
   .browse-item { display:flex; justify-content:space-between; align-items:center;
@@ -4177,6 +4178,7 @@ function historyRow(b, active) {
     <div class="meta">${esc(b.created_iso||"")} · ${esc(b.state)}${
       b.elapsed!=null ? " · " + fmtDur(b.elapsed) : ""}${
       b.returncode!=null && b.state!=='success' ? " (rc="+b.returncode+")" : ""}</div>
+    ${active && b.state==='running' ? rowProgHtml(b) : ""}
     ${(b.state==='running' || b.state==='queued') ? `
     <div class="logbar" data-noclick="1">
       <span></span>
@@ -4218,6 +4220,40 @@ function historyRow(b, active) {
   };
   return el;
 }
+// ---- at-a-glance progress bar on the running build's row ----------------- //
+// Same elapsed/avg math as the build card's bar, but compact. The row is rebuilt
+// every status poll, so the bar is rendered at its current width (no jump back
+// to 0) and one shared 1 s ticker keeps every row bar moving between polls.
+function rowProgState(startMs, avg) {
+  const elapsed = (Date.now() - startMs) / 1000;
+  if (!avg) return { pct: 100, over: false, idle: true,
+                     text: `${fmtDur(elapsed)} elapsed · no average yet` };
+  const pct = Math.min(100, (elapsed / avg) * 100);
+  return { pct, over: elapsed > avg, idle: false,
+           text: elapsed > avg ? `${fmtDur(elapsed)} — over the ~${fmtDur(avg)} average`
+                               : `${fmtDur(elapsed)} of ~${fmtDur(avg)} (${Math.round(pct)}%)` };
+}
+function rowProgHtml(b) {
+  const avg = (b.avg_duration && b.avg_duration > 0) ? b.avg_duration : 0;
+  const startMs = Date.now() - (b.elapsed || 0) * 1000;
+  const s = rowProgState(startMs, avg);
+  return `
+    <div class="rowprog" data-rowprog="1" data-start="${startMs}" data-avg="${avg}" style="margin-top:6px">
+      <div class="progbar" style="height:6px"><div class="progfill${s.over ? " over" : ""}${s.idle ? " idle" : ""}"
+        style="width:${s.pct}%"></div></div>
+      <div class="meta" style="margin-top:3px">${esc(s.text)}</div>
+    </div>`;
+}
+function tickRowProgress() {
+  for (const el of document.querySelectorAll("[data-rowprog]")) {
+    const s = rowProgState(+el.dataset.start, +el.dataset.avg);
+    const fill = el.querySelector(".progfill");
+    fill.style.width = s.pct + "%";
+    fill.classList.toggle("over", s.over);
+    el.querySelector(".meta").textContent = s.text;
+  }
+}
+setInterval(tickRowProgress, 1000);
 function reattach(b) {
   $("buildCard").style.display="block";
   $("buildTitle").textContent = "Building: " + b.project_name;
