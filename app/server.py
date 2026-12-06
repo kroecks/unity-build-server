@@ -896,6 +896,8 @@ async def run_build(build: Build, project: Project) -> None:
         "UBS_KEYSTORE_PASS": store_pass,
         "UBS_KEY_ALIAS_PASS": key_pass,
         "UBS_ADB": _adb_path() if platform == "android" else "",
+        # build.sh runs scripts/build.py (the Python half of the pipeline) with this.
+        "UBS_PYTHON": sys.executable,
         "UBS_DEVELOPMENT_TEAM": project.development_team,
         "UBS_BUNDLE_ID": project.bundle_id,
         # Every online target (space-separated adb serials / iOS UDIDs); the

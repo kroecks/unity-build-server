@@ -788,6 +788,7 @@ class LaunchRuns:
             "UBS_PLATFORM": e["platform"],
             "UBS_BUILD_TARGET": "Android" if android else "iOS",
             "UBS_ADB": self.ctx.adb() if android else "",
+            "UBS_PYTHON": sys.executable,      # for scripts/build.py
             "UBS_BUNDLE_ID": e.get("bundle_id") or "",
             "UBS_DEVICES": transport,
             "UBS_DEVICE_UDID": transport,

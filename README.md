@@ -765,7 +765,31 @@ implementation: on a Mac each one does exactly what the code it replaced did.
   exception), and iOS needs Xcode, so a Mac builds ios / android / macos and a
   Windows PC android / windows.
 
-`scripts/build.sh` and the iOS / Xcode features are still macOS-only.
+### The build pipeline in Python (in progress)
+
+`scripts/build.sh` is moving to Python one piece at a time, so the pipeline
+can run on Windows without bash. The new code is `scripts/build.py` plus the
+`scripts/ubsbuild/` package: standard library only, Python 3.9+, run with the
+server's own interpreter (`UBS_PYTHON`, which the server sets for build.sh)
+and travelling with build.sh in each build's scripts snapshot.
+
+Ported so far: **Android / Quest deploy** (`ubsbuild/android.py`). That covers
+device readiness, install with its failure triage (downgrade → `-d`,
+signature / versionCode conflicts → opt-in uninstall, storage, ABI, transient
+retries), wake, waiting for an unlock (same banner markers), keep-awake and
+launching with arguments. build.sh calls it for all three Android deploys:
+
+    build.py android deploy <launch-only|install-only|after-build> [artifact]
+    build.py android install <apk> <serial>   |  launch <serial>  |  ready <serial>
+
+Its output and adb calls were checked against the old bash in 37 scenarios
+run side by side; `tests/test_build_py_android.py` pins them against a fake
+adb (`tests/fake_adb.py`). One intended difference: the keep-awake timer now
+runs in its own session, so cancelling a build no longer kills it before it
+ends the hold.
+
+Still in bash (macOS only): git sync / merge, Unity install and batchmode
+build, pre-build steps, the release guard, and everything iOS / Xcode.
 
 ## Files
 
@@ -783,6 +807,7 @@ app/hostos/          what differs per host OS: process control (procs.py), Unity
 tests/               python3 -m unittest discover -s tests
 dev/setup-android-emulator.sh   one-time Android emulator SDK + first AVD (on the USB drive)
 scripts/build.sh     the build pipeline (all inputs via env from the server)
+scripts/build.py     its Python half (scripts/ubsbuild/: Android deploy so far)
 config/config.example.json
 config/com.local.unitybuild.plist
 ```

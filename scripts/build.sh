@@ -25,6 +25,7 @@
 #   UBS_ANDROID_AAB      "1" = .aab (Play), else .apk (adb / Quest)
 #   UBS_KEYSTORE_PATH / UBS_KEYSTORE_ALIAS / UBS_KEYSTORE_PASS / UBS_KEY_ALIAS_PASS
 #                        release signing; blank path = Unity debug keystore
+#   UBS_PYTHON           interpreter for build.py (the server's own; default python3)
 #   UBS_ADB              adb binary (server resolves it); UBS_DEVICE_UDID is the
 #                        adb serial on Android (host:port = ADB-over-WiFi)
 #   UBS_LAUNCH_PLAN      TSV file, "<adb serial / iOS UDID>\t<keep-awake min>\t<args>"
@@ -155,139 +156,12 @@ install_summary() {
   [[ ${#INSTALL_FAILED[@]} -eq 0 ]]
 }
 
-# --- Android / Quest helpers (adb) ------------------------------------------ #
-ADB="${UBS_ADB:-}"
-resolve_adb() {
-  [[ -n "$ADB" && -x "$ADB" ]] && return 0
-  ADB="$(command -v adb 2>/dev/null || true)"
-  [[ -n "$ADB" ]] && return 0
-  # Fall back to the SDK bundled with a Hub editor's Android module.
-  ADB="$(ls -1d "$HOME"/Applications/Unity/Hub/Editor/*/PlaybackEngines/AndroidPlayer/SDK/platform-tools/adb \
-                 /Applications/Unity/Hub/Editor/*/PlaybackEngines/AndroidPlayer/SDK/platform-tools/adb \
-                 2>/dev/null | sort -r | head -n1 || true)"
-  [[ -n "$ADB" ]]
-}
-
-# 0 if the adb serial is connected and authorized. Connects first for host:port.
-android_device_ready() {
-  local serial="$1" state
-  resolve_adb || { log "adb not found (brew install android-platform-tools, or set adb_path)."; return 1; }
-  if [[ "$serial" == *:* ]]; then
-    log "ADB-over-WiFi: adb connect $serial"
-    "$ADB" connect "$serial" 2>&1 | sed 's/^/    /' || true
-  fi
-  "$ADB" devices -l 2>&1 | sed 's/^/    /' || true
-  state="$("$ADB" -s "$serial" get-state 2>&1 || true)"
-  case "$state" in
-    device) return 0 ;;
-    *unauthorized*)
-      log "Device $serial is UNAUTHORIZED."
-      echo "  Put on the headset / unlock the phone and accept 'Allow USB debugging'" >&2
-      echo "  (tick 'Always allow from this computer')." >&2 ;;
-    *)
-      log "Device $serial not reachable (state: ${state:-none})."
-      echo "  USB: cable in, Developer Mode on (Quest: via the Meta Horizon app)." >&2
-      echo "  WiFi: headset awake and on the same network; pair it once from the UI's" >&2
-      echo "  Devices → + WiFi device (Wireless debugging), or 'adb tcpip 5555' over USB." >&2 ;;
-  esac
-  return 1
-}
-
-# Opt-in (project setting "Uninstall & reinstall", UBS_UNINSTALL_ON_CONFLICT=1):
-# remove the installed app so a conflicting build can go on. WIPES its data.
-# Uses the caller's `uninstalled` flag so it happens at most once per install.
-uninstall_for_reinstall() {
-  local serial="$1" why="$2" out
-  [[ "${UBS_UNINSTALL_ON_CONFLICT:-0}" == "1" ]] || return 1
-  [[ "${uninstalled:-0}" == "0" ]] || return 1
-  [[ -n "${UBS_BUNDLE_ID:-}" ]] || { log "Can't uninstall: no package name set on the project."; return 1; }
-  log "Installed ${UBS_BUNDLE_ID} on $serial $why — uninstalling (app data is wiped) and reinstalling"
-  out="$("$ADB" -s "$serial" uninstall "$UBS_BUNDLE_ID" 2>&1)" || true
-  printf '%s\n' "$out" | sed 's/^/    /'
-  printf '%s' "$out" | grep -q "Success" || { log "Uninstall failed — see above."; return 1; }
-  return 0
-}
-
-# Install an APK via adb, classifying failures so only transient ones retry.
-install_apk_to_device() {
-  local apk="$1" serial="$2" attempt out rc uninstalled=0 flags="-r"
-  if [[ "$apk" == *.aab ]]; then
-    log "INSTALL SKIPPED: $apk is an App Bundle (.aab) — adb can't install it."
-    echo "  Untick 'Build AAB' to get an installable .apk, or use bundletool." >&2
-    return 1
-  fi
-  android_device_ready "$serial" || return 1
-  log "Installing $apk to $serial"
-  # Only transient failures count against the 3 tries; the downgrade (-d) and
-  # uninstall fallbacks each happen at most once, so the loop stays bounded.
-  attempt=0
-  while (( attempt < 3 )); do
-    set +e
-    out="$("$ADB" -s "$serial" install $flags "$apk" 2>&1)"; rc=$?
-    set -e
-    printf '%s\n' "$out"
-    # adb sometimes exits 0 while printing Failure — check the text too.
-    if [[ $rc -eq 0 ]] && ! printf '%s' "$out" | grep -q "Failure"; then
-      return 0
-    fi
-    if printf '%s' "$out" | grep -qE "INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match"; then
-      if uninstall_for_reinstall "$serial" "signed with a different key"; then
-        uninstalled=1; continue
-      fi
-      log "INSTALL FAILED: the installed app is signed with a DIFFERENT key."
-      echo "  (e.g. a debug-keystore build over a release-signed one, or vice versa.)" >&2
-      echo "  Uninstall it first — this WIPES the app's data on the device:" >&2
-      echo "    $ADB -s $serial uninstall ${UBS_BUNDLE_ID:-<package>}" >&2
-      echo "  then tap Install on this build — or tick 'Uninstall & reinstall' in the" >&2
-      echo "  project settings to have it done automatically (off by default to protect saves)." >&2
-      return 1
-    fi
-    if printf '%s' "$out" | grep -qE "INSTALL_FAILED_VERSION_DOWNGRADE"; then
-      # Non-destructive first: -d allows a downgrade for debuggable (dev) builds
-      # and keeps the app's data. Release builds refuse it, so fall through.
-      if [[ "$flags" != *-d* ]]; then
-        log "Device has a newer versionCode — retrying as a downgrade (adb install -d, keeps data)"
-        flags="-r -d"; continue
-      fi
-      if uninstall_for_reinstall "$serial" "has a HIGHER versionCode"; then
-        uninstalled=1; continue
-      fi
-      log "INSTALL FAILED: device has a HIGHER versionCode than this build."
-      echo "  Uninstall the app on the device, or tick 'Uninstall & reinstall' in the" >&2
-      echo "  project settings (wipes app data). New builds bump past the device's" >&2
-      echo "  versionCode automatically when 'Bump the build number' is ticked." >&2
-      return 1
-    fi
-    if printf '%s' "$out" | grep -qE "INSTALL_FAILED_INSUFFICIENT_STORAGE|not enough space"; then
-      log "INSTALL FAILED: the DEVICE is out of storage. Free space, then tap Install."
-      return 1
-    fi
-    if printf '%s' "$out" | grep -qE "INSTALL_FAILED_NO_MATCHING_ABIS|INSTALL_PARSE_FAILED|INSTALL_FAILED_OLDER_SDK"; then
-      log "INSTALL FAILED: APK incompatible with this device (ABI / minSdk / bad package)."
-      echo "  Quest needs ARM64 + IL2CPP. Fix Player Settings and rebuild." >&2
-      return 1
-    fi
-    attempt=$((attempt + 1))
-    (( attempt < 3 )) || break
-    log "Install attempt $attempt failed (transient?). Retrying in 5s…"
-    sleep 5
-    android_device_ready "$serial" >/dev/null 2>&1 || true
-  done
-  log "INSTALL FAILED after 3 tries."
-  return 1
-}
-
-# Wake the screen and dismiss a swipe-only lock screen before launching: a
-# Unity app started behind the keyguard stays paused (black screen, no
-# progress) until someone swipes. A PIN / pattern lock can't be dismissed over
-# adb — use swipe or None on build-farm devices. Never fails the build.
-wake_android() {
-  local serial="$1"
-  "$ADB" -s "$serial" shell 'input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard' >/dev/null 2>&1 || true
-}
-
-# Is this serial in a space-separated list?
-_in_list() { [[ " ${2:-} " == *" $1 "* ]]; }
+# --- Android / Quest (adb) -------------------------------------------------- #
+# Ported to Python: scripts/build.py + scripts/ubsbuild/android.py (install with
+# failure triage, wake, unlock wait, keep-awake, launch args, the device loops).
+# UBS_PYTHON is the server's own interpreter; -I keeps the venv / cwd out of it.
+UBS_PY="${UBS_PYTHON:-python3}"
+ubs_py() { "$UBS_PY" -I "$HERE/build.py" "$@"; }
 
 # --- Waiting for someone to unlock a device -------------------------------- #
 # A deploy that needs the device unlocked waits up to UBS_UNLOCK_WAIT_SECS
@@ -337,20 +211,8 @@ PY
   rm -f "$tmp"
 }
 
-# Android: is the keyguard (lock screen) showing? Run after wake_android, which
-# already dismissed a swipe-only lock, so "locked" here means PIN / pattern.
-android_lock_state() {
-  local out
-  out="$("$ADB" -s "$1" shell "dumpsys window policy 2>/dev/null | grep -m1 -oE 'isKeyguardShowing=(true|false)|mShowingLockscreen=(true|false)'; dumpsys activity activities 2>/dev/null | grep -m1 -oE 'mKeyguardShowing=(true|false)'" 2>/dev/null || true)"
-  case "$out" in
-    *=true*)  echo locked ;;
-    *=false*) echo unlocked ;;
-    *)        echo unknown ;;
-  esac
-}
-
 # Wait (up to UNLOCK_WAIT_SECS) for a device to be unlocked.
-#   wait_for_unlock <ios|android> <udid/serial> <what, e.g. "install">
+#   wait_for_unlock ios <udid> <what, e.g. "install">   (Android: ubsbuild/android.py)
 # 0 = unlocked (or the state can't be read: don't hold the deploy up),
 # 1 = still locked when time ran out.
 wait_for_unlock() {
@@ -377,57 +239,6 @@ wait_for_unlock() {
   wait_end "$key"
   log "LOCKED OUT: $dev stayed locked for ${UNLOCK_WAIT_SECS}s"
   return 1
-}
-
-# Launch setting "keep awake N min" (from the launch plan; 0 = off):
-#   Quest   act as if it's on someone's head for N minutes, so the display
-#           stays on and the app isn't paused while the headset sits on the
-#           desk (e.g. to finish a first-launch download). Same broadcast
-#           MQDH's "disable proximity sensor" toggle sends.
-#   other   Android's "Stay awake while charging" for N minutes (holds only
-#           while the device has power — USB counts).
-# A detached timer undoes it afterwards; it holds none of build.sh's output, so
-# the build finishes right away. A newer deploy to the same device takes over
-# the timer (per-serial token file), so an older timer never cuts a newer one
-# short. Devices held awake from the UI's device panel (UBS_HELD_AWAKE) are
-# left alone: the server owns their hold and its end time. Never fails the build.
-keep_awake_android() {
-  local serial="$1" mins="${2:-0}" secs state_dir token_file token on off what
-  [[ "$mins" =~ ^[0-9]+$ ]] && (( mins >= 1 )) || return 0
-  if _in_list "$serial" "${UBS_HELD_AWAKE:-}"; then
-    echo "  Keep-awake: $serial is held awake from the device panel — leaving its hold as is." >&2
-    return 0
-  fi
-  secs=$(( mins * 60 ))
-  if _in_list "$serial" "${UBS_QUEST_SERIALS:-}"; then
-    on="am broadcast -a com.oculus.vrpowermanager.prox_close"
-    off="am broadcast -a com.oculus.vrpowermanager.automation_disable"
-    what="will act as worn"
-  else
-    on="svc power stayon true"; off="svc power stayon false"
-    what="will stay awake while charging"
-  fi
-  if ! "$ADB" -s "$serial" shell "$on" >/dev/null 2>&1; then
-    log "  (keep-awake: couldn't reach $serial — adb dropped?)"
-    return 0
-  fi
-  state_dir="${TMPDIR:-/tmp}/ubs-keep-awake"
-  mkdir -p "$state_dir" 2>/dev/null || true
-  token_file="$state_dir/${serial//[^A-Za-z0-9._-]/_}"
-  token="${UBS_BUILD_ID:-build}-$$-$RANDOM"
-  printf '%s' "$token" > "$token_file" 2>/dev/null || true
-  (
-    trap '' HUP
-    sleep "$secs"
-    # Only revert if no newer deploy to this device has taken over.
-    if [[ "$(cat "$token_file" 2>/dev/null)" == "$token" ]]; then
-      "$ADB" -s "$serial" shell "$off" >/dev/null 2>&1 || true
-      rm -f "$token_file"
-    fi
-  ) </dev/null >/dev/null 2>&1 &
-  disown $! 2>/dev/null || true
-  log "  Keep-awake: $serial $what for ${mins} min."
-  echo "    End it early: $ADB -s $serial shell $off" >&2
 }
 
 # This serial's launch settings from the plan -> PLAN_AWAKE (minutes, 0 = off)
@@ -494,54 +305,6 @@ sys.stdout.write("".join(p + "\0" for p in parts))' "$PLAN_ARGS")
     log "  (launch on $udid failed — start the app from the device)"
     return 0
   done
-}
-
-# Launch with the given args as Unity's command line: `am start -e unity "<args>"`
-# (Unity reads the "unity" intent extra as player command-line arguments). Needs
-# the launcher activity's name, so ask the package manager for it.
-launch_android_app_with_args() {
-  local serial="$1" args="$2" comp q out
-  comp="$("$ADB" -s "$serial" shell cmd package resolve-activity --brief \
-            -c android.intent.category.LAUNCHER "$UBS_BUNDLE_ID" 2>/dev/null \
-          | tr -d '\r' | grep '/' | tail -n 1 || true)"
-  if [[ -z "$comp" ]]; then
-    comp="$UBS_BUNDLE_ID/com.unity3d.player.UnityPlayerActivity"
-    log "  (couldn't resolve the launcher activity; trying $comp)"
-  fi
-  # adb shell joins its arguments into ONE command line for the device's sh, so
-  # single-quote the args for it (and escape any single quotes inside).
-  q="$(printf '%s' "$args" | sed "s/'/'\\\\''/g")"
-  log "  Launching $comp with args: $args"
-  # -S: force-stop first, so the args always reach a fresh start.
-  out="$("$ADB" -s "$serial" shell am start -S -n "$comp" -e unity "'$q'" 2>&1 || true)"
-  if printf '%s' "$out" | grep -qiE "^Error|Exception"; then
-    printf '%s\n' "$out" | sed 's/^/    /' >&2
-    log "  (launch failed — start it from the device; on Quest: Library → Unknown Sources)"
-  fi
-}
-
-launch_android_app() {
-  local serial="$1"
-  read_launch_plan "$serial"
-  wake_android "$serial"
-  # A PIN / pattern lock can't be dismissed over adb: give someone time to
-  # unlock it. Launching anyway after a lockout is fine (the app just waits
-  # behind the lock screen). Quest's keyguard state means nothing off-head.
-  if ! _in_list "$serial" "${UBS_QUEST_SERIALS:-}"; then
-    wait_for_unlock android "$serial" "launch"       || echo "  Launching anyway — the app stays paused behind the lock screen until it's unlocked." >&2
-  fi
-  keep_awake_android "$serial" "$PLAN_AWAKE"
-  [[ -n "${UBS_BUNDLE_ID:-}" ]] || { log "No package name set — not launching."; return 0; }
-  if [[ -n "$PLAN_ARGS" ]]; then
-    launch_android_app_with_args "$serial" "$PLAN_ARGS"
-    return 0
-  fi
-  # Force-stop first so this is always a fresh start, never a resume of a
-  # session already running (same as `am start -S` in the args path).
-  "$ADB" -s "$serial" shell am force-stop "$UBS_BUNDLE_ID" >/dev/null 2>&1 || true
-  "$ADB" -s "$serial" shell monkey -p "$UBS_BUNDLE_ID" \
-    -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 \
-    || log "  (launch failed — start it from the device; on Quest: Library → Unknown Sources)"
 }
 
 # What the device itself reports about being ready for development, plus the
@@ -692,17 +455,7 @@ if [[ "${UBS_INSTALL_ONLY:-0}" == "1" ]]; then
   if [[ "$SKIP_INSTALL" == "1" ]]; then
     log "Launch-only: starting the installed app on ${#DEVICES[@]} device(s)"
     if [[ "$PLATFORM" == "android" ]]; then
-      for serial in "${DEVICES[@]}"; do
-        android_device_ready "$serial" || { INSTALL_FAILED+=("$serial"); continue; }
-        if [[ "$SKIP_LAUNCH" != "1" ]]; then
-          # Fresh start even when the app is already open (monkey would only
-          # bring it to the front, keeping the old process and its args).
-          [[ -n "${UBS_BUNDLE_ID:-}" ]] && "$ADB" -s "$serial" shell am force-stop "$UBS_BUNDLE_ID" >/dev/null 2>&1 || true
-          launch_android_app "$serial"
-        fi
-        INSTALLED+=("$serial")
-      done
-      install_summary && { log "DONE"; exit 0; }
+      ubs_py android deploy launch-only && { log "DONE"; exit 0; }
       exit 1
     fi
     # iOS launch-only: nothing to do here; the server launches the app.
@@ -711,15 +464,7 @@ if [[ "${UBS_INSTALL_ONLY:-0}" == "1" ]]; then
   log "Install-only: pushing existing artifact to ${#DEVICES[@]} device(s)"
   [[ -n "$ART" && -e "$ART" ]] || { log "ERROR: artifact not found: $ART"; exit 1; }
   if [[ "$PLATFORM" == "android" ]]; then
-    for serial in "${DEVICES[@]}"; do
-      if install_apk_to_device "$ART" "$serial"; then
-        INSTALLED+=("$serial")
-        if [[ "$SKIP_LAUNCH" != "1" ]]; then log "Installed on $serial. Launching…"; launch_android_app "$serial"; fi
-      else
-        INSTALL_FAILED+=("$serial")
-      fi
-    done
-    install_summary && { log "DONE"; exit 0; }
+    ubs_py android deploy install-only "$ART" && { log "DONE"; exit 0; }
     exit 1
   fi
   # If the artifact is an .xcarchive or .ipa we need the .app inside; devicectl
@@ -1230,23 +975,10 @@ if [[ "$PLATFORM" == "android" ]]; then
     log "ERROR: Unity reported success but no .apk/.aab is in $ANDROID_OUT_DIR"; exit 1; }
   log "Artifact: $PLAYER_OUT ($(du -h "$PLAYER_OUT" | cut -f1))"
   if [[ "$DEPLOY" == "1" ]]; then
-    if [[ ${#DEVICES[@]} -eq 0 ]]; then
-      log "Deploy requested but no target device is online (see deploy targets at the top)."
-      resolve_adb && { echo "  Connected devices right now:" >&2; "$ADB" devices -l 2>&1 | sed 's/^/    /' >&2; } || true
-    else
-      for serial in "${DEVICES[@]}"; do
-        if install_apk_to_device "$PLAYER_OUT" "$serial"; then
-          INSTALLED+=("$serial")
-          if [[ "${UBS_SKIP_LAUNCH:-0}" == "1" ]]; then log "Installed on $serial (the server launches it and saves its log)."
-          else log "Installed on $serial. Launching…"; launch_android_app "$serial"; fi
-        else
-          INSTALL_FAILED+=("$serial")
-        fi
-      done
-      # Same as iOS: the build is good even if an install didn't land; Install
-      # can push it later.
-      install_summary || { log "DONE (build succeeded, some installs pending — see above)"; exit 0; }
-    fi
+    # Same as iOS: the build is good even if an install didn't land; Install
+    # can push it later. (No device online: lists what adb sees, returns 0.)
+    ubs_py android deploy after-build "$PLAYER_OUT" \
+      || { log "DONE (build succeeded, some installs pending — see above)"; exit 0; }
   fi
   log "DONE"; exit 0
 fi
