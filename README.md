@@ -743,6 +743,30 @@ All of these are on the ⚙ Settings tab (the full list, with defaults, is
 - **Unity CLI is experimental/beta** — if `unity editors -i --json` output
   shifts, adjust the small python parsers in build.sh.
 
+## Host OS layer
+
+Everything that differs between the OSes the server runs on lives in
+`app/hostos/`, one class per OS, picked at startup. macOS is the reference
+implementation: on a Mac each one does exactly what the code it replaced did.
+
+- **Process control** (`procs.py`). Helpers (build runner, log tails, screen
+  recorders, emulators, git) start in their own process group with
+  `proc.group_kwargs()` and are stopped with `proc.signal_group(pid, Sig.…)`.
+  Signals are named for what they ask: `INTERRUPT` (^C), `TERMINATE`, `KILL`.
+  POSIX uses process groups and `ps`. Windows uses psutil and stops the whole
+  process tree, since Windows can't send ^C to a console program in another
+  group: there, INTERRUPT and TERMINATE stop it like KILL.
+- **Unity editor layout** (`unity.py`). Where Unity Hub puts editors (on Windows
+  including Hub's secondary install path), the editor executable, its
+  PlaybackEngines, the Android module's bundled adb / OpenJDK, Unity Hub itself.
+- **`tool_path()`**: where to look for adb / scrcpy (Homebrew first on a Mac).
+- **`host_info()`** (`GET /api/host/info`): the OS and the platforms this
+  machine can build. IL2CPP players build only on their own OS (Linux is the
+  exception), and iOS needs Xcode, so a Mac builds ios / android / macos and a
+  Windows PC android / windows.
+
+`scripts/build.sh` and the iOS / Xcode features are still macOS-only.
+
 ## Files
 
 ```
@@ -755,6 +779,8 @@ app/hoststats.py     CPU / memory / disk sampler for the load bar
 app/launchruns.py    launch plans + runs (Launch tab): deploy, launch, log tails, auto-stop
 app/hostdisk.py      storage breakdown, who-needs-what, cleanup, capacity
 app/virtual.py       iOS Simulators / Android Emulators: create, boot (capped), shut down, idle reaper
+app/hostos/          what differs per host OS: process control (procs.py), Unity editor layout (unity.py), host_info
+tests/               python3 -m unittest discover -s tests
 dev/setup-android-emulator.sh   one-time Android emulator SDK + first AVD (on the USB drive)
 scripts/build.sh     the build pipeline (all inputs via env from the server)
 config/config.example.json

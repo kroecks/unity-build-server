@@ -56,7 +56,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -69,6 +68,7 @@ from typing import Callable, Optional
 
 from . import devices as devmod
 from . import logtimeline
+from .hostos import proc as hproc, Sig
 from .devices import VIRTUAL_KINDS
 
 TIMEOUT_MAX_MIN = 12 * 60
@@ -363,29 +363,19 @@ def _iso(t: Optional[float]) -> str:
 def _pid_alive(pid: int, needle: str = "") -> bool:
     """Is pid running (and, if needle is given, is it still the process we
     started — checked against its command line, for pid reuse after a reboot)?"""
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError):
+    if not hproc.pid_alive(pid):
         return False
     if not needle:
         return True
-    try:
-        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5).stdout
-    except Exception:
+    out = hproc.cmdline(pid)
+    if out is None:
         return True
     return needle in out
 
 
-def _killpg(pid: int, sig=signal.SIGTERM) -> None:
-    if not pid or pid <= 0:
-        return
-    try:
-        os.killpg(pid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+def _killpg(pid: int, sig: Sig = Sig.TERMINATE) -> None:
+    """Signal the process group a helper (started with group_kwargs) leads."""
+    hproc.signal_group(pid, sig)
 
 
 def _append(path: Path, text: str) -> None:
@@ -881,7 +871,7 @@ class LaunchRuns:
                              "--", "/bin/bash", self._script(run)],
                             stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
                             env=self._env(run, e, transport, plan_file),
-                            start_new_session=True, close_fds=True)
+                            close_fds=True, **hproc.group_kwargs())
                 except Exception as ex:
                     _append(dlog, f"\n=== could not start the deploy: {ex!r} ===\n")
                     self._end_entry(run, e, "failed", f"could not start deploy: {ex!r}"[:200])
@@ -1001,7 +991,7 @@ class LaunchRuns:
             try:
                 with open(dev_log, "ab") as lf:
                     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                                         start_new_session=True, close_fds=True)
+                                         close_fds=True, **hproc.group_kwargs())
             except Exception as ex:
                 self._end_entry(run, e, "failed", f"launch failed: {ex!r}"[:200])
                 return False
@@ -1113,7 +1103,7 @@ class LaunchRuns:
         try:
             with open(dev_log, "ab") as lf:
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                                     start_new_session=True, close_fds=True)
+                                     close_fds=True, **hproc.group_kwargs())
         except Exception as ex:
             return "failed", f"launch failed: {ex!r}"[:200]
 
@@ -1155,7 +1145,7 @@ class LaunchRuns:
         try:
             with open(dev_log, "ab") as lf:
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                                     start_new_session=True, close_fds=True)
+                                     close_fds=True, **hproc.group_kwargs())
         except Exception as ex:
             _append(dev_log, f"(could not start logcat: {ex!r})\n")
             return
@@ -1178,13 +1168,13 @@ class LaunchRuns:
             await asyncio.sleep(grace)          # let the last lines (a crash) land
         if self._tail_alive(run, e):
             # devicectl --console forwards SIGINT to the app session like ^C.
-            _killpg(pid, signal.SIGINT if e["platform"] == "ios" else signal.SIGTERM)
+            _killpg(pid, Sig.INTERRUPT if e["platform"] == "ios" else Sig.TERMINATE)
             for _ in range(20):
                 if not self._tail_alive(run, e):
                     break
                 await asyncio.sleep(0.25)
             if self._tail_alive(run, e):
-                _killpg(pid, signal.SIGKILL)
+                _killpg(pid, Sig.KILL)
         p = self._procs.pop(key, None)
         if p is not None:
             try:
@@ -1330,7 +1320,7 @@ class LaunchRuns:
         try:
             with open(rlog, "ab") as lf:
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, env=env,
-                                     start_new_session=True, close_fds=True)
+                                     close_fds=True, **hproc.group_kwargs())
         except Exception as ex:
             _append(rlog, f"(could not start the recorder: {ex!r})\n")
             e["rec_skipped"] = f"recorder didn't start: {ex!r}"[:200]
@@ -1401,12 +1391,9 @@ class LaunchRuns:
         stop_at = _now()
         clean = True
         if self._rec_alive(run, e):
-            try:
-                os.kill(pid, signal.SIGINT)
-            except OSError:
-                pass
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                t_end = _now() + (REC_STOP_WAIT_S if sig == signal.SIGTERM else 3)
+            hproc.signal(pid, Sig.INTERRUPT)
+            for sig in (Sig.TERMINATE, Sig.KILL):
+                t_end = _now() + (REC_STOP_WAIT_S if sig == Sig.TERMINATE else 3)
                 while self._rec_alive(run, e) and _now() < t_end:
                     await asyncio.sleep(0.25)
                 if not self._rec_alive(run, e):

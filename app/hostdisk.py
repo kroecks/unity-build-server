@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from .hostos import unity_layout as _LAYOUT
+
 HOME = Path.home()
 GB = 1_000_000_000
 
@@ -235,7 +237,7 @@ def _act(kind: str, label: str, risk: str, note: str, **private) -> dict:
 
 
 def _unity_editors() -> dict:
-    """version -> editor dir (the folder that holds Unity.app)."""
+    """version -> editor dir (<Hub root>/<version>; holds Unity.app on a Mac)."""
     found = {}
     cli = shutil.which("unity")
     if cli:
@@ -247,14 +249,13 @@ def _unity_editors() -> dict:
             for e in items:
                 loc = e.get("location") or e.get("path") or ""
                 if e.get("version") and loc:
-                    d = Path(loc)
-                    found[e["version"]] = d.parent if d.name.endswith(".app") else d
+                    found[e["version"]] = _LAYOUT.editor_dir_from_location(loc)
         except Exception:
             pass
-    for root in (Path("/Applications/Unity/Hub/Editor"), HOME / "Applications/Unity/Hub/Editor"):
+    for root in _LAYOUT.roots():
         try:
             for d in root.iterdir():
-                if (d / "Unity.app").exists():
+                if _LAYOUT.is_editor_dir(d):
                     found.setdefault(d.name, d)
         except OSError:
             pass
@@ -279,8 +280,7 @@ def _discover_unity(projects: list, items: list) -> None:
             "(several GB download, adds 10–30 min to that build).",
             version=ver, path=str(edir))
         mods_json = _modules_json(edir)
-        for pe, removable in ((edir / "PlaybackEngines", True),
-                              (edir / "Unity.app/Contents/PlaybackEngines", False)):
+        for pe, removable in _LAYOUT.playback_engines(edir):
             try:
                 subs = sorted(x for x in pe.iterdir() if x.is_dir())
             except OSError:
@@ -320,8 +320,8 @@ def _discover_unity(projects: list, items: list) -> None:
                                used_by=[_ref(p) for p in users], status="missing",
                                detail="The next build of these projects installs it — "
                                       "budget ~5–12 GB on this disk."))
-    hub = Path("/Applications/Unity Hub.app")
-    if hub.exists():
+    hub = _LAYOUT.hub_app()
+    if hub and hub.exists():
         items.append(_item("app:unityhub", "toolchains", "app", "Unity Hub", hub,
                            status="required" if projects else "unused",
                            detail="Installs and manages the editors."))
@@ -989,8 +989,8 @@ def _unity_uninstall(version: str, edir: Path) -> str:
         if not edir.exists():
             return "uninstalled with the unity CLI"
     # CLI missing or it left the folder: remove it ourselves, but only a real
-    # Hub editor folder (…/Hub/Editor/<version>/Unity.app).
-    if edir.parent.name == "Editor" and (edir / "Unity.app").exists():
+    # Hub editor folder (…/Hub/Editor/<version>, holding the editor).
+    if edir.parent.name == "Editor" and _LAYOUT.is_editor_dir(edir):
         shutil.rmtree(edir)
         return "editor folder deleted (Unity Hub will notice on its next refresh)"
     raise CleanError("Couldn't uninstall: the unity CLI failed and the folder isn't a Hub editor folder")

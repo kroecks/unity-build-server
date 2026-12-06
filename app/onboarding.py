@@ -19,12 +19,12 @@ Both then run verify_project(), which:
 import asyncio
 import os
 import re
-import signal
 import subprocess
 import time
 from pathlib import Path
 from typing import Optional
 
+from .hostos import proc as hproc, Sig
 from .registry import Project, Registry
 
 # The C# build entry point lives in scripts/BuildScript.cs as the single source
@@ -129,17 +129,14 @@ async def _git(log, *args: str, cwd: Optional[Path] = None) -> int:
         "git", *args, cwd=str(cwd) if cwd else None,
         stdout=log, stderr=asyncio.subprocess.STDOUT,
         stdin=asyncio.subprocess.DEVNULL, env=_git_env(),
-        start_new_session=True)   # own process group, so cancel reaches its helpers
+        **hproc.group_kwargs())   # own process group, so cancel reaches its helpers
     try:
         return await proc.wait()
     except asyncio.CancelledError:
         # git fetch runs helpers (git-remote-https, ssh, index-pack); kill the
         # whole group, not just the top-level git, or they keep downloading.
         if proc.returncode is None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            hproc.signal_group(proc.pid, Sig.KILL)
             await proc.wait()
         raise
 

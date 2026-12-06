@@ -85,9 +85,13 @@ def main(argv: list[str]) -> int:
     # Never die with the terminal / server; a cancel signals the whole process
     # group, so the build gets SIGTERM directly and we just wait for it to exit
     # and record how it went.
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    # (SIGHUP / SIGPIPE don't exist on Windows; there the server stops a
+    # build by ending its process tree, see app/hostos/procs.py.)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, lambda *_: None)
 
     try:

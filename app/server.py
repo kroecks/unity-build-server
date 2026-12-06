@@ -61,7 +61,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -89,6 +88,8 @@ from . import hostdisk
 from . import virtual as virtmod
 from . import settings as settingsmod
 from . import configfiles
+from . import hostos
+from .hostos import proc as hproc, Sig
 from .ui import INDEX_HTML
 
 # --------------------------------------------------------------------------- #
@@ -183,13 +184,12 @@ def _keystore_passwords(keystore_path: str) -> tuple[str, str]:
 def _adb_path() -> str:
     if ADB_CFG and Path(ADB_CFG).exists():
         return ADB_CFG
-    w = shutil.which("adb", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
+    w = shutil.which("adb", path=hostos.tool_path())
     if w:
         return w
-    for root in (Path.home() / "Applications/Unity/Hub/Editor", Path("/Applications/Unity/Hub/Editor")):
-        hits = sorted(root.glob("*/PlaybackEngines/AndroidPlayer/SDK/platform-tools/adb"), reverse=True)
-        if hits:
-            return str(hits[0])
+    lay = hostos.unity_layout
+    for hit in lay.bundled_android("SDK", "platform-tools", lay.exe("adb"), user_first=True):
+        return str(hit)
     return "adb"   # let it fail with a clear "command not found"
 
 def _scrcpy_path() -> str:
@@ -198,7 +198,7 @@ def _scrcpy_path() -> str:
     if CFG.get("scrcpy_path"):
         p = str(Path(CFG["scrcpy_path"]).expanduser())
         return p if Path(p).exists() else ""
-    return shutil.which("scrcpy", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")) or ""
+    return shutil.which("scrcpy", path=hostos.tool_path()) or ""
 
 
 def _java_home() -> str:
@@ -206,11 +206,10 @@ def _java_home() -> str:
     Hub editor's Android module (no separate Java install needed)."""
     if CFG.get("java_home"):
         return str(Path(CFG["java_home"]).expanduser())
-    for root in (Path("/Applications/Unity/Hub/Editor"), Path.home() / "Applications/Unity/Hub/Editor"):
-        hits = sorted(root.glob("*/PlaybackEngines/AndroidPlayer/OpenJDK"), reverse=True)
-        for h in hits:
-            if (h / "bin" / "java").exists():
-                return str(h)
+    lay = hostos.unity_layout
+    for h in lay.bundled_android("OpenJDK"):
+        if (h / "bin" / lay.exe("java")).exists():
+            return str(h)
     return os.environ.get("JAVA_HOME", "")
 
 
@@ -509,20 +508,13 @@ def _read_exit(b: Build) -> Optional[dict]:
 def _runner_alive(pid: int, build_id: str, verify_cmdline: bool = False) -> bool:
     """Is `pid` still the runner for this build? verify_cmdline guards against
     pid reuse after a reboot or a long outage (checked once, on reattach)."""
-    if pid <= 0:
+    # Someone else's process (PermissionError) counts as gone: the pid was reused.
+    if not hproc.pid_alive(pid):
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return False          # someone else's process now
     if not verify_cmdline:
         return True
-    try:
-        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5).stdout
-    except Exception:
+    out = hproc.cmdline(pid)
+    if out is None:
         return True           # can't tell; assume it's ours rather than orphan it
     return "runner.py" in out and build_id in out
 
@@ -1007,7 +999,7 @@ async def run_build(build: Build, project: Project) -> None:
                  str(_phases_path(build)), str(_exit_path(build)),
                  "--", "/bin/bash", script],
                 stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, env=env,
-                start_new_session=True, close_fds=True)
+                close_fds=True, **hproc.group_kwargs())
         build.runner_pid = proc.pid
         save_active()
         rc = await supervise(build, proc)
@@ -3496,17 +3488,13 @@ async def cancel_build(build_id: str, x_build_token: str = Header(default="")):
         # The runner is a session leader: its pid is the process group that
         # holds build.sh, Unity and xcodebuild. Works for reattached builds too.
         if _runner_alive(pid, cur.id):
-            try:
-                os.killpg(pid, signal.SIGTERM)           # ask the whole group to stop
-                # Escalate to SIGKILL shortly if it's still alive.
+            if hproc.signal_group(pid, Sig.TERMINATE):   # ask the whole group to stop
+                # Escalate to KILL shortly if it's still alive.
                 async def _hard_kill(b, g):
                     await asyncio.sleep(8)
                     if _read_exit(b) is None and _runner_alive(g, b.id):
-                        try: os.killpg(g, signal.SIGKILL)
-                        except ProcessLookupError: pass
+                        hproc.signal_group(g, Sig.KILL)
                 asyncio.create_task(_hard_kill(cur, pid))
-            except ProcessLookupError:
-                pass
         return {"cancelling": True, "build_id": build_id}
     # Case 2: a queued build — just remove it.
     for b in list(QUEUE):
@@ -3988,6 +3976,14 @@ async def api_host():
     return snap
 
 
+@app.get("/api/host/info")
+async def api_host_info():
+    """What this build machine is: its OS, how it controls processes, and
+    which platforms it can build (app/hostos). The basis for pairing machines
+    later: a peer reads this to know what to send here."""
+    return hostos.host_info()
+
+
 @app.get("/logs/{build_id}/raw", response_class=PlainTextResponse)
 async def logs_raw(build_id: str):
     b = find_build(build_id)
@@ -4092,7 +4088,7 @@ async def _sse_proc(cmd: list[str], cap_s: int = 0):
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True, limit=1024 * 1024)
+            limit=1024 * 1024, **hproc.group_kwargs())
     except FileNotFoundError:
         yield f"data: (command not found: {cmd[0]} — install android-platform-tools "\
               "or set adb_path in config.json)\n\n"
@@ -4119,8 +4115,7 @@ async def _sse_proc(cmd: list[str], cap_s: int = 0):
             yield f"data: {buf.decode(errors='replace')}\n\n"
     finally:
         if proc.returncode is None:
-            try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except Exception: pass
+            hproc.signal_group(proc.pid, Sig.TERMINATE)
 
 
 def _android_device_logs(proj: Project, serial: str):
@@ -4249,7 +4244,7 @@ async def device_logs(project_id: str, device: str = ""):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+                stderr=asyncio.subprocess.STDOUT, **hproc.group_kwargs(),
                 limit=1024 * 1024)   # tolerate long lines (see build reader note)
         except Exception as e:
             yield f"data: could not launch with console: {e!r}\n\n"
@@ -4274,11 +4269,7 @@ async def device_logs(project_id: str, device: str = ""):
                     yield "data: --- stopped after 3 min; tap again to resume ---\n\n"
                     break
         finally:
-            try:
-                import os, signal
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except Exception:
-                pass
+            hproc.signal_group(proc.pid, Sig.TERMINATE)
         yield "event: done\ndata: done\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream")
@@ -4291,7 +4282,7 @@ async def _run_capture(cmd: list[str], timeout: int = 300) -> tuple[int, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+            stderr=asyncio.subprocess.STDOUT, **hproc.group_kwargs(),
             limit=1024 * 1024)
     except FileNotFoundError:
         return 127, header + f"(command not found: {cmd[0]})\n"
@@ -4300,11 +4291,7 @@ async def _run_capture(cmd: list[str], timeout: int = 300) -> tuple[int, str]:
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        try:
-            import os as _o, signal as _s
-            _o.killpg(_o.getpgid(proc.pid), _s.SIGTERM)
-        except Exception:
-            pass
+        hproc.signal_group(proc.pid, Sig.TERMINATE)
         return 124, header + "(timed out)\n"
     return proc.returncode or 0, header + (out.decode(errors="replace") if out else "")
 
@@ -4473,7 +4460,7 @@ async def device_logs_last(project_id: str, minutes: int = 10, device: str = "")
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+                stderr=asyncio.subprocess.STDOUT, **hproc.group_kwargs(),
                 limit=1024 * 1024)
         except FileNotFoundError:
             yield f"data: (command not found: {cmd[0]})\n\n"
@@ -4491,11 +4478,7 @@ async def device_logs_last(project_id: str, minutes: int = 10, device: str = "")
             except asyncio.TimeoutError:
                 if _t.time() - start > timeout:
                     yield "data: (timed out)\n\n"
-                    try:
-                        import os, signal
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    except Exception:
-                        pass
+                    hproc.signal_group(proc.pid, Sig.TERMINATE)
                     break
                 continue
             if not chunk:

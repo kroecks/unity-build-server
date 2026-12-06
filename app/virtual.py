@@ -32,7 +32,6 @@ import os
 import plistlib
 import re
 import shutil
-import signal
 import subprocess
 import threading
 import time
@@ -41,6 +40,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import hoststats
+from .hostos import proc as hproc, Sig
 
 SIM_PREFIX = "sim:"
 AVD_PREFIX = "avd:"
@@ -85,7 +85,7 @@ def _run(cmd: list, timeout: float = 30, env: Optional[dict] = None,
     """(rc, stdout, stderr); never raises."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env,
-                           input=stdin, start_new_session=True)
+                           input=stdin, **hproc.group_kwargs())
         return r.returncode, r.stdout or "", r.stderr or ""
     except subprocess.TimeoutExpired:
         return 124, "", f"timed out after {timeout:.0f}s: {' '.join(cmd[:4])}"
@@ -94,15 +94,7 @@ def _run(cmd: list, timeout: float = 30, env: Optional[dict] = None,
 
 
 def _pid_alive(pid: int) -> bool:
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return hproc.pid_alive(pid, foreign_alive=True)
 
 
 def _mem_available() -> Optional[int]:
@@ -621,7 +613,7 @@ class VirtualDevices:
             lf.write(f"$ {' '.join(cmd)}\n")
             lf.flush()
             p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                                 env=self._android_env(), start_new_session=True, close_fds=True)
+                                 env=self._android_env(), close_fds=True, **hproc.group_kwargs())
 
         def rec(s):
             s.setdefault("emus", {})[name] = {"pid": p.pid, "port": port, "started": time.time(),
@@ -675,16 +667,10 @@ class VirtualDevices:
                 break
             await asyncio.sleep(0.5)
         if _pid_alive(pid):
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except OSError:
-                pass
+            hproc.signal_group(pid, Sig.TERMINATE)
             await asyncio.sleep(3)
             if _pid_alive(pid):
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                hproc.signal_group(pid, Sig.KILL)
         self._update_state(lambda s: (s.get("emus") or {}).pop(name, None))
 
     async def shutdown(self, dev_id: str) -> str:

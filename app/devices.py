@@ -38,12 +38,13 @@ import json
 import os
 import re
 import shutil
-import signal
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
+
+from .hostos import proc as hproc, Sig
 
 PLATFORM_KINDS = {
     "ios": ["iphone", "ipad", "ios-sim"],
@@ -67,16 +68,13 @@ async def _run(cmd: list[str], timeout: float = 10) -> tuple[int, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True)
+            **hproc.group_kwargs())
     except (FileNotFoundError, PermissionError, OSError):
         return 127, f"(command not found: {cmd[0]})"
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
-            pass
+        hproc.signal_group(proc.pid, Sig.KILL)
         return 124, "(timed out)"
     return proc.returncode or 0, (out or b"").decode(errors="replace")
 

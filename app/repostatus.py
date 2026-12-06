@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-import signal
 import time
 from pathlib import Path
 from typing import Optional
+
+from .hostos import proc as hproc, Sig
 
 STATUS_NS = "refs/ubs-status"
 
@@ -44,14 +45,11 @@ async def _git(cwd: str, *args: str, timeout: float = 30) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         "git", *args, cwd=cwd, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL,
-        env=_env(), start_new_session=True)
+        env=_env(), **hproc.group_kwargs())
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        hproc.signal_group(proc.pid, Sig.KILL)
         await proc.wait()
         return 124, f"timed out after {timeout:.0f}s"
     return proc.returncode, out.decode(errors="replace").strip()
