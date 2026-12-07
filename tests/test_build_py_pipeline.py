@@ -132,6 +132,14 @@ class Pipeline(unittest.TestCase):
         self.assertIn(">>> Artifact: ", self.output)
         self.assertTrue(self.output.rstrip().endswith(">>> DONE\x1b[0m"))
 
+    def test_build_info_reports_the_players_real_build_number(self):
+        # The UI shows build-info.json; it must say what the APK has, not what
+        # the server asked for, or a store upload fails on a duplicate code.
+        self.assertEqual(self.build(FAKE_UNITY_VERSION_CODE="12"), 0, self.output)
+        info = json.loads((self.out / "build-info.json").read_text())
+        self.assertEqual(info["build_number"], "12")
+        self.assertIn("asked for build number 42 but the player was built with 12", self.output)
+
     def test_clean_ignored(self):
         self.assertEqual(self.build(UBS_CLEAN_IGNORED="1"), 0)
         self.assertFalse((self.proj / "Library").exists())

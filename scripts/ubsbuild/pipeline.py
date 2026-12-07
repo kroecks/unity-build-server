@@ -216,6 +216,11 @@ def player_build(ctx: Ctx) -> Path:
         shutil.rmtree(ctx.xcode_dir, ignore_errors=True)
         player_out = ctx.xcode_dir
         unity_log = Path(str(ctx.xcode_dir).rstrip("/") + ".unity-build.log")
+    # BuildScript writes what the player was really built with here
+    # (version + applied build number / versionCode); write_build_info reads it.
+    info = ctx.output_dir / "player-info.json"
+    info.unlink(missing_ok=True)
+    os.environ["UBS_PLAYER_INFO"] = str(info)
     rc = editor.run_unity(ctx.unity_exec, ctx.project_dir, ctx.build_target,
                           env("UBS_BUILD_METHOD", "BuildScript.PerformiOSBuild"), unity_log,
                           ["-customBuildPath", str(player_out)])
@@ -238,14 +243,29 @@ def write_build_info(ctx: Ctx) -> None:
                 break
     except OSError:
         pass
-    info = {"version": version.strip(), "build_number": env("UBS_BUILD_NUMBER").strip(),
+    wanted = env("UBS_BUILD_NUMBER").strip()
+    number = wanted
+    # What Unity actually stamped into the player (Android versionCode / iOS
+    # build number). The server shows this, so the UI can't claim a number the
+    # APK doesn't have.
+    try:
+        player = json.loads((ctx.output_dir / "player-info.json").read_text())
+        number = str(player.get("build_number", "") or "").strip() or number
+        version = str(player.get("version", "") or "").strip() or version
+    except (OSError, ValueError):
+        pass
+    if wanted and number != wanted:
+        log(f"WARNING: asked for build number {wanted} but the player was built with {number}.")
+        err("  The store sees the player's number. Something after BuildScript changed it")
+        err("  (a pre-build step or build processor setting bundleVersionCode?).")
+    info = {"version": version.strip(), "build_number": number,
             "commit_sha": ctx.commit_short.strip()}
     try:
         with open(ctx.output_dir / "build-info.json", "w") as f:
             json.dump(info, f, indent=2)
     except OSError:
         pass
-    log(f"Recorded build-info.json: version={version} build={env('UBS_BUILD_NUMBER')} "
+    log(f"Recorded build-info.json: version={version} build={number} "
         f"commit={ctx.commit_short}")
 
 

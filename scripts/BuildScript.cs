@@ -26,6 +26,7 @@ public static class BuildScript
         bool sim = Env("UBS_IOS_SDK") == "simulator";
         PlayerSettings.iOS.sdkVersion = sim ? iOSSdkVersion.SimulatorSDK : iOSSdkVersion.DeviceSDK;
         if (sim) SetSimulatorArch(Env("UBS_IOS_SIM_ARCH"));
+        ApplyBuildNumber();
         Debug.Log($"[BuildScript] iOS build for the {(sim ? "Simulator" : "device")} SDK");
         string outPath = GetArg("-customBuildPath") ?? "xcode-out";
         var opts = new BuildPlayerOptions {
@@ -35,6 +36,7 @@ public static class BuildScript
         var report = BuildPipeline.BuildPlayer(opts);
         if (report.summary.result != BuildResult.Succeeded)
             EditorApplication.Exit(1);
+        WritePlayerInfo(PlayerSettings.iOS.buildNumber);
         Debug.Log($"Build succeeded: {report.summary.totalSize} bytes at {outPath}");
     }
 
@@ -64,6 +66,7 @@ public static class BuildScript
             EditorUserBuildSettings.buildAppBundle = aab;
             EditorUserBuildSettings.exportAsGoogleAndroidProject = false;  // want the binary, not a Gradle project
             ConfigureAndroidSigning(aab);
+            ApplyBuildNumber();
 
             var expected = Env("UBS_BUNDLE_ID");
             var actual = PlayerSettings.GetApplicationIdentifier(NamedBuildTarget.Android);
@@ -90,6 +93,7 @@ public static class BuildScript
                 EditorApplication.Exit(1);
                 return;
             }
+            WritePlayerInfo(PlayerSettings.Android.bundleVersionCode.ToString());
             Debug.Log($"Build succeeded: {report.summary.totalSize} bytes at {outPath}");
         }
         catch (Exception e)
@@ -147,6 +151,53 @@ public static class BuildScript
         var bad = Path.GetInvalidFileNameChars();
         var s = new string((name ?? "").Select(c => bad.Contains(c) ? '_' : c).ToArray()).Trim(' ', '.');
         return s.Length > 0 ? s : "Game";
+    }
+
+    /// <summary>
+    /// Stamp the server-assigned build number (UBS_BUILD_NUMBER) into
+    /// PlayerSettings right before the player build: Android bundleVersionCode
+    /// (the manifest versionCode stores and Meta check) and iOS buildNumber.
+    /// Done here, in the same Unity process as BuildPlayer, so it applies on
+    /// every build — not only when the project added CIBuild.StampVersion as
+    /// a pre-build step. Empty = leave the project's own value.
+    /// </summary>
+    private static void ApplyBuildNumber()
+    {
+        var raw = Env("UBS_BUILD_NUMBER");
+        if (raw.Length == 0)
+        {
+            Debug.Log("[BuildScript] UBS_BUILD_NUMBER empty; keeping the project's build number "
+                + $"(Android {PlayerSettings.Android.bundleVersionCode}, iOS {PlayerSettings.iOS.buildNumber}).");
+            return;
+        }
+        if (!int.TryParse(raw, out var code) || code < 1)
+            throw new Exception($"UBS_BUILD_NUMBER '{raw}' is not a positive integer.");
+        int before = PlayerSettings.Android.bundleVersionCode;
+        PlayerSettings.Android.bundleVersionCode = code;
+        PlayerSettings.iOS.buildNumber = raw;
+        Debug.Log($"[BuildScript] Build number {raw} applied "
+            + $"(Android bundleVersionCode was {before}, version {PlayerSettings.bundleVersion}).");
+    }
+
+    /// <summary>
+    /// Record what the player was actually built with, so the server shows the
+    /// real versionCode / build number rather than the one it asked for.
+    /// UBS_PLAYER_INFO is the path build.py reads back into build-info.json.
+    /// </summary>
+    private static void WritePlayerInfo(string buildNumber)
+    {
+        var path = Env("UBS_PLAYER_INFO");
+        if (path.Length == 0) return;
+        try
+        {
+            string Esc(string v) => (v ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
+            File.WriteAllText(path, "{\"version\": \"" + Esc(PlayerSettings.bundleVersion)
+                + "\", \"build_number\": \"" + Esc(buildNumber) + "\"}\n");
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning($"[BuildScript] Could not write {path}: {e.Message}");
+        }
     }
 
     private static void ConfigureAndroidSigning(bool aab)

@@ -14,7 +14,9 @@ As the editor (FAKE_UNITY_AS_EDITOR=1, or invoked via an editor path): writes
 a Unity-like log to -logFile, creates the player at -customBuildPath (a file
 for .apk/.aab, a folder otherwise), and exits with FAKE_UNITY_RC_<method>
 (dots -> _) or FAKE_UNITY_RC. FAKE_UNITY_ARTIFACT_NAME writes the player
-under another name; FAKE_UNITY_NO_ARTIFACT=1 writes none.
+under another name; FAKE_UNITY_NO_ARTIFACT=1 writes none. Android / iOS
+builds write UBS_PLAYER_INFO with the stamped build number
+(FAKE_UNITY_VERSION_CODE overrides it).
 
 Layout (FAKE_UNITY_LAYOUT=mac|windows|linux, default mac):
     mac      <hub>/<ver>/Unity.app/Contents/MacOS/Unity,  <hub>/<ver>/PlaybackEngines
@@ -107,6 +109,12 @@ def editor(argv) -> int:
         f.write("\tImportOutOfDateAssets: 123.456ms\n")
     rc = int(os.environ.get("FAKE_UNITY_RC_" + method.replace(".", "_"),
                             os.environ.get("FAKE_UNITY_RC", "0")))
+    # BuildScript stamps UBS_BUILD_NUMBER and reports what it built with
+    # (FAKE_UNITY_VERSION_CODE = a player that ended up with another number).
+    info = os.environ.get("UBS_PLAYER_INFO")
+    if info and rc == 0 and method in ("BuildScript.PerformAndroidBuild", "BuildScript.PerformiOSBuild"):
+        code = os.environ.get("FAKE_UNITY_VERSION_CODE") or os.environ.get("UBS_BUILD_NUMBER", "") or "1"
+        Path(info).write_text(json.dumps({"version": "1.4.2", "build_number": code}))
     if out and rc == 0 and os.environ.get("FAKE_UNITY_NO_ARTIFACT") != "1":
         p = Path(out)
         if os.environ.get("FAKE_UNITY_ARTIFACT_NAME"):
