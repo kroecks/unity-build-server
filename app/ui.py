@@ -208,6 +208,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .st-alert button { padding:4px 9px; font-size:12px; margin-left:6px; }
   .st details summary { cursor:pointer; opacity:.7; font-size:12px; padding:2px 0; }
   .st ul { margin:4px 0 0 0; padding-left:18px; font-size:12px; }
+  .sc-list { list-style:none; margin:4px 0 0; padding:0; font-size:12px; }
+  .sc-list li { padding:2px 0; display:grid; grid-template-columns:16px 1fr; gap:4px; }
+  .sc-list .w { font-weight:600; }
+  .sc-ok { color:#86efac; } .sc-info { color:#93c5fd; } .sc-warn { color:#fbbf24; } .sc-bad { color:#fca5a5; }
+  pre.sc-log { max-height:30vh; overflow:auto; font-size:11px; margin:6px 0 0; white-space:pre-wrap; }
   .st-foot { display:flex; justify-content:space-between; align-items:center; margin-top:4px;
              font-size:11px; opacity:.55; }
   .st-foot button { padding:2px 8px; font-size:11px; background:transparent; color:inherit; border:1px solid #2a2f3a; }
@@ -4422,11 +4427,11 @@ async function loadProjectStatus(refresh) {
     box.innerHTML = statusHtml(p);
     const sb = document.querySelector(`[data-sumbadges="${p.id}"]`);
     if (sb) sb.innerHTML = summaryBadges(p);
-    box.querySelectorAll("details").forEach((d, i) => { if (open[i]) d.open = true; });
+    box.querySelectorAll("details").forEach((d, i) => { if (open[i] && !d.hasAttribute("data-sc")) d.open = true; });
     wireStatus(box.closest(".card"), p);
   }
   // Re-poll sooner while a git check is in flight, otherwise every 20 s.
-  const checking = Object.values(PSTATUS).some(s => s.checking);
+  const checking = Object.values(PSTATUS).some(s => s.checking || (s.steam_setup && s.steam_setup.checking));
   pstatusTimer = setTimeout(() => loadProjectStatus(false), checking ? 2500 : 20000);
 }
 const buildLink = (b, text) => `<a href="#build=${encodeURIComponent(b.id)}" title="Open this build's log">${text}</a>`;
@@ -4527,7 +4532,10 @@ function summaryBadges(p) {
   const L = PSTATUS[p.id].last_log;
   const logging = L && L.live ? ` <span class="badge run" title="a device log is being saved — open the card for the link">● logging</span>` : "";
   const vb = versionBadges(p);
-  return `${m.buildBadge} ${m.freshBadge}${logging}${n ? ` <span class="badge warn" title="open the card for details">⚠ ${n}</span>` : ""}${vb ? " " + vb : ""}`;
+  const sc = PSTATUS[p.id].steam_setup;
+  const scb = sc && sc.configured && (sc.level === "bad" || sc.level === "warn")
+    ? ` <span class="badge ${sc.level === "bad" ? "bad" : "amber"}" title="open the card: Steam setup">☁ Steam setup ${sc.level === "bad" ? "✕" : "⚠"}</span>` : "";
+  return `${m.buildBadge} ${m.freshBadge}${logging}${scb}${n ? ` <span class="badge warn" title="open the card for details">⚠ ${n}</span>` : ""}${vb ? " " + vb : ""}`;
 }
 
 // ---- versions & store state (status.version / status.ship) ---------------- //
@@ -4585,7 +4593,7 @@ function versionRows(p) {
   if (!sh) return rows;
   const parts = [];
   if (sh.live && !sh.live.missing)
-    parts.push(`<span class="success">live on ${esc(steamBranchLabel(sh.live.branch))}</span>: ${esc(sh.live.label || "?")} <span class="hint">· BuildID ${
+    parts.push(`<span class="success">live on ${esc(steamBranchLabel(sh.live.branch))}</span>: ${sh.live.label ? esc(sh.live.label) + " " : ""}<span class="hint">${sh.live.label ? "· " : ""}BuildID ${
       esc(sh.live.build_id)}${sh.live.updated ? " · " + ago(sh.live.updated) : ""}</span>`);
   else if (sh.live && sh.live.missing)
     parts.push(`<span class="queued">no branch “${esc(steamBranchLabel(sh.live.branch))}” on Steam</span> <span class="hint">(has: ${
@@ -4593,7 +4601,8 @@ function versionRows(p) {
   if (sh.latest) parts.push(`newest upload ${esc(sh.latest.label || "?")}${sh.latest.steam_build_id ? ` <span class="hint">· BuildID ${esc(sh.latest.steam_build_id)}</span>` : ""}${
     sh.latest.pending ? ` <span class="hint">· in progress</span>` : ""}${sh.latest.from === "steam" ? ` <span class="hint">· from Steam's build list</span>` : ""}`);
   else parts.push(`<span class="hint">nothing uploaded yet</span>`);
-  if (sh.remote === "steam") parts.push(`<span class="hint">${sh.remote_error ? "⚠ " + esc(sh.remote_error)
+  if (sh.remote === "steamcmd") parts.push(`<span class="hint">branches read with steamcmd ${sh.checked_at ? ago(sh.checked_at) : ""} (↻ check)</span>`);
+  else if (sh.remote === "steam") parts.push(`<span class="hint">${sh.remote_error ? "⚠ " + esc(sh.remote_error)
     : sh.checked_at ? "Steam checked " + ago(sh.checked_at) : "checking Steam…"}</span>`);
   else if (sh.remote_note) parts.push(`<span class="hint">${esc(sh.remote_note)}</span>`);
   else if (sh.channel === "steam") parts.push(`<span class="hint">set a Steam App ID (Edit → Steam) to see what's live</span>`);
@@ -4607,6 +4616,35 @@ function versionRows(p) {
   rows.push([`${SHIP_ICON[sh.channel] || ""} ${esc(sh.label)}`, parts.join("<br>")]);
   return rows;
 }
+// ---- Steam setup check (status.steam_setup, ↻ check runs steamcmd) -------- //
+const SC_ICON = { ok: "✓", info: "ℹ", warn: "⚠", bad: "✕" };
+const SC_OPEN = {};                 // project id -> the user opened/closed the details
+function steamSetupRows(p) {
+  const s = PSTATUS[p.id], sc = s && s.steam_setup;
+  if (!sc) return [];
+  if (!sc.configured && !(sc.items || []).length) return [];
+  const counts = { bad: 0, warn: 0 };
+  (sc.items || []).forEach(i => { if (i.level in counts) counts[i.level]++; });
+  let head;
+  if (sc.probing) head = `<span class="badge run">● testing steamcmd login…</span>`;
+  else if (!sc.level) head = `<span class="hint">${sc.checking ? "checking…" : "not checked yet"}</span>`;
+  else if (!sc.configured) head = `<span class="hint">not set up (Edit → Steam)</span>`;
+  else if (counts.bad) head = `<span class="failed">✕ ${plural(counts.bad, "problem")}</span>${counts.warn ? ` <span class="queued">⚠ ${counts.warn}</span>` : ""}`;
+  else if (counts.warn) head = `<span class="queued">⚠ ${plural(counts.warn, "warning")}</span>`;
+  else head = `<span class="success">✓ looks right</span>`;
+  const when = [];
+  if (sc.checked_at) when.push("files read " + ago(sc.checked_at));
+  if (sc.probed_at) when.push("steamcmd tested " + ago(sc.probed_at));
+  else if (sc.configured && !sc.probing) when.push("press ↻ check to test the steamcmd login");
+  const list = (sc.items || []).map(i => `<li><span class="sc-${i.level}">${SC_ICON[i.level] || "•"}</span><span><span class="w">${esc(i.what)}</span>${
+    i.detail ? ` <span class="hint">— ${esc(i.detail)}</span>` : ""}</span></li>`).join("");
+  const log = sc.log ? `<details><summary>steamcmd output</summary><pre class="sc-log">${esc(sc.log)}</pre></details>` : "";
+  // Open the details by default when something needs attention.
+  const want = SC_OPEN[p.id] ?? !!(counts.bad || counts.warn);
+  const open = want ? " open" : "";
+  return [["☁ Steam setup", `${head} <span class="hint">· ${when.join(" · ")}</span>${
+    list ? `<details${open} data-sc><summary>details</summary><ul class="sc-list">${list}</ul>${log}</details>` : ""}`]];
+}
 function statusHtml(p) {
   const s = PSTATUS[p.id];
   if (!s) return `<div class="hint">Loading status…</div>`;
@@ -4619,6 +4657,7 @@ function statusHtml(p) {
     rows.push(["Last success", buildLine(s.last_success, "passed")]);
   if (s.last_log) rows.push(["Last deploy log", deployLogLine(s.last_log)]);
   rows.push(...versionRows(p));
+  rows.push(...steamSetupRows(p));
 
   const br = g.branch;
   if (br) rows.push([`origin/${esc(br.name)}`, `${shaHtml(br)} ${br.subject ? `<span class="subj">${esc(br.subject)}</span>` : ""}
@@ -4654,12 +4693,15 @@ function statusHtml(p) {
     ${rows.map(([k, v]) => `<div class="st-row"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("")}
     ${alerts}${notes}
     <div class="st-foot"><span>${g.checked_at ? "git checked " + ago(g.checked_at) + (g.source === "last-fetch" ? " (offline)" : "") : ""}${s.checking ? " · checking…" : ""}</span>
-      <button data-act="strefresh" title="Re-check origin now">↻ check</button></div>`;
+      <button data-act="strefresh" title="${s.steam_setup ? "Re-check origin, and test the Steam setup (runs a steamcmd login)" : "Re-check origin now"}">↻ check</button></div>`;
 }
 function wireStatus(el, p) {
   if (!el) return;
   const r = el.querySelector('[data-act="strefresh"]');
   if (r) r.onclick = (ev) => { ev.stopPropagation(); r.disabled = true; r.textContent = "checking…"; loadProjectStatus(true); };
+  // Remember the user's open/close (a click on the summary; "toggle" also fires for the render).
+  const scs = el.querySelector("details[data-sc] > summary");
+  if (scs) scs.addEventListener("click", () => { SC_OPEN[p.id] = !scs.parentElement.open; });
   const b = el.querySelector('[data-act="stbuild"]');
   if (b) b.onclick = (ev) => { ev.stopPropagation(); startBuild(p); };
 }

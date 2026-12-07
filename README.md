@@ -413,6 +413,29 @@ it works, the Steam **BuildID** appears on the upload and on the build
 API: `POST /build/{target}/steam/{build}` (token; `{"force": true}` skips
 the ship guard).
 
+**Checking the setup without uploading.** A Windows target's card has a
+**☁ Steam setup** row (app/steamcheck.py). It reads, every minute, the files
+only:
+
+- the content folder: does it exist, is it safe to empty, and what's in it;
+- the batch file: which steamcmd it runs, which account it logs in as, which
+  `app_build_*.vdf` it passes, and whether it uses `%UBS_STEAM_DESC%`;
+- the `app_build` / `depot_build` .vdfs: AppID (against the target's Steam
+  App ID), `Preview "1"` (uploads nothing), `SetLive` (not allowed on the
+  default branch), and whether **the folder the depot reads is the folder
+  the server fills**;
+- steamcmd's `config/config.vdf`: is there a saved (Steam Guard) login for
+  that account on this machine.
+
+**↻ check** also runs steamcmd once, as your batch file would
+(`+login <account> [<password>] +app_info_print <appid> +quit`, with
+`@NoPromptForPassword` so it can never sit waiting at a prompt), and reports
+whether the login worked or wants Steam Guard, the app's name, and each
+branch's live BuildID. That fills in "what's live" on the card even without
+a Web API key. The password is only passed on to steamcmd and is masked in
+everything shown. steamcmd isn't run while a Steam upload is queued or
+running, or more than once every 30 s.
+
 ### Versions, what's live, and the ship guard
 
 Every target card shows, collapsed:

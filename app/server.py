@@ -98,6 +98,7 @@ from . import configfiles
 from . import hostos
 from . import peers as peersmod
 from . import outputdirs
+from . import steamcheck
 from . import shipping
 from . import winlocal
 from .hostos import proc as hproc, Sig
@@ -4478,8 +4479,16 @@ def ship_entries(p: Project) -> tuple:
                     entries += _steam_remote(st["data"], local)
                     info["live"] = _steam_live(info["branch"], st["data"], entries)
                     info["steam_builds"] = len(st["data"].get("builds", []))
-        elif p.steam_app_id:
-            info["remote_note"] = "add a Steamworks Web API key (⚙ Settings → Steam) to see what's live"
+        else:
+            sc = _steamcmd_branches(p)
+            if sc:
+                # No Web API key, but ↻ check's steamcmd test saw the branches.
+                info["remote"] = "steamcmd"
+                info["checked_at"] = sc["at"]
+                info["live"] = _steam_live(info["branch"], sc["data"], entries)
+            elif p.steam_app_id:
+                info["remote_note"] = ("add a Steamworks Web API key (⚙ Settings → Steam), or press "
+                                       "↻ check to read it with steamcmd, to see what's live")
     top = shipping.newest(entries)
     info["latest"] = ({k: top.get(k) for k in ("version", "build_number", "steam_build_id", "from",
                                                 "pending", "time", "build_id")}
@@ -4514,6 +4523,106 @@ def schedule_steam(app_id: str, force: bool = False) -> bool:
     except RuntimeError:
         return False
     return True
+
+
+# ---- Steam setup check ------------------------------------------------------ #
+# ↻ check on a Windows target also checks its Steam upload setup: the batch
+# file, the ContentBuilder .vdfs, the content folder and steamcmd's saved
+# login (app/steamcheck.inspect, files only), then runs steamcmd's login +
+# app_info_print with the batch file's account (steamcheck.probe), so the
+# setup can be verified without uploading anything. Without ↻ check only the
+# file part runs (every STEAM_SETUP_TTL s), never steamcmd.
+
+STEAM_SETUP: dict = {}                      # project id -> cached result
+STEAM_SETUP_TASKS: "dict[str, asyncio.Task]" = {}
+STEAM_SETUP_TTL = 60                        # re-read the files after (s)
+STEAM_PROBE_MIN_GAP = 30                    # don't log in to Steam more often (s)
+STEAM_PROBE_TIMEOUT = 120
+
+
+def _steam_setup_sig(p: Project) -> tuple:
+    return (p.steam_content_dir, p.steam_upload_script, p.steam_app_id, p.steam_branch)
+
+
+def _steam_upload_active() -> bool:
+    """A Steam upload queued or running: steamcmd mustn't run twice at once."""
+    return any(b and b.source == "steam" and b.state in ("queued", "running")
+               for b in [CURRENT, _REATTACH] + list(QUEUE))
+
+
+async def _run_steam_setup(p: Project, probe: bool) -> None:
+    sig = _steam_setup_sig(p)
+    prev = STEAM_SETUP.get(p.id) or {}
+    rep = await asyncio.to_thread(steamcheck.inspect, p.steam_content_dir, p.steam_upload_script,
+                                  p.steam_app_id, shipping.normalize_branch_name(p.steam_branch))
+    plan = rep.pop("plan")
+    entry = {"at": time.time(), "sig": sig, **rep,
+             "probe": prev.get("probe") if prev.get("sig") == sig else None,
+             "probe_note": ""}
+    if probe:
+        if _steam_upload_active():
+            entry["probe_note"] = "steamcmd test skipped: a Steam upload is queued or running"
+        else:
+            entry["probe_note"] = ""
+            STEAM_SETUP[p.id] = {**entry, "probing": True}
+            res = await asyncio.to_thread(steamcheck.probe, plan, STEAM_PROBE_TIMEOUT)
+            entry["probe"] = res
+    STEAM_SETUP[p.id] = entry
+
+
+def schedule_steam_setup(p: Project, force: bool = False) -> bool:
+    """Background Steam setup check: files when stale; files + steamcmd when
+    forced (↻ check). Returns True while one is running."""
+    if (p.platform or "ios") != "windows":
+        return False
+    t = STEAM_SETUP_TASKS.get(p.id)
+    if t and not t.done():
+        return True
+    st = STEAM_SETUP.get(p.id)
+    fresh = st and st.get("sig") == _steam_setup_sig(p) and time.time() - st["at"] < STEAM_SETUP_TTL
+    probe = bool(force)
+    if probe and st and st.get("probe") and time.time() - st["probe"].get("at", 0) < STEAM_PROBE_MIN_GAP:
+        probe = False                           # just did one: don't hammer Steam's login
+        if fresh:
+            return False
+    if not probe and fresh:
+        return False
+    try:
+        STEAM_SETUP_TASKS[p.id] = asyncio.get_running_loop().create_task(_run_steam_setup(p, probe))
+    except RuntimeError:
+        return False
+    return True
+
+
+def steam_setup_view(p: Project, checking: bool) -> Optional[dict]:
+    """What the card shows (no password, no plan)."""
+    if (p.platform or "ios") != "windows":
+        return None
+    st = STEAM_SETUP.get(p.id)
+    if not st:
+        return {"checking": checking, "level": "", "items": [], "checked_at": None}
+    pr = st.get("probe") or None
+    items = list(st.get("items") or [])
+    if pr:
+        items += pr.get("items") or []
+    if st.get("probe_note"):
+        items.append({"level": "info", "what": "steamcmd test", "detail": st["probe_note"]})
+    return {"checking": checking, "probing": bool(st.get("probing")),
+            "level": steamcheck.summarize(items), "items": items,
+            "checked_at": st["at"], "probed_at": pr.get("at") if pr else None,
+            "log": pr.get("log", "") if pr else "",
+            "configured": bool(p.steam_content_dir or p.steam_upload_script)}
+
+
+def _steamcmd_branches(p: Project) -> Optional[dict]:
+    """Branches from the last steamcmd test, shaped like the Web API's
+    snapshot (no build list): used for "what's live" when there's no key."""
+    st = STEAM_SETUP.get(p.id) or {}
+    pr = st.get("probe") or {}
+    app = pr.get("app")
+    if not app or not app.get("branches"):
+        return None
+    return {"at": pr.get("at"), "data": {"branches": app["branches"], "builds": []}}
 
 
 def ship_block(p: Project, version: str, number: str) -> str:
@@ -4633,6 +4742,8 @@ async def api_projects_status(refresh: bool = False, project_id: str = ""):
         d["version"] = version_info(p)
         if ship_channel(p) == "steam" and p.steam_app_id:
             d["ship_checking"] = schedule_steam(p.steam_app_id, force=refresh)
+        if ship_channel(p) == "steam":
+            d["steam_setup"] = steam_setup_view(p, schedule_steam_setup(p, force=refresh))
         d["ship"] = ship_status(p, d["version"])
         out[p.id] = d
     return out
