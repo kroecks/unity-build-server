@@ -5,7 +5,9 @@ for example *Quest + Android phone on the Mac, host + 1 client on the PC*. It
 should run with one tap, and every device's log and video should land on one
 run card and in one Playback.
 
-**Status:** planned, not built. The single-machine pieces it builds on exist:
+**Status:** phase 1 built (peer devices in the overview, `time` in
+`/api/node/info`, proxy endpoints for a peer's runs, logs and videos); phases
+2–4 planned. The single-machine pieces it builds on exist:
 launch plans and runs (`app/launchruns.py`), Windows clients on the PC
 (`app/winlocal.py`), pairing and forwarding between machines (`app/peers.py`).
 
@@ -98,7 +100,7 @@ breaks others. Two settings would cover this:
 
 | # | What | Size | Depends on |
 |---|------|------|------------|
-| 1 | Peer devices in the overview; proxy endpoints for a peer's runs, logs and videos | S | — |
+| 1 | Peer devices in the overview; proxy endpoints for a peer's runs, logs and videos (**done**) | S | — |
 | 2 | `node` on plan entries, machine selector in the picker, split start, stop / extend forwarding, merged run card | M–L | 1 |
 | 3 | *Start together* (ready → go barrier) and a per-entry start delay | M | 2 |
 | 4 | Cross-machine Playback (clock offset, proxied video) | M | 2 |

@@ -283,7 +283,99 @@ class TwoServers(unittest.TestCase):
         st, ov = _req("GET", f"{self.url['mac']}/api/peers/{self.pid['pc']}/overview")
         self.assertTrue(ov["online"] and not ov["error"], ov)
 
-    def test_5_forget_is_both_ways(self):
+    def _pc_run(self) -> str:
+        """A finished run on the PC, written the way LaunchRuns keeps it: one
+        device with a device log and a screen-recording segment."""
+        run_id = "ab12cd34ef56"
+        d = self.tmp / "pc" / "log_dir" / "runs" / run_id
+        d.mkdir(parents=True, exist_ok=True)
+        t = time.time() - 60
+        (d / "run.json").write_text(json.dumps({
+            "id": run_id, "name": "PC clients", "state": "done", "origin": "launch",
+            "started_at": t, "finished_at": t + 30, "settings": {"record_screens": True},
+            "entries": [{"idx": 0, "device": "win:1", "device_name": "pc · client 1", "kind": "windows",
+                         "platform": "windows", "state": "ended", "project_id": self.project,
+                         "launched_at": t + 1, "ended_at": t + 30,
+                         "recordings": [{"n": 0, "file": "dev00-rec00.mp4", "started_at": t + 1,
+                                         "ended_at": t + 30, "complete": True}]}]}))
+        (d / "dev00-device.log").write_text("".join(f"line {i} [UBS] hello\n" for i in range(1000)))
+        (d / "dev00-rec00.mp4").write_bytes(bytes(range(256)) * 400)     # 102400 bytes
+        return run_id
+
+    def _raw(self, path, headers=None):
+        r = urllib.request.Request(self.url["mac"] + path, headers=headers or {})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(r, timeout=20) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_6_peer_devices_in_overview(self):
+        self.pair()
+        st, ov = _req("GET", f"{self.url['mac']}/api/peers/{self.pid['pc']}/overview")
+        self.assertEqual(st, 200)
+        self.assertTrue(ov["online"], ov)
+        self.assertIsInstance(ov["devices"], list)
+        self.assertIn("devices_error", ov)
+        st, info = _req("GET", self.url["pc"] + "/api/node/info")
+        self.assertLess(abs(info["time"] - time.time()), 5)
+
+    def test_7_peer_run_logs_and_video_through_this_server(self):
+        self.pair()
+        run_id, pc = self._pc_run(), self.pid["pc"]
+        base = f"/api/peers/{pc}/launch-runs"
+        st, L = _req("GET", self.url["mac"] + base)
+        self.assertEqual(st, 200, L)
+        self.assertIn(run_id, [r["id"] for r in L["recent"]])
+        st, run = _req("GET", f"{self.url['mac']}{base}/{run_id}")
+        self.assertEqual(st, 200, run)
+        self.assertEqual(run["entries"][0]["device"], "win:1")
+        st, tl = _req("GET", f"{self.url['mac']}{base}/{run_id}/timeline")
+        self.assertEqual(st, 200, tl)
+        self.assertEqual(len(tl["entries"][0]["recordings"]), 1)
+        # Unknown run: the peer's 404 comes back as a 404 naming the machine.
+        st, r = _req("GET", f"{self.url['mac']}{base}/000000000000")
+        self.assertEqual(st, 404)
+        self.assertIn("pc:", r["detail"])
+
+        # Logs: the tail, a filter, and the download.
+        st, h, b = self._raw(f"{base}/{run_id}/logs/0/raw")
+        self.assertEqual(st, 200)
+        self.assertTrue(h["content-type"].startswith("text/plain"))
+        self.assertEqual(b.count(b"\n"), 1000)
+        st, h, b = self._raw(f"{base}/{run_id}/logs/0/raw?show=line%20999")
+        self.assertIn(b"1 of 1000 lines match", b)
+        st, h, b = self._raw(f"{base}/{run_id}/logs/0/raw?download=1")
+        self.assertIn("attachment", h.get("content-disposition", ""))
+        # Live tail of a finished run: everything, then "done".
+        st, h, b = self._raw(f"{base}/{run_id}/logs/0", {"last-event-id": "0"})
+        self.assertEqual(st, 200)
+        self.assertTrue(h["content-type"].startswith("text/event-stream"))
+        self.assertIn(b"data: line 999 [UBS] hello", b)
+        self.assertTrue(b.rstrip().endswith(b"data: done"))
+
+        # Video: whole, and a byte range (what a player asks for to seek).
+        st, h, b = self._raw(f"{base}/{run_id}/recordings/0/0")
+        self.assertEqual((st, len(b), h["content-type"]), (200, 102400, "video/mp4"))
+        st, h, b = self._raw(f"{base}/{run_id}/recordings/0/0", {"range": "bytes=1000-1999"})
+        self.assertEqual(st, 206)
+        self.assertEqual(h["content-range"], "bytes 1000-1999/102400")
+        self.assertEqual(b, (bytes(range(256)) * 400)[1000:2000])
+        st, h, b = self._raw(f"{base}/{run_id}/recordings/0/9")
+        self.assertEqual(st, 404)
+
+        st, h, b = self._raw(f"{base}/{run_id}/zip")
+        self.assertEqual(st, 200)
+        self.assertEqual(b[:2], b"PK")
+
+    def test_8_peer_runs_of_an_unpaired_or_offline_machine(self):
+        st, r = _req("GET", f"{self.url['mac']}/api/peers/nosuchpeer/launch-runs")
+        self.assertEqual(st, 404)
+        st, _, _ = self._raw("/api/peers/nosuchpeer/launch-runs/ab12cd34ef56/recordings/0/0")
+        self.assertEqual(st, 404)
+
+    def test_9_forget_is_both_ways(self):
         self.pair()
         st, r = self.mac("DELETE", f"/api/peers/{self.pid['pc']}")
         self.assertEqual(st, 200)

@@ -39,6 +39,9 @@ Endpoints
   GET  /api/launch-runs/{id}/zip      every log of a run, zipped (no videos)
   GET  /api/launch-runs/{id}/recordings/{n}/{seg}   one screen recording (mp4)
   GET  /api/launch-runs/{id}/timeline  recordings + log markers per device (playback)
+  GET  /api/peers/{node}/launch-runs[/{id}[/timeline|/zip|/logs/{n}[/raw]|/recordings/{n}/{seg}]]
+                              a paired machine's runs, read through this server
+                              (logs stream, videos keep their byte ranges)
   GET  /api/hostdisk          what fills the disks: toolchains, caches, logs,
                               projects; who needs each; capacity estimate
   POST /api/hostdisk/scan     re-measure (?force=1 re-walks big installs too)
@@ -2633,6 +2636,96 @@ async def api_peer_cancel(node_id: str, build_id: str, x_build_token: str = Head
         raise _peer_http(e)
     PEERS.forget_cache(node_id)
     return res
+
+
+# A paired machine's launch runs, read through this server: the run card and
+# Playback show another machine's devices without the browser talking to it.
+# Readable without a token, like this server's own runs.
+
+_PEER_PASS_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges",
+                      "content-disposition", "last-modified", "etag", "cache-control", "x-accel-buffering")
+_PEER_FWD_HEADERS = ("range", "if-range", "last-event-id")
+PEER_STREAM_IDLE_S = 60.0   # an event stream with nothing new this long ends; the browser reconnects and resumes
+
+
+def _peer_run_path(run_id: str, rest: str = "") -> str:
+    return f"/api/launch-runs/{urllib.parse.quote(run_id, safe='')}{rest}"
+
+
+async def _peer_json(node_id: str, path: str, timeout: float = 10.0):
+    try:
+        return await PEERS.call(node_id, "GET", path, timeout=timeout)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+
+
+async def _peer_stream(node_id: str, path: str, request: Request, timeout: float = 15.0):
+    """Pass a peer's response through as it arrives: status (200 / 206 for a
+    range), the headers a player or download needs, and the body in chunks."""
+    q = request.url.query
+    fwd = {k: request.headers[k] for k in _PEER_FWD_HEADERS if request.headers.get(k)}
+    try:
+        resp = await PEERS.open(node_id, path + (f"?{q}" if q else ""), fwd, timeout)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+    headers = {k: resp.headers[k] for k in _PEER_PASS_HEADERS if resp.headers.get(k)}
+    read = getattr(resp, "read1", None) or resp.read     # read1: whatever has arrived (event streams)
+
+    async def body():
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.to_thread(read, 65536)
+                except (OSError, ValueError):       # timed out (idle stream) or closed under us
+                    return
+                if not chunk:
+                    return
+                yield chunk
+        finally:
+            resp.close()
+
+    return StreamingResponse(body(), status_code=resp.getcode(), headers=headers,
+                             media_type=resp.headers.get("content-type"))
+
+
+@app.get("/api/peers/{node_id}/launch-runs")
+async def api_peer_launch_runs(node_id: str, limit: int = 20):
+    return await _peer_json(node_id, f"/api/launch-runs?limit={max(1, min(limit, 100))}")
+
+
+@app.get("/api/peers/{node_id}/launch-runs/{run_id}")
+async def api_peer_launch_run(node_id: str, run_id: str):
+    return await _peer_json(node_id, _peer_run_path(run_id))
+
+
+@app.get("/api/peers/{node_id}/launch-runs/{run_id}/timeline")
+async def api_peer_launch_run_timeline(node_id: str, run_id: str):
+    return await _peer_json(node_id, _peer_run_path(run_id, "/timeline"), timeout=30)
+
+
+@app.get("/api/peers/{node_id}/launch-runs/{run_id}/logs/{idx}/raw")
+async def api_peer_launch_run_log_raw(node_id: str, run_id: str, idx: int, request: Request):
+    """Same query as /api/launch-runs/{run}/logs/{n}/raw (kind, download, show, hide)."""
+    return await _peer_stream(node_id, _peer_run_path(run_id, f"/logs/{idx}/raw"), request, timeout=30)
+
+
+@app.get("/api/peers/{node_id}/launch-runs/{run_id}/logs/{idx}")
+async def api_peer_launch_run_log_stream(node_id: str, run_id: str, idx: int, request: Request):
+    """The live tail (SSE). Event ids are the peer's byte offsets, so a
+    reconnect through here resumes where it left off."""
+    return await _peer_stream(node_id, _peer_run_path(run_id, f"/logs/{idx}"), request,
+                              timeout=PEER_STREAM_IDLE_S)
+
+
+@app.get("/api/peers/{node_id}/launch-runs/{run_id}/recordings/{idx}/{seg}")
+async def api_peer_launch_run_recording(node_id: str, run_id: str, idx: int, seg: int, request: Request):
+    """A screen recording on the peer, with HTTP ranges so the player can seek."""
+    return await _peer_stream(node_id, _peer_run_path(run_id, f"/recordings/{idx}/{seg}"), request, timeout=30)
+
+
+@app.get("/api/peers/{node_id}/launch-runs/{run_id}/zip")
+async def api_peer_launch_run_zip(node_id: str, run_id: str, request: Request):
+    return await _peer_stream(node_id, _peer_run_path(run_id, "/zip"), request, timeout=120)
 
 
 # --------------------------------------------------------------------------- #

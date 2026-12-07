@@ -2,8 +2,9 @@
 Other build machines ("peers"): the Mac and the PC see each other's builds.
 
 Every server is an equal peer. Each keeps its own projects; pairing lets one
-server's page show the other's targets and start or cancel their builds. For
-anything else the page links to the other machine's own page.
+server's page show the other's targets and devices, start or cancel their
+builds, and read their launch runs (logs, videos). For anything else the page
+links to the other machine's own page.
 
 How they find each other
   Each server advertises itself on the LAN over mDNS / Bonjour as
@@ -48,6 +49,10 @@ API_VERSION = 1
 DEFAULT_PORT = 8712
 OVERVIEW_TTL_S = 2.0        # several open pages share one fetch per peer
 DISCOVERY_STALE_S = 600     # a machine not heard of for this long drops off the "found" list
+DEVICES_TIMEOUT_S = 15.0    # a peer's device scan (adb mdns + devices) can take ~10 s
+# What the device picker needs of a peer's devices (ids are that machine's own).
+DEVICE_KEYS = ("id", "name", "platform", "kind", "kind_label", "online", "state",
+               "model", "os_version", "virtual", "booted")
 
 
 class PeerError(Exception):
@@ -144,6 +149,24 @@ def _http(method: str, url: str, token: str = "", body: Any = None, timeout: flo
     return status, parsed
 
 
+def _open(method: str, url: str, token: str = "", headers: Optional[dict] = None, timeout: float = 10.0):
+    """Blocking request whose body the caller reads itself (run it in a thread):
+    logs, videos, event streams. Returns the open response (an HTTP error is
+    returned too; .getcode() and .headers work on both). Network failures raise PeerError."""
+    h = dict(headers or {})
+    if token:
+        h["x-build-token"] = token
+    req = urllib.request.Request(url, method=method, headers=h)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        return opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        return e
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        reason = getattr(e, "reason", e)
+        raise PeerError(f"can't reach it ({reason})", 504)
+
+
 def _detail(body: Any, status: int) -> str:
     if isinstance(body, dict) and body.get("detail"):
         d = body["detail"]
@@ -204,7 +227,10 @@ class PeerHub:
     def info(self) -> dict:
         return {"service": "unity-build-server", "api": API_VERSION, "node_id": self.node_id,
                 "name": self.name, "os": self.os_name, "port": self._port(),
-                "build_platforms": list(self._platforms())}
+                "build_platforms": list(self._platforms()),
+                # Wall clock, so a paired machine can measure the offset between
+                # the two clocks and line up logs and videos (cross-machine playback).
+                "time": time.time()}
 
     # ---- the list the page shows ----------------------------------------- #
     def listing(self) -> dict:
@@ -253,6 +279,38 @@ class PeerHub:
             raise PeerError(f"{name}: {_detail(data, status)}", status if status < 500 else 502)
         return data
 
+    async def open(self, node_id: str, path: str, headers: Optional[dict] = None, timeout: float = 10.0):
+        """GET from a paired machine for a body to pass on as it comes (logs,
+        videos, event streams). Returns the open response (2xx, 206, 304);
+        the caller reads and closes it. Errors raise PeerError like call()."""
+        p = self.get(node_id)
+        name = p.get("name") or node_id
+        try:
+            resp = await asyncio.to_thread(_open, "GET", p["url"] + path, p.get("token", ""), headers, timeout)
+        except PeerError as e:
+            self._mark(node_id, False, f"{name}: {e}")
+            raise PeerError(f"{name}: {e}", e.status)
+        status = resp.getcode()
+        if status < 400:
+            self._mark(node_id, True, "")
+            return resp
+        try:
+            raw = await asyncio.to_thread(resp.read, 65536)
+        except OSError:
+            raw = b""
+        finally:
+            resp.close()
+        if status == 401:
+            self._mark(node_id, True, f"{name} no longer accepts the token saved for it; pair again")
+            raise PeerError(f"{name} no longer accepts the token saved for it. Pair the machines again "
+                            f"(Settings → Other build machines).", 502)
+        self._mark(node_id, True, "")
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {"detail": raw[:200].decode(errors="replace")}
+        raise PeerError(f"{name}: {_detail(body, status)}", status if status < 500 else 502)
+
     def _mark(self, node_id: str, online: bool, error: str) -> None:
         self.health[node_id] = {"online": online, "error": error, "checked_at": time.time()}
 
@@ -283,14 +341,24 @@ class PeerHub:
         p = self.get(node_id)
         out = {"node_id": node_id, "name": p.get("name") or node_id, "url": p.get("url", ""),
                "os": p.get("os", ""), "online": False, "error": "", "projects": [], "groups": [],
-               "current": None, "queued": [], "fetched_at": time.time()}
+               "current": None, "queued": [], "devices": [], "devices_error": "",
+               "fetched_at": time.time()}
+
+        async def devices():
+            # A device scan (adb, devicectl) can be slow or fail on its own;
+            # that mustn't make the whole machine look offline.
+            try:
+                return await self.call(node_id, "GET", "/api/devices", timeout=DEVICES_TIMEOUT_S)
+            except PeerError as e:
+                return e
         try:
-            info, projs, status, live, groups = await asyncio.gather(
+            info, projs, status, live, groups, devs = await asyncio.gather(
                 self.call(node_id, "GET", "/api/node/info", auth=False),
                 self.call(node_id, "GET", "/api/projects"),
                 self.call(node_id, "GET", "/api/projects/status"),
                 self.call(node_id, "GET", "/status"),
                 self.call(node_id, "GET", "/api/groups"),
+                devices(),
             )
         except PeerError as e:
             out["error"] = str(e)
@@ -319,6 +387,13 @@ class PeerHub:
         live = live if isinstance(live, dict) else {}
         out["current"] = live.get("current")
         out["queued"] = live.get("queued") or []
+        if isinstance(devs, PeerError):
+            out["devices_error"] = str(devs)
+        elif isinstance(devs, dict):
+            out["devices"] = [{k: d.get(k) for k in DEVICE_KEYS if k in d}
+                              for d in devs.get("devices") or [] if isinstance(d, dict) and d.get("id")]
+            if devs.get("errors"):
+                out["devices_error"] = "; ".join(str(x) for x in devs["errors"])[:500]
         return out
 
     def forget_cache(self, node_id: str) -> None:
