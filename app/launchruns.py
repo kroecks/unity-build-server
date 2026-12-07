@@ -52,6 +52,16 @@ Everything a run produced stays in <log_dir>/runs/<run id>/ — run.json, each
 device's deploy log, device log, (Android) crash buffer and screen recordings
 (devNN-screen-MM.mp4) — and the logs download as one zip. Old runs are pruned (keep_launch_runs).
 
+CROSS-MACHINE RUNS: a plan entry with a `node` is a device of a paired machine
+(app/peers.py). Starting such a plan (server.py, _start_run) asks each of
+those machines to start a normal run of its own entries (origin "peer",
+`parent` naming this machine and run), and this machine's run (the
+coordinator's) keeps them in run["remote"]: [{node, name, run_id, state,
+entries, error, …}]. The coordinator's run polls them (Ctx.remote.poll), stays
+active while any of them still runs, and stops them when it is stopped or
+times out (Ctx.remote.stop). Each machine's run keeps its own timeout, so
+nothing logs forever when the machines lose each other.
+
 Nothing logs indefinitely: a run always has a timeout (max TIMEOUT_MAX_MIN),
 each device log is capped (launch_log_max_mb), and a server restart picks the
 deadline up again from run.json.
@@ -82,6 +92,10 @@ from .hostos import proc as hproc, Sig, build_command
 from .devices import VIRTUAL_KINDS
 
 TIMEOUT_MAX_MIN = 12 * 60
+NODE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# Cross-machine runs: how often the coordinator asks each peer how its part goes.
+REMOTE_POLL_S = 4.0
+REMOTE_STOP_WAIT_S = 60.0   # after stopping them, how long to wait for their final state
 TIMEOUT_DEFAULT_MIN = 30
 NAME_MAX = 80
 
@@ -145,7 +159,10 @@ def clean_entry(x) -> dict:
       install              None = the run's setting; True/False overrides it for
                            this entry (a build's deploy run installs onto
                            simulators / emulators but not onto the real devices
-                           build.sh already installed to)"""
+                           build.sh already installed to)
+      node                 "" = a device of this machine; else a paired
+                           machine's node id, and device / project_id / build
+                           are that machine's (see CROSS-MACHINE RUNS)"""
     if not isinstance(x, dict):
         raise PlanError("each plan entry must be an object")
     dev = str(x.get("device") or "").strip()
@@ -166,6 +183,11 @@ def clean_entry(x) -> dict:
         e["keep_awake_minutes"] = _int(x["keep_awake_minutes"], 0, 0, 240, "keep_awake_minutes")
     if isinstance(x.get("install"), bool):
         e["install"] = x["install"]
+    node = str(x.get("node") or "").strip()
+    if node:
+        if not NODE_RE.fullmatch(node):
+            raise PlanError("bad machine id in a plan entry")
+        e["node"] = node
     return e
 
 
@@ -198,9 +220,10 @@ def clean_plan(body) -> dict:
     clean = [clean_entry(x) for x in entries]
     seen = set()
     for e in clean:
-        if e["device"] in seen:
+        key = (e.get("node", ""), e["device"])
+        if key in seen:
             raise PlanError("a device can only be in a plan once")
-        seen.add(e["device"])
+        seen.add(key)
     return {"name": name, "entries": clean, **clean_settings(body)}
 
 
@@ -277,7 +300,8 @@ class PlanStore:
             changed = False
             for p in data.values():
                 n = len(p.get("entries") or [])
-                p["entries"] = [e for e in p.get("entries") or [] if e.get("device") != dev_id]
+                p["entries"] = [e for e in p.get("entries") or []
+                                if e.get("device") != dev_id or e.get("node")]
                 changed |= len(p["entries"]) != n
             if changed:
                 self._write(data)
@@ -364,10 +388,18 @@ class Ctx:
     # long a client may take to show its window before the run stops waiting.
     ffmpeg: Callable[[], str] = staticmethod(lambda: "")
     win_window_wait_s: float = 60.0
+    # Cross-machine runs: an object with `async poll(run)` (refresh each
+    # run["remote"] item from its machine) and `async stop(run, reason)`.
+    remote = None
 
 
 def _now() -> float:
     return time.time()
+
+
+def remote_live(run: dict) -> bool:
+    """Is another machine's part of this run (still) going, as last heard?"""
+    return any(r.get("run_id") and r.get("state") != "done" for r in run.get("remote") or [])
 
 
 def _iso(t: Optional[float]) -> str:
@@ -451,6 +483,7 @@ class LaunchRuns:
         self._tasks: dict[str, asyncio.Task] = {}
         self._wake: dict[str, asyncio.Event] = {}
         self._sem: Optional[asyncio.Semaphore] = None
+        self._rpoll: dict[str, float] = {}           # run id -> when its remote parts were last polled
 
     # ---- files ------------------------------------------------------------ #
     def run_dir(self, run_id: str) -> Path:
@@ -574,10 +607,11 @@ class LaunchRuns:
                  if e["device"] in busy and e["state"] == "pending"]
         if clash:
             raise Conflict("already running in another launch: " + ", ".join(clash))
-        if not any(e["state"] == "pending" for e in entries):
-            raise PlanError("nothing to launch: " + "; ".join(
-                f"{e['device_name']}: {e.get('note') or e['state']}" for e in entries) if entries
-                else "the plan has no devices")
+        remote = (extra or {}).get("remote") or []
+        if not any(e["state"] == "pending" for e in entries) and not any(r.get("run_id") for r in remote):
+            why = [f"{e['device_name']}: {e.get('note') or e['state']}" for e in entries]
+            why += [f"{r.get('name') or r.get('node')}: {r.get('note') or 'not started'}" for r in remote]
+            raise PlanError("nothing to launch: " + "; ".join(why) if why else "the plan has no devices")
         now = _now()
         run = {"id": uuid.uuid4().hex[:12], "plan_id": plan_id or "", "name": name or "Launch",
                "state": "running", "started_at": now,
@@ -763,12 +797,14 @@ class LaunchRuns:
                     await self._finish(run, reason, deploys)
                     return
                 await self._monitor(run)
+                await self._poll_remote(run)
                 await self._reap_recorders(run)
                 # A simulator / emulator whose entry is over frees its boot
                 # slot now, so entries still waiting for one can start.
                 await self._shutdown_virtual(run, only_ended=True)
-                if not any(e["state"] in ACTIVE_ENTRY for e in run["entries"]):
-                    ran = any(e.get("launched_at") for e in run["entries"])
+                if not any(e["state"] in ACTIVE_ENTRY for e in run["entries"]) and not remote_live(run):
+                    ran = any(e.get("launched_at") for e in run["entries"]) or any(
+                        x.get("run_id") for x in run.get("remote") or [])
                     await self._finish(run, "all apps exited" if ran else "nothing launched", deploys)
                     return
                 ev = self._wake[rid]
@@ -1745,12 +1781,32 @@ class LaunchRuns:
                                "--device", t, "--pid", str(pid)], timeout=20)
         return "app stopped"
 
+    async def _poll_remote(self, run: dict, force: bool = False) -> None:
+        """Refresh the other machines' parts of a cross-machine run."""
+        if not run.get("remote") or not self.ctx.remote:
+            return
+        now = _now()
+        if not force and now - self._rpoll.get(run["id"], 0) < REMOTE_POLL_S:
+            return
+        self._rpoll[run["id"]] = now
+        before = json.dumps(run["remote"], sort_keys=True, default=str)
+        try:
+            await self.ctx.remote.poll(run)
+        except Exception as ex:
+            print(f"[launch] run {run['id']}: polling the other machines failed: {ex!r}", flush=True)
+        if json.dumps(run["remote"], sort_keys=True, default=str) != before:
+            self._save(run)
+
     async def _finish(self, run: dict, reason: str, deploys: list) -> None:
         rid = run["id"]
         run["state"] = "stopping"
         run["stop_reason"] = reason
         run["stop_requested"] = reason          # deploys still going see this and stand down
         self._save(run)
+        # The other machines' parts stop alongside this machine's.
+        remote_stop = None
+        if remote_live(run) and self.ctx.remote:
+            remote_stop = asyncio.ensure_future(self.ctx.remote.stop(run, reason))
         # Stop deploys still going (their runner is a session leader).
         for e in run["entries"]:
             if e["state"] == "deploying":
@@ -1775,6 +1831,20 @@ class LaunchRuns:
         await asyncio.gather(*[self._stop_recorder(run, e, tail=True) for e in run["entries"]
                                if e.get("rec_pid")], return_exceptions=True)
         await self._shutdown_virtual(run)
+        if remote_stop:
+            try:
+                await asyncio.wait_for(remote_stop, timeout=30)
+            except Exception as ex:
+                print(f"[launch] run {rid}: stopping the other machines' parts: {ex!r}", flush=True)
+        if run.get("remote"):
+            # Their final state, for the card: give their stop time to finish
+            # (apps stopped, logs closed), but don't hang on a machine that's gone.
+            until = _now() + REMOTE_STOP_WAIT_S
+            while True:
+                await self._poll_remote(run, force=True)
+                if not remote_live(run) or _now() >= until:
+                    break
+                await asyncio.sleep(1.0)
         run["state"] = "done"
         run["finished_at"] = _now()
         run.pop("stop_requested", None)
@@ -1782,6 +1852,7 @@ class LaunchRuns:
         self.active.pop(rid, None)
         self._tasks.pop(rid, None)
         self._wake.pop(rid, None)
+        self._rpoll.pop(rid, None)
         self.prune()
 
     async def _finish_entry(self, run: dict, e: dict, reason: str) -> None:

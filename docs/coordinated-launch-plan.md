@@ -5,9 +5,10 @@ for example *Quest + Android phone on the Mac, host + 1 client on the PC*. It
 should run with one tap, and every device's log and video should land on one
 run card and in one Playback.
 
-**Status:** phase 1 built (peer devices in the overview, `time` in
-`/api/node/info`, proxy endpoints for a peer's runs, logs and videos); phases
-2–4 planned. The single-machine pieces it builds on exist:
+**Status:** phases 1 and 2 built: a plan can include a paired machine's
+devices, one tap starts every machine's part, Stop and +15 min reach them all,
+and the Launch tab lists both machines' plans and runs, with one card per
+session grouped by machine. Phases 3 and 4 are planned. The single-machine pieces it builds on exist:
 launch plans and runs (`app/launchruns.py`), Windows clients on the PC
 (`app/winlocal.py`), pairing and forwarding between machines (`app/peers.py`).
 
@@ -101,7 +102,7 @@ breaks others. Two settings would cover this:
 | # | What | Size | Depends on |
 |---|------|------|------------|
 | 1 | Peer devices in the overview; proxy endpoints for a peer's runs, logs and videos (**done**) | S | — |
-| 2 | `node` on plan entries, machine selector in the picker, split start, stop / extend forwarding, merged run card | M–L | 1 |
+| 2 | `node` on plan entries, machine selector in the picker, split start, stop / extend forwarding, merged run card (**done**) | M–L | 1 |
 | 3 | *Start together* (ready → go barrier) and a per-entry start delay | M | 2 |
 | 4 | Cross-machine Playback (clock offset, proxied video) | M | 2 |
 
@@ -109,17 +110,28 @@ Phases 1 and 2 already give "one tap starts Android on the Mac and two
 clients on the PC". Phases 3 and 4 make the session start in step and play
 back as one.
 
-## Questions to settle before phase 2
+## Decisions (settled before phase 2)
 
-1. **Where plans live.** Should a cross-machine plan be editable from either
-   machine (plans synced between peers), or only on the machine that made
-   it? The proposal above: only there, which is simpler and has no merge
-   conflicts.
-2. **Start order.** Is "host first, clients a few seconds later" enough
-   (phase 3's delay alone), or do the clients need to wait until the host is
-   actually up? The second needs a readiness signal from the game, e.g. a
-   log line such as `[UBS] ready` that the runner watches for.
-3. **Builds.** Should *Build* on one machine be able to trigger the matching
-   build on the other, so both sides launch the same commit? Today each
-   machine builds its own targets, and a launch uses each target's latest
-   successful build.
+1. **Where plans live:** on the machine that made them. Each machine's
+   Launch tab lists its own plans and the paired machines' plans together;
+   another machine's plan runs there (it coordinates) and is edited on that
+   machine's page.
+2. **Start order:** host first, clients a few seconds later is enough. Launch
+   arguments handle any finer timing, so phase 3 is the per-entry delay
+   without a readiness signal from the game.
+3. **Builds:** not coordinated. Each repo's webhooks build each machine's
+   targets, and a launch uses each target's latest successful build. A
+   "build the latest on the other machine too" button can come later.
+
+## As built (phase 2)
+
+- An entry on another machine carries launch arguments, not a launch profile
+  name: profiles belong to the machine that saved them, so the picker turns a
+  chosen profile into its arguments.
+- Entries on another machine launch that target's latest successful build there
+  (the picker doesn't list the other machine's individual builds).
+- The coordinator's run waits, up to 60 s after stopping, for the other parts
+  to finish stopping, so its card shows how they ended.
+- A run started by another machine can't itself include a third machine's
+  devices.
+- Playback still covers one machine per run until phase 4.

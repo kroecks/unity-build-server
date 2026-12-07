@@ -259,6 +259,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .ln-badges { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
   .badge.plat { background:#1f2937; color:#d1d5db; }
   .badge.proj { background:#312e81; color:#c7d2fe; }
+  .badge.machine { background:#1f2937; color:#d1d5db; border:1px solid #374151; }
+  .run-machine { font-size:12px; color:#9ca3af; padding:8px 2px 2px; border-top:1px solid #222733; }
   .badge.build { background:#172554; color:#bfdbfe; font-family:ui-monospace,Menlo,monospace; }
   .badge.awake { background:#78350f; color:#fde68a; }
   .ln-warn { font-size:12px; color:#fbbf24; margin-top:3px; }
@@ -860,6 +862,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="proj-head">
       <b id="lmTitle">Add devices</b>
       <button class="sec" id="lmClose" style="padding:6px 10px">✕</button>
+    </div>
+    <div id="lmNodeWrap" style="display:none">
+      <label for="lmNode">Machine</label>
+      <select id="lmNode"></select>
     </div>
     <label id="lmDevLabel">Devices</label>
     <div id="lmDevices"></div>
@@ -2264,9 +2270,17 @@ let CUR_GROUP = (() => { try { return localStorage.getItem("ubs_group") || ""; }
 const groupById = id => GROUPS.find(g => g.id === id);
 const curGroup = () => groupById(CUR_GROUP);
 const inCurGroup = p => !CUR_GROUP || p.group === CUR_GROUP;
-function entriesInGroup(entries) {
+// home: the machine the plan / run belongs to ("" = this one). Another
+// machine's targets count when they build the group's repo.
+function entriesInGroup(entries, home) {
   if (!CUR_GROUP || !(entries || []).length) return true;
-  return entries.some(e => { const p = PROJS.find(x => x.id === e.project_id); return p && p.group === CUR_GROUP; });
+  const want = repoKey((curGroup() || {}).repo_url);
+  return entries.some(e => {
+    const node = entryNode(e, home);
+    if (!node) { const p = PROJS.find(x => x.id === e.project_id); return p && p.group === CUR_GROUP; }
+    const t = projOn(node, e.project_id);
+    return !!(want && t && repoKey(t.repo_url) === want);
+  });
 }
 // A project's devices: its list plus its targets' default devices.
 function groupDeviceSet(g) {
@@ -4595,7 +4609,38 @@ const lnVisible = () => $("paneLaunch").style.display !== "none";
 // A plan = devices, each with a project, a build ("" = latest successful when
 // it runs) and launch settings (a shared profile, or custom args, + keep awake),
 // plus run settings. The manifest is the plan on screen; it can run unsaved.
-const LN = { planId: "", name: "", entries: [], settings: null, saved: "", resolved: {}, plans: [], busy: {} };
+const LN = { planId: "", name: "", entries: [], settings: null, saved: "", resolved: {}, plans: [], busy: {},
+             peerPlans: {}, lastNode: "" };
+
+// ---- cross-machine plans: an entry with a `node` is a paired machine's device
+// (ids, targets and builds are that machine's). It resolves and runs there.
+const myNode = () => ((PEER.list || {}).self || {}).node_id || "";
+const lnKey = e => (e.node || "") + "|" + e.device;
+const pairedPeers = () => (PEER.list || {}).paired || [];
+const peerOv = node => PEER.ov[node] || null;
+function peerName(node) {
+  const o = peerOv(node), p = pairedPeers().find(x => x.node_id === node);
+  return (o && o.name) || (p && p.name) || "other machine";
+}
+const devOn = (node, id) => node ? ((peerOv(node) || {}).devices || []).find(d => d.id === id) : devById(id);
+const projOn = (node, id) => node ? ((peerOv(node) || {}).projects || []).find(p => p.id === id) : PROJS.find(p => p.id === id);
+// An entry's machine as seen from here, for a plan / run that lives on `home`.
+function entryNode(e, home) {
+  if (!home) return e.node || "";
+  return e.node ? (e.node === myNode() ? "" : e.node) : home;
+}
+const PLAT_LABEL = { ios: "iOS", android: "Android", windows: "Windows" };
+// Launch profiles are this machine's: an entry on another machine carries the
+// profile's arguments themselves, so what runs there is what you see here.
+function lnFlattenProfile(e) {
+  if (!e.node || !e.profile) return e;
+  const lp = lpByName(e.profile);
+  e.args = lp ? (lp.args || "") : ""; e.profile = "";
+  if (e.keep_awake_minutes == null && lp && lp.keep_awake_minutes) e.keep_awake_minutes = lp.keep_awake_minutes;
+  return e;
+}
+const machineBadge = (node, always) => node ? ` <span class="badge machine" title="On another build machine">🖥 ${esc(peerName(node))}</span>`
+  : always ? ` <span class="badge machine" title="This build machine">🖥 ${esc(((PEER.list || {}).self || {}).name || "This machine")}</span>` : "";
 const LN_DEFAULTS = { timeout_minutes: 30, install: true, capture_logs: true, stop_apps: true, shutdown_virtual: true, record_screens: false };
 const lnPlanBody = () => ({ name: $("lnName").value.trim(), entries: LN.entries, ...LN.settings });
 const lnSig = () => JSON.stringify(lnPlanBody());
@@ -4667,11 +4712,13 @@ function lnRenderEntries() {
   $("lnCount").textContent = n ? `· ${n} device${n > 1 ? "s" : ""}` : "";
   if (!n) wrap.innerHTML = `<div class="meta" style="padding:10px 0">No devices yet. <b>+ Add devices</b> picks one
     or several, the project and build to put on them, and how each launches.</div>`;
+  const cross = LN.entries.some(e => e.node);
   LN.entries.forEach((e, i) => {
-    const d = devById(e.device) || { name: e.device, kind_label: "?", platform: "" };
-    const p = PROJS.find(x => x.id === e.project_id);
-    const r = LN.resolved[e.device];
-    const plat = (d.platform || (p && p.platform) || "") === "ios" ? "iOS" : "Android";
+    const r = LN.resolved[lnKey(e)];
+    const d = devOn(e.node, e.device) || { name: (r && r.device_name) || e.device, kind_label: (r && r.kind_label) || "?",
+                                           platform: (r && r.platform) || "" };
+    const p = projOn(e.node, e.project_id) || (r && r.project_name ? { name: r.project_name, platform: r.platform } : null);
+    const plat = PLAT_LABEL[d.platform || (p && p.platform) || ""] || "";
     const buildTxt = r && r.version_label ? (e.build ? r.version_label : `latest · ${r.version_label}`)
                    : (e.build ? `build ${e.build}` : "latest build");
     const row = document.createElement("div"); row.className = "ln-entry";
@@ -4680,10 +4727,10 @@ function lnRenderEntries() {
     row.innerHTML = `
       <span class="${dotCls(d)}"></span>
       <div class="grow">
-        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind || "")}</span></div>
+        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind || "")}</span>${machineBadge(e.node, cross)}</div>
         <div class="ln-badges">
           <span class="badge proj" title="project">${esc(p ? p.name : "(deleted project)")}</span>
-          <span class="badge plat" title="platform">${plat}</span>
+          ${plat ? `<span class="badge plat" title="platform">${plat}</span>` : ""}
           <span class="badge build" title="build${r && r.commit_short ? " · " + esc(r.commit_short) : ""}">${esc(buildTxt)}</span>
           ${awake ? `<span class="badge awake" title="keep awake after launch">☀ ${awake} min</span>` : ""}
         </div>
@@ -4699,17 +4746,18 @@ function lnRenderEntries() {
     sel.onchange = () => {
       if (sel.value === LP_CUSTOM) { lnOpenModal(i); return; }
       e.profile = sel.value; e.args = ""; e.keep_awake_minutes = null;
+      lnFlattenProfile(e);
       lnChanged();
     };
     row.querySelector('[data-a="rm"]').onclick = ev => { ev.stopPropagation(); LN.entries.splice(i, 1); lnChanged(); };
     row.onclick = () => lnOpenModal(i);
     wrap.appendChild(row);
   });
-  const ready = LN.entries.filter(e => (LN.resolved[e.device] || {}).state === "pending").length;
+  const ready = LN.entries.filter(e => (LN.resolved[lnKey(e)] || {}).state === "pending").length;
   $("lnGo").disabled = !n;
   $("lnGo").textContent = !n ? "▶ Launch" : `▶ Launch on ${ready || n} device${(ready || n) > 1 ? "s" : ""}`
     + (Object.keys(LN.resolved).length && ready < n ? ` (${n - ready} skipped)` : "")
-    + (LN.entries.some(e => (LN.resolved[e.device] || {}).takeover) ? " · restarts running apps" : "");
+    + (LN.entries.some(e => (LN.resolved[lnKey(e)] || {}).takeover) ? " · restarts running apps" : "");
   lnDirty();
 }
 function lnChanged() { lnRenderEntries(); lnResolveSoon(); }
@@ -4724,7 +4772,7 @@ async function lnResolve() {
   try {
     const r = await api("POST", "/api/launch-plans/resolve", { plan: lnPlanBody() });
     if (my !== lnResolveSeq) return;
-    LN.resolved = Object.fromEntries((r.entries || []).map(x => [x.device, x]));
+    LN.resolved = Object.fromEntries((r.entries || []).map(x => [lnKey(x), x]));
     lnRenderEntries();
   } catch(e) { /* unknown device etc. — shown when saving / launching */ }
 }
@@ -4733,43 +4781,70 @@ async function lnResolve() {
 async function lnLoadPlans() {
   try { const r = await (await fetch("/api/launch-plans")).json(); LN.plans = r.plans || []; LN.busy = r.busy || {}; }
   catch(e) { LN.plans = []; }
+  // Each machine keeps its own plans; the other machines' are listed with them.
+  const peerPlans = {};
+  await Promise.all(pairedPeers().map(async p => {
+    try {
+      const r = await fetch(`/api/peers/${encodeURIComponent(p.node_id)}/launch-plans`);
+      peerPlans[p.node_id] = r.ok ? ((await r.json()).plans || []) : null;
+    } catch(e) { peerPlans[p.node_id] = null; }
+  }));
+  LN.peerPlans = peerPlans;
   lnRenderPlans();
+}
+function lnPlanDevices(pl, home) {
+  return (pl.entries || []).map(e => {
+    const node = entryNode(e, home);
+    const name = (devOn(node, e.device) || {}).name || e.device;
+    return node !== home ? `${name} (${node ? peerName(node) : (((PEER.list || {}).self || {}).name || "this machine")})` : name;
+  });
 }
 function lnRenderPlans() {
   const wrap = $("lnPlans"); wrap.innerHTML = "";
-  const plans = LN.plans.filter(pl => entriesInGroup(pl.entries));
-  if (LN.plans.length && !plans.length) {
+  const all = [...LN.plans.map(pl => ({ pl, home: "" })),
+               ...Object.entries(LN.peerPlans || {}).flatMap(([node, ps]) => (ps || []).map(pl => ({ pl, home: node })))];
+  const plans = all.filter(x => entriesInGroup(x.pl.entries, x.home));
+  if (all.length && !plans.length) {
     wrap.innerHTML = `<div class="card meta">No saved plans use ${esc((curGroup() || {}).name || "this group")}'s projects
-      (${LN.plans.length} in other groups — pick “All groups” to see them).</div>`;
+      (${all.length} in other groups — pick “All groups” to see them).</div>`;
     return;
   }
-  if (!LN.plans.length) {
+  if (!all.length) {
     wrap.innerHTML = '<div class="card meta">No saved plans. Build a manifest below and Save it to run it again with one tap.</div>';
     return;
   }
-  for (const pl of plans) {
+  for (const { pl, home } of plans) {
     const el = document.createElement("div");
-    el.className = "card ln-plan" + (pl.id === LN.planId ? " current" : "");
+    const mine = !home;
+    el.className = "card ln-plan" + (mine && pl.id === LN.planId ? " current" : "");
     el.style.padding = "10px 12px";
     const n = (pl.entries || []).length;
-    const devs = (pl.entries || []).map(e => (devById(e.device) || {}).name || e.device);
+    const peer = pairedPeers().find(x => x.node_id === home) || {};
     el.innerHTML = `
       <div class="grow">
-        <div><b>${esc(pl.name)}</b> ${pl.id === LN.planId ? '<span class="badge">editing</span>' : ""}</div>
+        <div><b>${esc(pl.name)}</b>${mine ? "" : machineBadge(home)} ${mine && pl.id === LN.planId ? '<span class="badge">editing</span>' : ""}</div>
         <div class="meta">${n} device${n === 1 ? "" : "s"} · auto-stop ${fmtMins(pl.timeout_minutes || 30)}
-          ${pl.install === false ? " · launch only" : ""}${pl.last_run ? ` · last run ${ago(pl.last_run.at)}` : ""}</div>
-        <div class="meta" style="word-break:normal">${esc(devs.join(", "))}</div>
+          ${pl.install === false ? " · launch only" : ""}${pl.last_run ? ` · last run ${ago(pl.last_run.at)}` : ""}
+          ${mine ? "" : ` · saved on ${esc(peerName(home))}`}</div>
+        <div class="meta" style="word-break:normal">${esc(lnPlanDevices(pl, home).join(", "))}</div>
       </div>
-      <button class="sec" data-a="edit">Edit</button>
+      ${mine ? `<button class="sec" data-a="edit">Edit</button>`
+             : `<a href="${peerUrl(peer.url, "/#launch")}" target="_blank" title="Plans are edited on the machine that saved them"><button class="sec">Edit on ${esc(peerName(home))} ↗</button></a>`}
       <button data-a="run" ${n ? "" : "disabled"}>▶ Run</button>`;
-    el.querySelector('[data-a="edit"]').onclick = () => {
+    const ed = el.querySelector('[data-a="edit"]');
+    if (ed) ed.onclick = () => {
       if (lnSig() !== LN.saved && LN.entries.length && !confirm("Discard the unsaved changes in the manifest?")) return;
       lnLoadPlan(pl); $("lnManifest").scrollIntoView({ behavior: "smooth" });
     };
     const rb = el.querySelector('[data-a="run"]');
     rb.onclick = async () => {
       rb.disabled = true; rb.textContent = "Starting…";
-      try { const run = await api("POST", `/api/launch-plans/${pl.id}/run`); lnShowRun(run.id); lnLoadRuns(); lnLoadPlans(); }
+      try {
+        const url = mine ? `/api/launch-plans/${pl.id}/run`
+                         : `/api/peers/${encodeURIComponent(home)}/launch-plans/${encodeURIComponent(pl.id)}/run`;
+        const run = await api("POST", url);
+        lnShowRun(run.id, home); lnLoadRuns(); lnLoadPlans();
+      }
       catch(e) { alert("Couldn't start " + pl.name + ": " + e.message); }
       finally { rb.disabled = false; rb.textContent = "▶ Run"; }
     };
@@ -4805,10 +4880,12 @@ $("lnNew").onclick = () => {
 };
 $("lnGo").onclick = async () => {
   $("lnErr").textContent = "";
-  const skipped = LN.entries.filter(e => LN.resolved[e.device] && LN.resolved[e.device].state !== "pending");
+  const res = e => LN.resolved[lnKey(e)];
+  const skipped = LN.entries.filter(e => res(e) && res(e).state !== "pending");
   if (skipped.length && skipped.length < LN.entries.length
       && !confirm(`${skipped.length} device(s) will be skipped:\n` + skipped.map(e =>
-           `• ${(devById(e.device) || {}).name || e.device}: ${LN.resolved[e.device].note}`).join("\n") + "\n\nLaunch the rest?")) return;
+           `• ${res(e).device_name || (devOn(e.node, e.device) || {}).name || e.device}${e.node ? ` (${peerName(e.node)})` : ""}: ${res(e).note}`).join("\n")
+           + "\n\nLaunch the rest?")) return;
   $("lnGo").disabled = true; $("lnGo").textContent = "Starting…";
   try {
     const run = await api("POST", "/api/launch-runs", { plan_id: LN.planId, plan: lnPlanBody() });
@@ -4825,30 +4902,64 @@ $("lnGo").onclick = async () => {
 function lnOpenModal(editIdx) {
   const editing = editIdx != null;
   const cur = editing ? LN.entries[editIdx] : null;
-  const inPlan = new Set(LN.entries.map(e => e.device));
+  const inPlan = new Set(LN.entries.map(lnKey));
+  // Which machine's devices: this one, or a paired one (its devices, targets
+  // and builds; it resolves and runs them).
+  let node = editing ? (cur.node || "") : (pairedPeers().some(p => p.node_id === LN.lastNode) ? LN.lastNode : "");
   const picked = new Set(editing ? [cur.device] : []);
-  let proj = editing ? PROJS.find(p => p.id === cur.project_id) : null;
+  const projList = () => node ? ((peerOv(node) || {}).projects || []) : PROJS;
+  let proj = editing ? projList().find(p => p.id === cur.project_id) : null;
   let build = editing ? cur.build : "";
   let row = editing ? lnToRow(cur) : { choice: "", args: "", awake: 0 };
   let seq = 0;
-  $("lmTitle").textContent = editing ? `${(devById(cur.device) || {}).name || cur.device}` : "Add devices";
+  $("lmTitle").textContent = editing ? `${(devOn(cur.node, cur.device) || {}).name || cur.device}${cur.node ? " · " + peerName(cur.node) : ""}` : "Add devices";
   $("lmDevLabel").style.display = editing ? "none" : "block";
   $("lmRemove").style.display = editing ? "" : "none";
   $("lmErr").textContent = "";
 
-  const devs = () => [...picked].map(devById).filter(Boolean);
-  const okProjects = () => PROJS.filter(p => !p.onboard_state && devs().length && devs().every(d => compatible(p, d)));
+  const devs = () => [...picked].map(id => devOn(node, id)).filter(Boolean);
+  // Another machine's targets of the repos in this group / manifest come first.
+  const repoRank = () => {
+    const keys = new Set();
+    if (CUR_GROUP) keys.add(repoKey((curGroup() || {}).repo_url));
+    for (const e of LN.entries) { const t = projOn(e.node, e.project_id); if (t && t.repo_url) keys.add(repoKey(t.repo_url)); }
+    for (const p of PROJS) if (!CUR_GROUP || p.group === CUR_GROUP) if (p.repo_url && !node) keys.add(repoKey(p.repo_url));
+    keys.delete("");
+    return t => keys.has(repoKey(t.repo_url)) ? 0 : 1;
+  };
+  const okProjects = () => {
+    const ps = projList().filter(p => !p.onboard_state && devs().length && devs().every(d => compatible(p, d)));
+    if (!node) return ps;
+    const rank = repoRank();
+    return ps.map((p, i) => [rank(p), i, p]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]);
+  };
+  const drawNode = () => {
+    const peers = pairedPeers();
+    $("lmNodeWrap").style.display = editing || !peers.length ? "none" : "block";
+    const me = ((PEER.list || {}).self || {}).name || "This machine";
+    $("lmNode").innerHTML = `<option value="">${esc(me)} (this machine)</option>` + peers.map(p => {
+      const ov = peerOv(p.node_id);
+      const off = ov ? !ov.online : p.online === false;
+      return `<option value="${esc(p.node_id)}">${esc(p.name)}${off ? " — offline" : ""}</option>`;
+    }).join("");
+    $("lmNode").value = node;
+  };
   const drawDevices = () => {
     const wrap = $("lmDevices"); wrap.innerHTML = "";
     if (editing) return;
-    const list = DEVS.filter(d => !inPlan.has(d.id));
-    if (!list.length) wrap.innerHTML = '<div class="meta">Every known device is already in the manifest.</div>';
+    const ov = node ? peerOv(node) : null;
+    if (node && !ov) { wrap.innerHTML = `<div class="meta">Loading ${esc(peerName(node))}'s devices…</div>`; return; }
+    if (node && !ov.online) { wrap.innerHTML = `<div class="meta">${esc(peerName(node))} isn't answering${ov.error ? ": " + esc(ov.error) : ""}.</div>`; return; }
+    const all = node ? (ov.devices || []) : DEVS;
+    const list = all.filter(d => !inPlan.has((node || "") + "|" + d.id));
+    if (!list.length) wrap.innerHTML = `<div class="meta">${all.length ? "Every known device is already in the manifest."
+      : node ? `${esc(peerName(node))} has no devices yet${ov.devices_error ? " (" + esc(ov.devices_error) + ")" : ""}.` : "No devices."}</div>`;
     for (const d of list) {
-      const busy = LN.busy[d.id];
+      const busy = node ? "" : LN.busy[d.id];
       const lab = document.createElement("label"); lab.className = "pick";
       lab.innerHTML = `<input type="checkbox" ${picked.has(d.id) ? "checked" : ""}>
         <span class="${dotCls(d)}"></span>
-        <div class="grow" style="flex:1"><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label)}</span>
+        <div class="grow" style="flex:1"><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind || "")}</span>
           <div class="meta">${esc(devState(d))}${busy ? ` · in launch run “${esc(busy)}”` : ""}</div></div>`;
       lab.querySelector("input").onchange = ev => { ev.target.checked ? picked.add(d.id) : picked.delete(d.id); drawProject(); };
       wrap.appendChild(lab);
@@ -4862,23 +4973,31 @@ function lnOpenModal(editIdx) {
       build = "";
     }
     $("lmProject").innerHTML = ps.length ? ps.map(p => `<option value="${esc(p.id)}" ${p === proj ? "selected" : ""}>${esc(p.name)}</option>`).join("")
-      : `<option value="">${picked.size ? "No project deploys to all of these devices" : "Tick a device first"}</option>`;
+      : `<option value="">${picked.size ? "No target deploys to all of these devices" : "Tick a device first"}</option>`;
     $("lmProject").disabled = !ps.length;
     const mixed = new Set(devs().map(d => d.platform)).size > 1;
-    $("lmProjNote").textContent = mixed ? "Devices of different platforms (iOS / Android / Windows) need different targets — add them separately." : "";
+    $("lmProjNote").textContent = mixed ? "Devices of different platforms (iOS / Android / Windows) need different targets — add them separately."
+      : node ? `${peerName(node)}'s targets` + (proj && repoRank()(proj) === 0 ? " · same repo as this plan" : "") : "";
     drawLaunch(); loadBuilds();
   };
   const drawLaunch = () => {
     $("lmLaunch").innerHTML = "";
     const lr = launchRow(row); lr.style.padding = "0"; lr.style.borderBottom = "none";
     $("lmLaunch").appendChild(lr);
-    $("lmAwakeNote").textContent = devs().some(d => d.platform === "ios")
-      ? "iOS: launch args are passed as the app's command line; keep awake doesn't apply (set Auto-Lock → Never)." : "";
+    $("lmAwakeNote").textContent = [
+      devs().some(d => d.platform === "ios") ? "iOS: launch args are passed as the app's command line; keep awake doesn't apply (set Auto-Lock → Never)." : "",
+      node ? `A launch profile is sent to ${peerName(node)} as its arguments.` : ""].filter(Boolean).join(" ");
   };
   const loadBuilds = async () => {
     const my = ++seq;
     const sel = $("lmBuild");
     if (!proj) { sel.innerHTML = "<option value=''>—</option>"; sel.disabled = true; update(); return; }
+    if (node) {
+      // Another machine launches its own latest successful build of the target.
+      sel.innerHTML = `<option value="">Latest successful build on ${esc(peerName(node))} when it runs</option>`
+        + (build ? `<option value="${esc(build)}">build ${esc(build)}</option>` : "");
+      sel.value = build || ""; sel.disabled = !build; update(); return;
+    }
     sel.innerHTML = "<option>Loading…</option>"; sel.disabled = true;
     let list = [];
     try {
@@ -4898,7 +5017,12 @@ function lnOpenModal(editIdx) {
     $("lmGo").disabled = !picked.size || !proj;
     $("lmGo").textContent = editing ? "Save" : picked.size > 1 ? `Add ${picked.size} devices` : "Add";
   };
-  $("lmProject").onchange = () => { proj = PROJS.find(p => p.id === $("lmProject").value) || null; build = ""; loadBuilds(); };
+  $("lmNode").onchange = async () => {
+    node = $("lmNode").value; LN.lastNode = node; picked.clear(); proj = null; build = "";
+    drawDevices(); drawProject();
+    if (node) { await loadPeers(true); if ($("lmNode").value === node) { drawNode(); drawDevices(); drawProject(); } }
+  };
+  $("lmProject").onchange = () => { proj = projList().find(p => p.id === $("lmProject").value) || null; build = ""; loadBuilds(); };
   $("lmBuild").onchange = () => { build = $("lmBuild").value; };
   const close = () => { $("lnModal").style.display = "none"; seq++; };
   $("lmClose").onclick = close;
@@ -4906,18 +5030,21 @@ function lnOpenModal(editIdx) {
   $("lmRemove").onclick = () => { LN.entries.splice(editIdx, 1); close(); lnChanged(); };
   $("lmGo").onclick = () => {
     if (!proj) return;
+    const base = id => ({ ...(node ? { node } : {}), device: id, project_id: proj.id, build });
     if (editing) {
-      Object.assign(cur, lnFromRow(row, { device: cur.device, project_id: proj.id, build }));
+      const next = lnFlattenProfile(lnFromRow(row, base(cur.device)));
+      for (const k of Object.keys(cur)) delete cur[k];
+      Object.assign(cur, next);
     } else {
-      for (const id of picked) LN.entries.push(lnFromRow(row, { device: id, project_id: proj.id, build }));
+      for (const id of picked) LN.entries.push(lnFlattenProfile(lnFromRow(row, base(id))));
     }
     close(); lnChanged();
   };
-  drawDevices(); drawProject();
+  drawNode(); drawDevices(); drawProject();
   $("lnModal").style.display = "flex";
 }
 $("lnAdd").onclick = () => {
-  if (!DEVS.length) { alert("No devices known yet — plug one in or add one over WiFi (Devices, above)."); return; }
+  if (!DEVS.length && !pairedPeers().length) { alert("No devices known yet — plug one in or add one over WiFi (Devices, above)."); return; }
   lnOpenModal(null);
 };
 
@@ -4925,54 +5052,104 @@ $("lnAdd").onclick = () => {
 const RUN_ICON = { pending: "…", deploying: "⇣", running: "●", exited: "⏏", stopped: "■", failed: "✕", skipped: "–" };
 const RUN_TEXT = { pending: "waiting", deploying: "deploying", running: "running", exited: "app exited",
                    stopped: "stopped", failed: "failed", skipped: "skipped" };
-let LN_RUNS = { active: [], recent: [] }, lnShownRun = "", lnLinkedRun = null;
+let LN_RUNS = { active: [], recent: [] }, lnShownRun = "", lnShownNode = "", lnLinkedRun = null;
+// Paired machines' runs (node id -> {active, recent}), listed with this one's.
+let LN_PEER_RUNS = {};
+const runBase = (r, home) => home ? `/api/peers/${encodeURIComponent(home)}/launch-runs/${encodeURIComponent(r.id)}`
+                                  : `/api/launch-runs/${r.id}`;
+// Every device of a run, with the machine it's on (as seen from here) and the
+// URL its logs / videos are read from.
+function runParts(r, home) {
+  const parts = [{ node: home, name: home ? peerName(home) : "", base: runBase(r, home), entries: r.entries || [], rem: null }];
+  for (const rem of r.remote || []) {
+    const node = rem.node === myNode() ? "" : rem.node;
+    const base = !rem.run_id ? "" : node ? `/api/peers/${encodeURIComponent(node)}/launch-runs/${encodeURIComponent(rem.run_id)}`
+                                          : `/api/launch-runs/${rem.run_id}`;
+    parts.push({ node, name: rem.name || peerName(node), base, entries: rem.entries || [], rem });
+  }
+  // A run started here with only another machine's devices: no empty "this machine" part.
+  return parts.length > 1 && !parts[0].entries.length ? parts.slice(1) : parts;
+}
+const runAllEntries = (r, home) => runParts(r, home).flatMap(pt => pt.entries.map(e => ({ ...e, node: pt.node || undefined })));
 async function lnLoadRuns() {
   try { LN_RUNS = await (await fetch("/api/launch-runs")).json(); } catch(e) { return; }
   const n = LN_RUNS.active.length;
   $("mtLaunchBadge").style.display = n ? "inline" : "none";
   $("mtLaunchBadge").textContent = `● ${n}`;
   if (!lnVisible()) return;
+  const peerRuns = {};
+  await Promise.all(pairedPeers().map(async p => {
+    try {
+      const r = await fetch(`/api/peers/${encodeURIComponent(p.node_id)}/launch-runs?limit=20`);
+      if (r.ok) peerRuns[p.node_id] = await r.json();
+    } catch(e) {}
+  }));
+  LN_PEER_RUNS = peerRuns;
   scrRender();
+  const me = myNode();
+  // A part another machine started is shown inside that machine's run card;
+  // listed on its own only while that card can't be shown here.
+  const listed = new Set();
+  for (const [node, rs] of Object.entries(peerRuns)) for (const r of [...rs.active, ...rs.recent]) listed.add(node + "|" + r.id);
+  const mergedAway = (r, home) => {
+    const par = r.parent;
+    if (!par || !par.node_id) return false;
+    if (par.node_id === me) return !home ? false : true;         // our own coordinated run holds it
+    return listed.has(par.node_id + "|" + par.run_id);
+  };
+  const runs = list => list.filter(x => !mergedAway(x.r, x.home) && entriesInGroup(runAllEntries(x.r, x.home), ""));
+  const act = runs([...LN_RUNS.active.map(r => ({ r, home: "" })),
+                    ...Object.entries(peerRuns).flatMap(([node, rs]) => (rs.active || []).map(r => ({ r, home: node })))]);
   const wrap = $("lnRunsActive"); wrap.innerHTML = "";
-  const act = LN_RUNS.active.filter(r => entriesInGroup(r.entries));
-  for (const r of act) wrap.appendChild(lnRunCard(r));
-  if (act.length < n) {
+  for (const x of act) wrap.appendChild(lnRunCard(x.r, x.home));
+  const nAll = LN_RUNS.active.length + Object.values(peerRuns).reduce((a, rs) => a + (rs.active || []).length, 0);
+  if (CUR_GROUP && act.length < nAll) {
     const m = document.createElement("div"); m.className = "meta";
-    m.textContent = `${n - act.length} run(s) going in other groups — “All groups” shows them.`;
+    m.textContent = `Other runs are going in other groups — “All groups” shows them.`;
     wrap.appendChild(m);
   }
   // A finished run picked from the list (or one that just ended) stays open below.
-  const shown = lnShownRun && !LN_RUNS.active.some(r => r.id === lnShownRun)
-    ? (LN_RUNS.recent.find(r => r.id === lnShownRun)
-       || (lnLinkedRun && lnLinkedRun.id === lnShownRun ? lnLinkedRun : null)) : null;
+  const isActive = act.some(x => x.r.id === lnShownRun && x.home === lnShownNode);
+  const recentAll = [...LN_RUNS.recent.map(r => ({ r, home: "" })),
+                     ...Object.entries(peerRuns).flatMap(([node, rs]) => (rs.recent || []).map(r => ({ r, home: node })))]
+    .sort((a, b) => (b.r.started_at || 0) - (a.r.started_at || 0));
+  let shown = null;
+  if (lnShownRun && !isActive) {
+    shown = recentAll.find(x => x.r.id === lnShownRun && x.home === lnShownNode)
+      || (lnLinkedRun && lnLinkedRun.id === lnShownRun && !lnShownNode ? { r: lnLinkedRun, home: "" } : null);
+  }
   $("lnRunView").innerHTML = "";
-  if (shown) $("lnRunView").appendChild(lnRunCard(shown));
+  if (shown) $("lnRunView").appendChild(lnRunCard(shown.r, shown.home));
   const rec = $("lnRecent"); rec.innerHTML = "";
-  const recent = LN_RUNS.recent.filter(r => r !== shown && entriesInGroup(r.entries));
-  if (!n && !recent.length && !shown) rec.innerHTML = '<div class="meta" style="padding:8px 0">No runs yet.</div>';
+  const recent = runs(recentAll).filter(x => x !== shown).slice(0, 30);
+  if (!act.length && !recent.length && !shown) rec.innerHTML = '<div class="meta" style="padding:8px 0">No runs yet.</div>';
   if (recent.length) rec.innerHTML = '<div class="thead">Recent runs</div>';
-  for (const r of recent) {
+  for (const { r, home } of recent) {
     const el = document.createElement("div"); el.className = "run-recent";
     const c = {};
-    for (const e of r.entries) c[e.state] = (c[e.state] || 0) + 1;
+    const ents = runAllEntries(r, home);
+    for (const e of ents) c[e.state] = (c[e.state] || 0) + 1;
     const sum = Object.entries(c).map(([k, v]) => `${RUN_ICON[k] || ""}${v} ${RUN_TEXT[k] || k}`).join(" · ");
-    el.innerHTML = `<div class="grow"><b>${esc(r.name)}</b> <span class="meta">${esc(r.started_iso)}</span>
+    const machines = new Set(ents.map(e => e.node || ""));
+    const where = home ? machineBadge(home) : machines.size > 1 ? ` <span class="badge machine">🖥 ${machines.size} machines</span>` : "";
+    el.innerHTML = `<div class="grow"><b>${esc(r.name)}</b>${where} <span class="meta">${esc(r.started_iso)}</span>
         <div class="meta" style="margin-top:0">${esc(r.stop_reason || "")} · ${esc(sum)}</div></div>
-      ${r.entries.some(e => (e.recordings || []).length || e.device_bytes)
+      ${!home && r.entries.some(e => (e.recordings || []).length || e.device_bytes)
         ? `<button class="sec" data-a="play" title="Play back every device's screen and log on one timeline">▶</button>` : ""}
-      <a href="/api/launch-runs/${r.id}/zip" title="Download every log of this run"><button class="sec">⤓ Logs</button></a>
-      <button class="sec" data-a="rm" title="Delete this run and its logs">✕</button>`;
-    el.querySelector(".grow").onclick = () => { lnShownRun = r.id; lnLoadRuns(); };
+      <a href="${runBase(r, home)}/zip" title="Download every log of this run"><button class="sec">⤓ Logs</button></a>
+      ${home ? "" : `<button class="sec" data-a="rm" title="Delete this run and its logs">✕</button>`}`;
+    el.querySelector(".grow").onclick = () => { lnShownRun = r.id; lnShownNode = home; lnLoadRuns(); };
     const pl = el.querySelector('[data-a="play"]');
     if (pl) pl.onclick = () => pbOpen(r.id);
-    el.querySelector('[data-a="rm"]').onclick = async () => {
+    const rm = el.querySelector('[data-a="rm"]');
+    if (rm) rm.onclick = async () => {
       if (!confirm(`Delete the run “${r.name}” (${r.started_iso}) and its logs?`)) return;
       try { await api("DELETE", `/api/launch-runs/${r.id}`); lnLoadRuns(); } catch(e) { alert("Delete failed: " + e.message); }
     };
     rec.appendChild(el);
   }
 }
-function lnShowRun(id) { lnShownRun = id; }
+function lnShowRun(id, home) { lnShownRun = id; lnShownNode = home || ""; }
 
 // ---- 📺 Screens: every running simulator / emulator at a glance ------------ //
 // A tile per booted simulator / emulator with its screen, refreshed every few
@@ -5237,76 +5414,101 @@ async function lnOpenRunLink(id, idx) {
   let r;
   try { r = await api("GET", `/api/launch-runs/${id}`); }
   catch(e) { alert("That run's logs are gone (old runs are pruned): " + e.message); return; }
-  lnLinkedRun = r; lnShownRun = id;
+  lnLinkedRun = r; lnShownRun = id; lnShownNode = "";
   await lnLoadRuns();
   const e = idx != null ? r.entries.find(x => x.idx === idx)
     : (r.entries.find(x => x.device_bytes) || r.entries[0]);
   if (e) lnOpenLog(r, e, e.device_bytes || e.state === "running" ? "device" : "deploy");
 }
-function lnRunCard(r) {
+function lnRunCard(r, home) {
+  home = home || "";
   const el = document.createElement("div"); el.className = "card";
   const live = r.state !== "done";
   const left = r.remaining_s;
+  const base = runBase(r, home);
+  const parts = runParts(r, home);
+  const cross = (r.remote || []).length > 0 || !!home;
+  const par = r.parent && r.parent.node_id
+    ? ` <span class="meta">· started by ${esc(r.parent.node_id === myNode() ? "this machine" : (r.parent.name || peerName(r.parent.node_id)))}</span>` : "";
   el.innerHTML = `
     <div class="run-head">
-      <div style="min-width:0"><b>${esc(r.name)}</b>${r.build_id
+      <div style="min-width:0"><b>${esc(r.name)}</b>${home ? machineBadge(home) : ""}${par}${r.build_id && !home
           ? ` <a href="#build=${encodeURIComponent(r.build_id)}" class="hint" title="Open the build that deployed this">build log</a>` : ""}
         <span class="st-badge ${live ? (r.state === "stopping" ? "stopping" : "running") : ""}">${live ? (r.state === "stopping" ? "stopping…" : "● live") : "finished"}</span>
         <div class="meta">started ${esc(r.started_iso)}${live && left != null
-          ? ` · auto-stop in <b>${fmtDur(left)}</b> (${fmtClock(r.deadline)})`
+          ? ` · auto-stop in <b>${fmtDur(left)}</b>${home ? "" : ` (${fmtClock(r.deadline)})`}`
           : r.finished_iso ? ` · ended ${esc(r.finished_iso.slice(11))} · ${esc(r.stop_reason || "")}` : ""}</div></div>
       <span>
-        ${live ? `<button class="sec" data-a="ext" title="Push the auto-stop back 15 minutes">+15 min</button>
+        ${live ? `<button class="sec" data-a="ext" title="Push the auto-stop back 15 minutes${cross ? " (on every machine)" : ""}">+15 min</button>
                   <button class="danger" data-a="stop">■ Stop</button>` : `<button class="sec" data-a="hide">✕</button>`}
-        ${r.entries.some(e => (e.recordings || []).length || e.device_bytes)
-          ? `<button class="sec" data-a="play" title="Play back every device's screen and log on one timeline">▶ Playback</button>` : ""}
-        <a href="/api/launch-runs/${r.id}/zip"><button class="sec" title="Download every log of this run">⤓ Logs</button></a>
+        ${!home && r.entries.some(e => (e.recordings || []).length || e.device_bytes)
+          ? `<button class="sec" data-a="play" title="Play back this machine's screens and logs on one timeline">▶ Playback</button>` : ""}
+        <a href="${base}/zip"><button class="sec" title="Download every log of this run${parts.length > 1 ? " on this machine" : ""}">⤓ Logs</button></a>
       </span>
     </div>`;
-  for (const e of r.entries) {
-    const d = document.createElement("div"); d.className = "run-dev";
-    const plat = e.platform === "ios" ? "iOS" : "Android";
-    const launch = e.profile || (e.args ? "custom" : "no args");
-    d.innerHTML = `
-      <span class="st-badge ${e.state}">${RUN_ICON[e.state] || ""} ${RUN_TEXT[e.state] || e.state}</span>
-      <div class="grow">
-        <div><b>${esc(e.device_name)}</b> <span class="badge">${esc(e.kind_label || e.kind)}</span></div>
-        <div class="ln-badges">
-          <span class="badge proj">${esc(e.project_name)}</span><span class="badge plat">${plat}</span>
-          <span class="badge build" title="${esc(e.commit_short || "")}">${esc(e.version_label || (r.settings.install ? "—" : "installed build"))}</span>
-          <span class="badge" title="${esc(e.args || "")}">▶ ${esc(launch)}</span>
-          ${e.keep_awake_minutes ? `<span class="badge awake">☀ ${e.keep_awake_minutes} min</span>` : ""}
+  for (const pt of parts) {
+    if ((r.remote || []).length) {
+      const h = document.createElement("div"); h.className = "run-machine";
+      const rem = pt.rem;
+      const st = rem ? (rem.state === "skipped" ? "not started" : rem.state === "done" ? (rem.stop_reason || "finished") : rem.state) : "";
+      h.innerHTML = `🖥 <b>${esc(pt.node ? pt.name : (((PEER.list || {}).self || {}).name || "This machine"))}</b>`
+        + (st ? ` · ${esc(st)}` : "") + (rem && rem.note ? ` · ${esc(rem.note)}` : "")
+        + (rem && rem.error ? ` · <span style="color:#fca5a5">${esc(rem.error)}</span>` : "")
+        + (rem && rem.run_id ? ` · <a href="${pt.base}/zip">⤓ its logs</a>` : "");
+      el.appendChild(h);
+    }
+    for (const e0 of pt.entries) {
+      const e = { ...e0, _base: pt.base };
+      const elive = live || (pt.rem && pt.rem.state !== "done");
+      const settings = r.settings || {};
+      const d = document.createElement("div"); d.className = "run-dev";
+      const plat = PLAT_LABEL[e.platform] || "";
+      const launch = e.profile || (e.args ? "custom" : "no args");
+      d.innerHTML = `
+        <span class="st-badge ${e.state}">${RUN_ICON[e.state] || ""} ${RUN_TEXT[e.state] || e.state}</span>
+        <div class="grow">
+          <div><b>${esc(e.device_name)}</b> <span class="badge">${esc(e.kind_label || e.kind)}</span></div>
+          <div class="ln-badges">
+            <span class="badge proj">${esc(e.project_name)}</span>${plat ? `<span class="badge plat">${plat}</span>` : ""}
+            <span class="badge build" title="${esc(e.commit_short || "")}">${esc(e.version_label || (settings.install ? "—" : "installed build"))}</span>
+            <span class="badge" title="${esc(e.args || "")}">▶ ${esc(launch)}</span>
+            ${e.keep_awake_minutes ? `<span class="badge awake">☀ ${e.keep_awake_minutes} min</span>` : ""}
+          </div>
+          ${e.note ? `<div class="meta">${esc(e.note)}</div>` : ""}
         </div>
-        ${e.note ? `<div class="meta">${esc(e.note)}</div>` : ""}
-      </div>
-      <span style="display:flex; flex-direction:column; gap:4px; flex:0 0 auto">
-        ${e.device_bytes || (live && e.state === "running" && r.settings.capture_logs)
-          ? `<button class="sec" data-log="device">📜 Log${e.device_bytes ? ` · ${fmtBytes(e.device_bytes)}` : ""}</button>` : ""}
-        ${e.deploy_bytes ? `<button class="sec" data-log="deploy">Deploy log</button>` : ""}
-        ${e.crash_bytes ? `<button class="sec" data-log="crash" style="color:#fca5a5">Crash</button>` : ""}
-        ${(e.recordings || []).map(g => `<a href="/api/launch-runs/${r.id}/recordings/${e.idx}/${g.n}" target="_blank"
-             title="${g.complete === false ? "The recorder didn't finish this file cleanly; it may not play. " : ""}Opens the video (⤓ in the player to save)"><button class="sec">${
-             e.recording && g === e.recordings[e.recordings.length - 1] ? "● Rec" : "🎥 Video"}${
-             e.recordings.length > 1 ? ` ${g.n}` : ""}${g.bytes ? ` · ${fmtBytes(g.bytes)}` : ""}${g.complete === false ? " ⚠" : ""}</button></a>`).join("")}
-        ${e.record_bytes ? `<button class="sec" data-log="record" title="${esc(e.rec_skipped || "The screen recorder's output")}">${e.rec_skipped && !(e.recordings || []).length ? "🎥 not recorded" : "Rec log"}</button>` : ""}
-      </span>`;
-    d.querySelectorAll("[data-log]").forEach(b => b.onclick = () => lnOpenLog(r, e, b.dataset.log));
-    el.appendChild(d);
+        <span style="display:flex; flex-direction:column; gap:4px; flex:0 0 auto">
+          ${pt.base && (e.device_bytes || (elive && e.state === "running" && settings.capture_logs))
+            ? `<button class="sec" data-log="device">📜 Log${e.device_bytes ? ` · ${fmtBytes(e.device_bytes)}` : ""}</button>` : ""}
+          ${pt.base && e.deploy_bytes ? `<button class="sec" data-log="deploy">Deploy log</button>` : ""}
+          ${pt.base && e.crash_bytes ? `<button class="sec" data-log="crash" style="color:#fca5a5">Crash</button>` : ""}
+          ${pt.base ? (e.recordings || []).map(g => `<a href="${pt.base}/recordings/${e.idx}/${g.n}" target="_blank"
+               title="${g.complete === false ? "The recorder didn't finish this file cleanly; it may not play. " : ""}Opens the video (⤓ in the player to save)"><button class="sec">${
+               e.recording && g === e.recordings[e.recordings.length - 1] ? "● Rec" : "🎥 Video"}${
+               e.recordings.length > 1 ? ` ${g.n}` : ""}${g.bytes ? ` · ${fmtBytes(g.bytes)}` : ""}${g.complete === false ? " ⚠" : ""}</button></a>`).join("") : ""}
+          ${pt.base && e.record_bytes ? `<button class="sec" data-log="record" title="${esc(e.rec_skipped || "The screen recorder's output")}">${e.rec_skipped && !(e.recordings || []).length ? "🎥 not recorded" : "Rec log"}</button>` : ""}
+        </span>`;
+      d.querySelectorAll("[data-log]").forEach(b => b.onclick = () => lnOpenLog(r, e, b.dataset.log));
+      el.appendChild(d);
+    }
   }
   const ext = el.querySelector('[data-a="ext"]');
-  if (ext) ext.onclick = async () => { try { await api("POST", `/api/launch-runs/${r.id}/extend`, { minutes: 15 }); lnLoadRuns(); }
-                                       catch(e) { alert("Couldn't extend: " + e.message); } };
+  if (ext) ext.onclick = async () => {
+    try {
+      const res = await api("POST", `${home ? `/api/peers/${encodeURIComponent(home)}/launch-runs/${encodeURIComponent(r.id)}` : `/api/launch-runs/${r.id}`}/extend`, { minutes: 15 });
+      if ((res.remote_problems || []).length) alert("Extended here, but not everywhere:\n" + res.remote_problems.join("\n"));
+      lnLoadRuns();
+    } catch(e) { alert("Couldn't extend: " + e.message); } };
   const stop = el.querySelector('[data-a="stop"]');
   if (stop) stop.onclick = async () => {
-    if (!confirm(`Stop “${r.name}” now?` + (r.settings.stop_apps ? " The apps are stopped too." : ""))) return;
+    if (!confirm(`Stop “${r.name}” now${cross ? " on every machine" : ""}?` + ((r.settings || {}).stop_apps ? " The apps are stopped too." : ""))) return;
     stop.disabled = true;
-    try { await api("POST", `/api/launch-runs/${r.id}/stop`); lnShownRun = r.id; lnLoadRuns(); }
+    try { await api("POST", `${base}/stop`); lnShowRun(r.id, home); lnLoadRuns(); }
     catch(e) { alert("Stop failed: " + e.message); stop.disabled = false; }
   };
   const play = el.querySelector('[data-a="play"]');
   if (play) play.onclick = () => pbOpen(r.id);
   const hide = el.querySelector('[data-a="hide"]');
-  if (hide) hide.onclick = () => { lnShownRun = ""; lnLoadRuns(); };
+  if (hide) hide.onclick = () => { lnShownRun = ""; lnShownNode = ""; lnLoadRuns(); };
   return el;
 }
 
@@ -5336,7 +5538,7 @@ async function lnApplyFilter() {
   $("lnLogState").textContent = "searching the whole log…";
   try {
     const q = new URLSearchParams({ kind, show, hide });
-    const txt = await (await fetch(`/api/launch-runs/${r.id}/logs/${e.idx}/raw?${q}`)).text();
+    const txt = await (await fetch(`${e._base || `/api/launch-runs/${r.id}`}/logs/${e.idx}/raw?${q}`)).text();
     const nl = txt.indexOf("\n");
     $("lnLogState").textContent = (nl > 0 ? txt.slice(2, nl) : "no matches") + " — a snapshot; Filter again to refresh, ✕ Live to follow the log";
     $("lnLog").textContent = nl > 0 ? txt.slice(nl + 1) : "";
@@ -5355,15 +5557,16 @@ function lnOpenLog(r, e, kind) {
   lnLines = []; lnPending = [];
   Object.assign(LNF, { r, e, kind });
   $("lnLogClear").style.display = "none";
-  $("lnLogDl").href = `/api/launch-runs/${r.id}/logs/${e.idx}/raw?kind=${kind}&download=1`;
+  const lb = e._base || `/api/launch-runs/${r.id}`;
+  $("lnLogDl").href = `${lb}/logs/${e.idx}/raw?kind=${kind}&download=1`;
   const what = { device: "device log", deploy: "deploy log", crash: "crash buffer", record: "screen recorder log" }[kind];
   $("lnLogTitle").textContent = `${e.device_name} · ${what} · ${r.name}`;
-  $("lnLogRaw").href = `/api/launch-runs/${r.id}/logs/${e.idx}/raw?kind=${kind}`;
+  $("lnLogRaw").href = `${lb}/logs/${e.idx}/raw?kind=${kind}`;
   $("lnLog").textContent = "";
   $("lnLogState").textContent = "connecting…";
   $("lnLogCard").style.display = "block";
   $("lnLogCard").scrollIntoView({ behavior: "smooth" });
-  lnEs = new EventSource(`/api/launch-runs/${r.id}/logs/${e.idx}?kind=${kind}`);
+  lnEs = new EventSource(`${lb}/logs/${e.idx}?kind=${kind}`);
   lnEs.onopen = () => { $("lnLogState").textContent = "following live output (last ~256 KB; “full log” for everything)"; };
   lnEs.onmessage = m => { lnPending.push(m.data); if (!lnFlushQ) { lnFlushQ = true; requestAnimationFrame(lnFlush); } };
   lnEs.addEventListener("done", () => { lnFlush(); lnEs.close(); lnEs = null;
@@ -5525,7 +5728,7 @@ const PEER = { list: null, ov: {}, msg: {} };
 const OS_LABEL = { macos: "Mac", windows: "Windows", linux: "Linux" };
 const repoKey = u => String(u || "").trim().toLowerCase().replace(/\.git$/, "").replace(/\/+$/, "");
 const peerUrl = (base, path) => esc(String(base || "").replace(/\/+$/, "") + (path || "/"));
-const peersVisible = () => !document.hidden && $("paneBuilds").style.display !== "none";
+const peersVisible = () => !document.hidden && ($("paneBuilds").style.display !== "none" || $("paneLaunch").style.display !== "none");
 
 async function loadPeers(force) {
   try { PEER.list = await (await fetch("/api/peers")).json(); } catch(e) { return; }

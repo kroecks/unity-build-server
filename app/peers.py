@@ -52,7 +52,7 @@ DISCOVERY_STALE_S = 600     # a machine not heard of for this long drops off the
 DEVICES_TIMEOUT_S = 15.0    # a peer's device scan (adb mdns + devices) can take ~10 s
 # What the device picker needs of a peer's devices (ids are that machine's own).
 DEVICE_KEYS = ("id", "name", "platform", "kind", "kind_label", "online", "state",
-               "model", "os_version", "virtual", "booted")
+               "model", "os_version", "virtual", "booted", "connection", "last_seen")
 
 
 class PeerError(Exception):
@@ -377,7 +377,8 @@ class PeerHub:
             out["build_platforms"] = info.get("build_platforms", [])
         status = status if isinstance(status, dict) else {}
         keep = ("id", "name", "platform", "branch", "group", "channel", "onboard_state",
-                "host_block", "merge_from", "auto_build", "repo_url")
+                "host_block", "merge_from", "auto_build", "repo_url",
+                "target_kinds", "deploy_devices")
         for pr in projs if isinstance(projs, list) else []:
             d = {k: pr.get(k) for k in keep}
             d["status"] = status.get(pr.get("id"))

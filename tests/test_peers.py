@@ -171,13 +171,26 @@ class TwoServers(unittest.TestCase):
             (root / "config").mkdir(parents=True)
             cfg = {k: str(root / k) for k in ("log_dir", "builds_root", "output_root",
                                               "ios_sim_device_set", "android_emulator_sdk")}
+            adb = "/nonexistent/adb"
+            # A deploy that takes a while (a launch run's entry stays "deploying"),
+            # so a cross-machine run can be stopped / extended while it goes.
+            script = root / "scripts" / "build.sh"
+            script.parent.mkdir()
+            script.write_text("#!/bin/bash\nsleep 60\n")
+            os.chmod(script, 0o755)
+            if name == "pc":
+                # The PC has one Quest (tests/fake_adb.py), for cross-machine launches.
+                adb = str(root / "adb")
+                Path(adb).write_text(f"#!/bin/sh\nexec {sys.executable} {ROOT / 'tests' / 'fake_adb.py'} \"$@\"\n")
+                os.chmod(adb, 0o755)
             cfg.update(registry_path=str(root / "config" / "projects.json"), browse_root=str(root),
-                       build_token=cls.tok[name], adb_path="/nonexistent/adb", node_name=name,
-                       build_script=str(root / "never-runs.sh"))
+                       build_token=cls.tok[name], adb_path=adb, node_name=name,
+                       build_script=str(script))
             (root / "config.json").write_text(json.dumps(cfg))
             port = _free_port()
             env = dict(os.environ, UBS_CONFIG=str(root / "config.json"), UBS_NO_DISCOVERY="1",
-                       NO_PROXY="*", no_proxy="*")
+                       NO_PROXY="*", no_proxy="*", FAKE_ADB_LOG=str(root / "adb.log"),
+                       FAKE_ADB_STATE=str(root / "adb.state.json"))
             log = open(root / "server.log", "w")
             cls.logs.append(log)
             cls.procs.append(subprocess.Popen(
@@ -375,7 +388,119 @@ class TwoServers(unittest.TestCase):
         st, _, _ = self._raw("/api/peers/nosuchpeer/launch-runs/ab12cd34ef56/recordings/0/0")
         self.assertEqual(st, 404)
 
-    def test_9_forget_is_both_ways(self):
+    def _wait(self, side, path, cond, secs=40):
+        r = None
+        for _ in range(int(secs / 0.5)):
+            st, r = _req("GET", self.url[side] + path)
+            if st == 200 and cond(r):
+                return r
+            time.sleep(0.5)
+        self.fail(f"timed out waiting on {side} {path}: {json.dumps(r)[:800]}")
+
+    def _quest(self) -> str:
+        st, d = _req("GET", self.url["pc"] + "/api/devices?refresh=1")
+        return next(x["id"] for x in d["devices"] if x["kind"] == "quest")
+
+    def test_80_cross_machine_plan_resolve_and_save(self):
+        self.pair()
+        pc, quest = self.pid["pc"], self._quest()
+        plan = {"name": "Mixed", "install": False, "entries": [
+            {"device": "no-such-mac-device", "project_id": "nope"},
+            {"node": pc, "device": quest, "project_id": self.project, "args": "-host"},
+            {"node": pc, "device": "win:9", "project_id": self.project}]}
+        st, r = self.mac("POST", "/api/launch-plans/resolve", {"plan": plan})
+        self.assertEqual(st, 200, r)
+        got = [(e.get("node", ""), e["device"], e["state"]) for e in r["entries"]]
+        self.assertEqual(got, [("", "no-such-mac-device", "skipped"), (pc, quest, "pending"),
+                               (pc, "win:9", "skipped")])
+        self.assertEqual(r["entries"][1]["node_name"], "pc")
+        self.assertEqual(r["entries"][1]["device_name"], "Quest 3")
+        # The same device id on two machines is two entries.
+        st, r = self.mac("POST", "/api/launch-plans/resolve", {"plan": {"entries": [
+            {"node": pc, "device": "win:1", "project_id": self.project},
+            {"device": "win:1", "project_id": "x"}]}})
+        self.assertEqual(st, 200, r)
+        # This machine's own id means this machine.
+        st, r = self.mac("POST", "/api/launch-plans/resolve", {"plan": {"entries": [
+            {"node": self.pid["mac"], "device": "x", "project_id": "y"}]}})
+        self.assertNotIn("node", r["entries"][0])
+        # Saved on the machine that made it; only paired machines' devices.
+        st, r = self.mac("POST", "/api/launch-plans", {"name": "Bad", "entries": [
+            {"node": "notpaired", "device": quest, "project_id": self.project}]})
+        self.assertEqual(st, 400)
+        self.assertIn("isn't paired", r["detail"])
+        st, saved = self.mac("POST", "/api/launch-plans", {"name": "Cross", "install": False, "entries": plan["entries"][1:2]})
+        self.assertEqual(st, 200, saved)
+        self.assertEqual(saved["entries"][0]["node"], pc)
+        # The PC's Launch tab can list the Mac's plans through its own server.
+        st, L = _req("GET", f"{self.url['pc']}/api/peers/{self.pid['mac']}/launch-plans")
+        self.assertIn("Cross", [p["name"] for p in L["plans"]])
+        self.mac("DELETE", f"/api/launch-plans/{saved['id']}")
+
+    def test_81_cross_machine_run_start_extend_stop(self):
+        self.pair()
+        pc, quest = self.pid["pc"], self._quest()
+        plan = {"name": "Host on PC", "install": False, "timeout_minutes": 10, "entries": [
+            {"node": pc, "device": quest, "project_id": self.project, "args": "-host"}]}
+        st, run = self.mac("POST", "/api/launch-runs", {"plan": plan})
+        self.assertEqual(st, 200, run)
+        self.assertEqual(run["entries"], [])
+        rem = run["remote"][0]
+        self.assertEqual((rem["node"], rem["name"]), (pc, "pc"))
+        self.assertTrue(rem["run_id"])
+        # On the PC it's an ordinary run, marked as started by the Mac.
+        st, prun = _req("GET", f"{self.url['pc']}/api/launch-runs/{rem['run_id']}")
+        self.assertEqual(prun["origin"], "peer")
+        self.assertEqual(prun["parent"], {"node_id": self.pid["mac"], "name": "mac", "run_id": run["id"]})
+        self.assertEqual(prun["entries"][0]["args"], "-host")
+        self.assertNotIn("node", prun["entries"][0])
+        # The Mac follows it.
+        self._wait("mac", f"/api/launch-runs/{run['id']}",
+                   lambda r: r["remote"][0]["entries"][0]["state"] == "deploying")
+        # +15 min reaches the PC's run too.
+        before = prun["deadline"]
+        st, r = self.mac("POST", f"/api/launch-runs/{run['id']}/extend", {"minutes": 15})
+        self.assertEqual(st, 200, r)
+        self.assertNotIn("remote_problems", r)
+        st, prun = _req("GET", f"{self.url['pc']}/api/launch-runs/{rem['run_id']}")
+        self.assertAlmostEqual(prun["deadline"] - before, 15 * 60, delta=5)
+        # Stop on the Mac stops the PC's part, and the Mac's card shows how it ended.
+        st, r = self.mac("POST", f"/api/launch-runs/{run['id']}/stop")
+        self.assertEqual(st, 200, r)
+        prun = self._wait("pc", f"/api/launch-runs/{rem['run_id']}", lambda r: r["state"] == "done")
+        self.assertIn("(on mac)", prun["stop_reason"])
+        done = self._wait("mac", f"/api/launch-runs/{run['id']}", lambda r: r["state"] == "done")
+        self.assertEqual(done["remote"][0]["state"], "done")
+        self.assertEqual(done["remote"][0]["entries"][0]["state"], "stopped")
+
+    def test_82_cross_machine_run_ends_when_the_peers_part_ends(self):
+        self.pair()
+        pc, quest = self.pid["pc"], self._quest()
+        st, run = self.mac("POST", "/api/launch-runs", {"plan": {"name": "PC only", "install": False, "entries": [
+            {"node": pc, "device": quest, "project_id": self.project}]}})
+        self.assertEqual(st, 200, run)
+        rid = run["remote"][0]["run_id"]
+        # Stopped on the PC itself (or every app there exited): the Mac's run ends too.
+        st, _ = self.mac("POST", f"/api/peers/{pc}/launch-runs/{rid}/stop")
+        self.assertEqual(st, 200)
+        done = self._wait("mac", f"/api/launch-runs/{run['id']}", lambda r: r["state"] == "done")
+        self.assertEqual(done["stop_reason"], "all apps exited")
+
+    def test_83_nothing_to_launch_anywhere(self):
+        self.pair()
+        st, r = self.mac("POST", "/api/launch-runs", {"plan": {"name": "None", "entries": [
+            {"node": self.pid["pc"], "device": "nope", "project_id": self.project}]}})
+        self.assertEqual(st, 400, r)
+        self.assertIn("nothing to launch", r["detail"])
+        self.assertIn("pc: unknown device 'nope'", r["detail"])
+        self.assertNotIn("pc: pc:", r["detail"])
+        # A peer run can't reach out to a third machine.
+        st, r = _req("POST", self.url["pc"] + "/api/launch-runs", self.tok["pc"], {
+            "plan": {"entries": [{"node": "elsewhere", "device": "x", "project_id": "y"}]},
+            "parent": {"node_id": self.pid["mac"], "run_id": "r"}})
+        self.assertEqual(st, 400)
+
+    def test_99_forget_is_both_ways(self):
         self.pair()
         st, r = self.mac("DELETE", f"/api/peers/{self.pid['pc']}")
         self.assertEqual(st, 200)

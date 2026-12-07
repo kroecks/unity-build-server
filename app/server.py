@@ -42,6 +42,9 @@ Endpoints
   GET  /api/peers/{node}/launch-runs[/{id}[/timeline|/zip|/logs/{n}[/raw]|/recordings/{n}/{seg}]]
                               a paired machine's runs, read through this server
                               (logs stream, videos keep their byte ranges)
+  GET  /api/peers/{node}/launch-plans   its saved plans
+  POST /api/peers/{node}/launch-plans/{id}/run | launch-runs/{id}/stop | /extend
+       | /entries/{n}/stop    run / control them there (token)
   GET  /api/hostdisk          what fills the disks: toolchains, caches, logs,
                               projects; who needs each; capacity estimate
   POST /api/hostdisk/scan     re-measure (?force=1 re-walks big installs too)
@@ -1812,7 +1815,14 @@ def _clean_plan_or_400(body) -> dict:
         plan = launchruns.clean_plan(body)
     except launchruns.PlanError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    _norm_nodes(plan)
     for e in plan["entries"]:
+        if e.get("node"):
+            # Another machine's device: that machine checks it when the plan runs.
+            if e["node"] not in PEERS.peers:
+                raise HTTPException(status_code=400, detail=f"{e['device']} is on a machine that isn't paired "
+                                                            f"with this one ({e['node']})")
+            continue
         why = _plan_entry_problem(e)
         if why:
             raise HTTPException(status_code=400, detail=why)
@@ -1910,26 +1920,45 @@ def _plan_body(body: dict) -> dict:
     plan = LAUNCH_PLANS.get(pid) if pid else None
     if not plan:
         raise HTTPException(status_code=404, detail="no such launch plan")
-    return {**launchruns.clean_plan(plan), "id": pid}
+    return {**_norm_nodes(launchruns.clean_plan(plan)), "id": pid}
 
 
-async def _start_run(plan: dict) -> dict:
-    await DEVICES.scan(max_age=0)        # fresh: reconnects WiFi headsets too
-    entries = resolve_run_entries(plan)
-    # A launch is a synchronized fresh load: it takes its devices over from any
-    # earlier run still holding them (usually the previous launch of this plan)
-    # instead of skipping them.
+async def _start_run(plan: dict, extra: Optional[dict] = None) -> dict:
+    """Start a plan. Entries on other machines (node) are started there, as
+    those machines' own runs, at the same time as this machine's."""
+    _norm_nodes(plan)
+    local, by_node = _split_plan(plan)
+    if by_node and (extra or {}).get("parent"):
+        raise HTTPException(status_code=400, detail="a run started by another machine can only use this "
+                                                    "machine's devices")
     name = plan.get("name") or "Launch"
-    took = await LAUNCH_RUNS.release_devices(
-        [e["device"] for e in entries if e["state"] == "pending"], f"replaced by launch “{name}”")
+    run_id = uuid.uuid4().hex[:12]
+
+    async def local_part():
+        if not local:
+            return [], []
+        await DEVICES.scan(max_age=0)        # fresh: reconnects WiFi headsets too
+        entries = resolve_run_entries({**plan, "entries": local})
+        # A launch is a synchronized fresh load: it takes its devices over from any
+        # earlier run still holding them (usually the previous launch of this plan)
+        # instead of skipping them.
+        took = await LAUNCH_RUNS.release_devices(
+            [e["device"] for e in entries if e["state"] == "pending"], f"replaced by launch “{name}”")
+        return entries, took
+
+    (entries, took), *remote = await asyncio.gather(
+        local_part(), *[_start_on_peer(plan, n, es, run_id) for n, es in by_node.items()])
+    ex = {"id": run_id, **(extra or {})}
+    if took:
+        ex["took_over"] = took
+    if remote:
+        ex["remote"] = remote
     try:
-        run = LAUNCH_RUNS.start(name, plan.get("id") or "",
-                                launchruns.clean_settings(plan), entries,
-                                extra={"took_over": took} if took else None)
-    except launchruns.Conflict as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        run = LAUNCH_RUNS.start(name, plan.get("id") or "", launchruns.clean_settings(plan), entries, extra=ex)
     except launchruns.PlanError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        # Don't leave the other machines' parts running without their coordinator.
+        await _RemoteParts().stop({"remote": remote}, "the launch couldn't start here")
+        raise HTTPException(status_code=409 if isinstance(e, launchruns.Conflict) else 400, detail=str(e))
     if plan.get("id"):
         LAUNCH_PLANS.touch_run(plan["id"], run["id"])
     return LAUNCH_RUNS.public(run)
@@ -1948,9 +1977,21 @@ async def api_launch_plan_resolve(request: Request):
     ready (online, has a build) — nothing is started."""
     body = await _json_body(request)
     try:
-        plan = launchruns.clean_plan(body.get("plan") if isinstance(body.get("plan"), dict) else body)
+        plan = _norm_nodes(launchruns.clean_plan(body.get("plan") if isinstance(body.get("plan"), dict) else body))
     except launchruns.PlanError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    local, by_node = _split_plan(plan)
+    parts = await asyncio.gather(_resolve_local({**plan, "entries": local}),
+                                 *[_resolve_on_peer(plan, n, es) for n, es in by_node.items()])
+    # Back in the plan's order.
+    found = {(r.get("node", ""), r["device"]): r for part in parts for r in part}
+    return {"entries": [found[(e.get("node", ""), e["device"])] for e in plan["entries"]
+                        if (e.get("node", ""), e["device"]) in found]}
+
+
+async def _resolve_local(plan: dict) -> list:
+    if not plan["entries"]:
+        return []
     await DEVICES.scan(max_age=5)
     busy = LAUNCH_RUNS.busy_devices()
     entries = resolve_run_entries(plan)
@@ -1966,7 +2007,145 @@ async def api_launch_plan_resolve(request: Request):
             # Still launchable: starting the run takes the device over.
             r["takeover"] = busy[r["device"]]
             r["note"] = f"still running in “{busy[r['device']]}” — launching will stop it there"
-    return {"entries": entries}
+    return entries
+
+
+# --------------------------------------------------------------------------- #
+# Cross-machine plans: entries with a "node" are a paired machine's devices
+# (see launchruns.py, CROSS-MACHINE RUNS). That machine resolves and runs them.
+# --------------------------------------------------------------------------- #
+
+def _norm_nodes(plan: dict) -> dict:
+    """This machine's own id in an entry means this machine."""
+    for e in plan["entries"]:
+        if e.get("node") and e["node"] == PEERS.node_id:
+            e.pop("node")
+    return plan
+
+
+def _split_plan(plan: dict) -> tuple[list, dict]:
+    local, by_node = [], {}
+    for e in plan["entries"]:
+        if e.get("node"):
+            by_node.setdefault(e["node"], []).append(e)
+        else:
+            local.append(e)
+    return local, by_node
+
+
+def _peer_name(node: str) -> str:
+    return (PEERS.peers.get(node) or {}).get("name") or node
+
+
+def _peer_sub_plan(plan: dict, entries: list) -> dict:
+    """The part of a plan another machine runs, in its own terms (no node)."""
+    return {"name": plan.get("name") or "", **launchruns.clean_settings(plan),
+            "entries": [{k: v for k, v in e.items() if k != "node"} for e in entries]}
+
+
+def _peer_skipped(node: str, e: dict, note: str) -> dict:
+    return {"device": e["device"], "device_name": e["device"], "kind": "", "kind_label": "", "platform": "",
+            "online": False, "project_id": e["project_id"], "project_name": "", "build": e.get("build", ""),
+            "build_id": "", "version_label": "", "commit_short": "", "profile": e.get("profile", ""),
+            "args": e.get("args", ""), "keep_awake_minutes": 0, "state": "skipped", "note": note,
+            "node": node, "node_name": _peer_name(node)}
+
+
+def _peer_problem(node: str, e: peersmod.PeerError) -> str:
+    """The peer's own sentence, without the "<name>: " PeerError puts in front."""
+    if e.status == 504:
+        return f"{_peer_name(node)} unreachable"
+    msg, pre = str(e), f"{_peer_name(node)}: "
+    return msg[len(pre):] if msg.startswith(pre) else msg
+
+
+async def _resolve_on_peer(plan: dict, node: str, entries: list) -> list:
+    if node not in PEERS.peers:
+        return [_peer_skipped(node, e, "that machine isn't paired any more") for e in entries]
+    try:
+        r = await PEERS.call(node, "POST", "/api/launch-plans/resolve",
+                             {"plan": _peer_sub_plan(plan, entries)}, timeout=20)
+    except peersmod.PeerError as e:
+        return [_peer_skipped(node, x, _peer_problem(node, e)) for x in entries]
+    out = []
+    for x in r.get("entries") or [] if isinstance(r, dict) else []:
+        if isinstance(x, dict) and x.get("device"):
+            out.append({**x, "node": node, "node_name": _peer_name(node)})
+    return out
+
+
+async def _start_on_peer(plan: dict, node: str, entries: list, run_id: str) -> dict:
+    """Ask a paired machine to start its part of a cross-machine run."""
+    rec = {"node": node, "name": _peer_name(node), "run_id": "", "state": "skipped", "note": "",
+           "error": "", "entries": [], "checked_at": time.time()}
+    if node not in PEERS.peers:
+        rec["note"] = "that machine isn't paired any more"
+    else:
+        body = {"plan": _peer_sub_plan(plan, entries),
+                "parent": {"node_id": PEERS.node_id, "name": PEERS.name, "run_id": run_id}}
+        try:
+            # The peer scans its devices and may take them over from an
+            # earlier run (waits for it to stop) before it answers.
+            r = await PEERS.call(node, "POST", "/api/launch-runs", body, timeout=150)
+        except peersmod.PeerError as e:
+            rec["note"] = _peer_problem(node, e)
+        else:
+            rec.update(run_id=str(r.get("id") or ""), state=r.get("state") or "running",
+                       entries=r.get("entries") or [], remaining_s=r.get("remaining_s"))
+            return rec
+    rec["entries"] = [_peer_skipped(node, e, rec["note"]) for e in entries]
+    return rec
+
+
+class _RemoteParts:
+    """launchruns.Ctx.remote: follow and stop the other machines' parts."""
+
+    async def poll(self, run: dict) -> None:
+        async def one(r):
+            if not r.get("run_id") or r.get("state") == "done":
+                return
+            try:
+                pr = await PEERS.call(r["node"], "GET", f"/api/launch-runs/{urllib.parse.quote(r['run_id'], safe='')}",
+                                      timeout=8)
+            except (peersmod.PeerError, KeyError) as e:
+                r["error"] = str(e)
+                r["checked_at"] = time.time()
+                if getattr(e, "status", 0) == 404:
+                    r["state"] = "done"
+                return
+            r.update(state=pr.get("state") or r.get("state"), entries=pr.get("entries") or [],
+                     stop_reason=pr.get("stop_reason") or "", remaining_s=pr.get("remaining_s"),
+                     error="", checked_at=time.time())
+        await asyncio.gather(*[one(r) for r in run.get("remote") or []])
+
+    async def stop(self, run: dict, reason: str) -> None:
+        async def one(r):
+            if not r.get("run_id") or r.get("state") == "done":
+                return
+            try:
+                await PEERS.call(r["node"], "POST", f"/api/launch-runs/{urllib.parse.quote(r['run_id'], safe='')}/stop",
+                                 {"reason": f"{reason} (on {PEERS.name})"}, timeout=15)
+            except peersmod.PeerError as e:
+                if e.status != 409:                 # 409: it had already finished
+                    r["error"] = f"couldn't stop it: {e}"
+        await asyncio.gather(*[one(r) for r in run.get("remote") or []])
+
+
+async def _remote_extend(run: dict, minutes) -> list:
+    """+N min on the other machines' parts too. Returns problems (best effort)."""
+    async def one(r):
+        if not r.get("run_id") or r.get("state") == "done":
+            return ""
+        try:
+            await PEERS.call(r["node"], "POST", f"/api/launch-runs/{urllib.parse.quote(r['run_id'], safe='')}/extend",
+                             {"minutes": minutes}, timeout=10)
+        except peersmod.PeerError as e:
+            return str(e)
+        return ""
+    return [x for x in await asyncio.gather(*[one(r) for r in run.get("remote") or []]) if x]
+
+
+_lctx.remote = _RemoteParts()
 
 
 @app.post("/api/launch-plans")
@@ -2011,7 +2190,15 @@ async def api_launch_run(request: Request, x_build_token: str = Header(default="
     """Run a plan: {"plan_id": id} for a saved one, or {"plan": {...}} for the
     manifest as it is on screen (optionally with its plan_id, unsaved edits and all)."""
     _check_token(x_build_token)
-    return await _start_run(_plan_body(await _json_body(request)))
+    body = await _json_body(request)
+    extra = None
+    if isinstance(body.get("parent"), dict):
+        # Another machine's cross-machine run: this is its part here.
+        par = body["parent"]
+        extra = {"origin": "peer", "parent": {"node_id": str(par.get("node_id") or "")[:64],
+                                              "name": str(par.get("name") or "")[:80],
+                                              "run_id": str(par.get("run_id") or "")[:40]}}
+    return await _start_run(_plan_body(body), extra)
 
 
 @app.get("/api/launch-runs")
@@ -2035,12 +2222,18 @@ async def api_launch_run_get(run_id: str):
 
 
 @app.post("/api/launch-runs/{run_id}/stop")
-async def api_launch_run_stop(run_id: str, x_build_token: str = Header(default="")):
-    """Stop now: log tails end, and the apps are stopped if the run says so."""
+async def api_launch_run_stop(run_id: str, request: Request, x_build_token: str = Header(default="")):
+    """Stop now: log tails end, and the apps are stopped if the run says so.
+    Optional {"reason": "..."} (a coordinating machine says why)."""
     _check_token(x_build_token)
     _run_or_404(run_id)
     try:
-        return LAUNCH_RUNS.public(LAUNCH_RUNS.request_stop(run_id))
+        body = await _json_body(request)
+    except HTTPException:
+        body = {}
+    reason = " ".join(str(body.get("reason") or "").split())[:160] or "stopped"
+    try:
+        return LAUNCH_RUNS.public(LAUNCH_RUNS.request_stop(run_id, reason))
     except KeyError:
         raise HTTPException(status_code=409, detail="that run has already finished")
 
@@ -2067,7 +2260,9 @@ async def api_launch_run_extend(run_id: str, request: Request, x_build_token: st
     _run_or_404(run_id)
     body = await _json_body(request)
     try:
-        return LAUNCH_RUNS.public(LAUNCH_RUNS.extend(run_id, body.get("minutes", 15)))
+        run = LAUNCH_RUNS.extend(run_id, body.get("minutes", 15))
+        problems = await _remote_extend(run, body.get("minutes", 15))
+        return {**LAUNCH_RUNS.public(run), **({"remote_problems": problems} if problems else {})}
     except KeyError:
         raise HTTPException(status_code=409, detail="that run has already finished")
     except launchruns.PlanError as e:
@@ -2726,6 +2921,48 @@ async def api_peer_launch_run_recording(node_id: str, run_id: str, idx: int, seg
 @app.get("/api/peers/{node_id}/launch-runs/{run_id}/zip")
 async def api_peer_launch_run_zip(node_id: str, run_id: str, request: Request):
     return await _peer_stream(node_id, _peer_run_path(run_id, "/zip"), request, timeout=120)
+
+
+# Its plans and run controls, so this machine's Launch tab shows both machines'
+# plans and runs together. Controls need this server's token, like Build.
+
+@app.get("/api/peers/{node_id}/launch-plans")
+async def api_peer_launch_plans(node_id: str):
+    return await _peer_json(node_id, "/api/launch-plans")
+
+
+async def _peer_post(node_id: str, path: str, body=None, timeout: float = 15.0):
+    try:
+        return await PEERS.call(node_id, "POST", path, body, timeout=timeout)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+
+
+@app.post("/api/peers/{node_id}/launch-plans/{plan_id}/run")
+async def api_peer_launch_plan_run(node_id: str, plan_id: str, x_build_token: str = Header(default="")):
+    """Run one of the peer's saved plans there (it coordinates that run)."""
+    _check_token(x_build_token)
+    return await _peer_post(node_id, f"/api/launch-plans/{urllib.parse.quote(plan_id, safe='')}/run", timeout=180)
+
+
+@app.post("/api/peers/{node_id}/launch-runs/{run_id}/stop")
+async def api_peer_launch_run_stop(node_id: str, run_id: str, x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    return await _peer_post(node_id, _peer_run_path(run_id, "/stop"), {"reason": f"stopped from {PEERS.name}"})
+
+
+@app.post("/api/peers/{node_id}/launch-runs/{run_id}/extend")
+async def api_peer_launch_run_extend(node_id: str, run_id: str, request: Request,
+                                     x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    return await _peer_post(node_id, _peer_run_path(run_id, "/extend"), await _json_body(request))
+
+
+@app.post("/api/peers/{node_id}/launch-runs/{run_id}/entries/{idx}/stop")
+async def api_peer_launch_run_entry_stop(node_id: str, run_id: str, idx: int,
+                                         x_build_token: str = Header(default="")):
+    _check_token(x_build_token)
+    return await _peer_post(node_id, _peer_run_path(run_id, f"/entries/{idx}/stop"), timeout=120)
 
 
 # --------------------------------------------------------------------------- #
