@@ -91,6 +91,8 @@ from . import settings as settingsmod
 from . import configfiles
 from . import hostos
 from . import peers as peersmod
+from . import outputdirs
+from . import winlocal
 from .hostos import proc as hproc, Sig
 from .ui import INDEX_HTML
 
@@ -111,7 +113,8 @@ BUILDS_ROOT = Path(CFG["builds_root"]).expanduser()      # where clones live
 BROWSE_ROOT = Path(CFG.get("browse_root", str(Path.home()))).expanduser()  # dir-picker sandbox
 REGISTRY_PATH = Path(CFG["registry_path"]).expanduser()
 # Per-build output dirs (Xcode project, archive, .ipa) live here — point this at
-# the USB if you like. Each build gets <OUTPUT_ROOT>/<project-id>/<build-id>/.
+# the USB if you like. Each build gets <OUTPUT_ROOT>/<target>--<project-id>/
+# <date>_b<number>_<branch>--<build-id>/ (app/outputdirs.py).
 OUTPUT_ROOT = Path(CFG.get("output_root", str(BUILDS_ROOT / "output"))).expanduser()
 OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
 # Retention: keep at most this many build output dirs per project (0 = keep all).
@@ -168,6 +171,8 @@ PLATFORMS = {
 PLATFORM_LABELS = {"ios": "iOS", "android": "Android / Quest", "windows": "Windows"}
 # Platforms whose builds install onto devices (the rest are downloads).
 DEVICE_PLATFORMS = ("ios", "android")
+# What the Launch tab can start: device platforms + Windows clients on this PC.
+LAUNCH_PLATFORMS = DEVICE_PLATFORMS + ("windows",)
 
 
 def _keystore_passwords(keystore_path: str) -> tuple[str, str]:
@@ -256,7 +261,16 @@ VIRTUAL = virtmod.VirtualDevices(virtmod.Config(
     emulator_args=[str(a) for a in CFG.get("android_emulator_args", ["-gpu", "auto"])],
     java_home=_java_home,
 ))
-DEVICES = devmod.DeviceStore(DEVICES_PATH, _adb_path, virtual=VIRTUAL.list)
+# Windows client slots (win:1 … win:N) on a Windows build machine: launch
+# targets for this machine's own Windows builds (app/winlocal.py).
+WIN_CLIENTS = max(0, min(16, int(CFG.get("windows_local_clients", winlocal.DEFAULT_SLOTS))))
+
+
+async def _virtual_and_local() -> list:
+    return (await VIRTUAL.list()) + winlocal.devices(WIN_CLIENTS, CFG.get("node_name") or os.environ.get("COMPUTERNAME") or "This PC")
+
+
+DEVICES = devmod.DeviceStore(DEVICES_PATH, _adb_path, virtual=_virtual_and_local)
 # Timed "stay awake" holds from the device panel (Android / Quest).
 POWER = devicepower.PowerHolds(Path(CFG.get("device_power_path", str(DEVICES_PATH.parent / "device_power.json"))).expanduser(),
                                _adb_path, DEVICES)
@@ -361,6 +375,9 @@ class Build:
     virtual_targets: list = field(default_factory=list)
     # Install runs: the build whose artifact is being installed.
     from_build: str = ""
+    # Steam: the BuildID Steam gave the upload (on the steam run, and copied
+    # onto the build it uploaded so its card can say it's on Steam).
+    steam_build_id: str = ""
 
     def duration(self) -> Optional[float]:
         if self.started_at is None:
@@ -808,11 +825,7 @@ async def run_build(build: Build, project: Project) -> None:
     build.state = "running"
     build.started_at = time.time()
     env = os.environ.copy()
-    # Per-build output directory (on the USB if OUTPUT_ROOT points there).
-    out_dir = OUTPUT_ROOT / project.id / build.id
-    out_dir.mkdir(parents=True, exist_ok=True)
-    build.output_dir = str(out_dir)
-    if build.source not in ("install", "distribute"):
+    if build.source not in DERIVED_SOURCES:
         # What is actually built (the branch may have changed while queued).
         build.branch = project.branch or ""
         build.merge_from = (project.merge_from if project.merge_from != project.branch else "") or ""
@@ -822,7 +835,7 @@ async def run_build(build: Build, project: Project) -> None:
     # which reuse an existing artifact's number). The build script injects this
     # into PlayerSettings (iOS buildNumber / Android bundleVersionCode) before
     # the player build, so stores never see a duplicate.
-    is_real_build = build.source not in ("install", "distribute")
+    is_real_build = build.source not in DERIVED_SOURCES
     platform = project.platform if project.platform in PLATFORMS else "ios"
     build_target, build_method = PLATFORMS[platform]
     store_pass, key_pass = (_keystore_passwords(project.keystore_path)
@@ -846,6 +859,11 @@ async def run_build(build: Build, project: Project) -> None:
         build.build_number = str(bn) if bn else ""
         if floor and bn == floor:
             target_notes.append(f"build number bumped to {bn} so it installs over the device's build")
+    # Per-build output directory (on the USB if OUTPUT_ROOT points there), with
+    # a readable name: <target>--<id>/<date>_b<number>_<branch>--<build id>.
+    out_dir = build_output_dir(build, project)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    build.output_dir = str(out_dir)
     # Deploy log capture: hand the launch to a launch run (after the build) so
     # each device's log is saved. Not if a target is already held by another
     # run — that run owns its log; this build then launches the old way.
@@ -963,6 +981,20 @@ async def run_build(build: Build, project: Project) -> None:
         "UBS_ASC_ISSUER_ID": ASC_ISSUER_ID,
         "UBS_ASC_KEY_PATH": ASC_KEY_PATH,
     })
+    if build.source == "steam":
+        src = find_build(build.from_build)
+        env.update({
+            "UBS_STEAM_CONTENT_DIR": project.steam_content_dir,
+            "UBS_STEAM_SCRIPT": project.steam_upload_script,
+            "UBS_STEAM_CLEAN": "1" if project.steam_clean_content else "0",
+            "UBS_BUILD_NUMBER": (src.build_number if src else "") or "",
+            "UBS_BRANCH": (src.branch if src else "") or project.branch,
+            "UBS_COMMIT": (src.commit_sha if src else "") or "",
+            # For the batch file: steamcmd +run_app_build -desc "%UBS_STEAM_DESC%" …
+            "UBS_STEAM_DESC": " ".join(x for x in (
+                project.name, f"b{src.build_number}" if src and src.build_number else "",
+                (src.version if src else ""), (src.commit_sha or "")[:8] if src else "") if x),
+        })
     # Unity / UGS service accounts from Settings (else the service's own env).
     for key, var in (("unity_service_account_id", "UNITY_SERVICE_ACCOUNT_ID"),
                      ("unity_service_account_secret", "UNITY_SERVICE_ACCOUNT_SECRET"),
@@ -1007,11 +1039,14 @@ async def run_build(build: Build, project: Project) -> None:
         # Plain Popen, NOT asyncio: asyncio kills its subprocesses when the
         # event loop closes, which is exactly what we're avoiding.
         # build.sh under bash; build.py where there's no bash (Windows).
+        # A Steam upload is build.py's `steam` step on every OS (no Unity, no bash).
+        cmd = (hostos.python_argv() + [str(Path(script).with_name("build.py")), "steam"]
+               if build.source == "steam" else hostos.build_command(script))
         with open(build.log_path, "ab") as lf:   # runner's own errors, if any
             proc = hproc.popen_detached(
                 [sys.executable, "-I", str(RUNNER), build.id, str(build.log_path),
                  str(_phases_path(build)), str(_exit_path(build)),
-                 "--", *hostos.build_command(script)],
+                 "--", *cmd],
                 stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, env=env,
                 close_fds=True)
         build.runner_pid = proc.pid
@@ -1120,6 +1155,15 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
                 build.branch_base_sha = mf[1][:40]
         except OSError:
             pass
+    if build.source == "steam" and build.output_dir:
+        try:
+            build.steam_build_id = str(json.loads(
+                (Path(build.output_dir) / "steam.json").read_text()).get("build_id") or "")[:20]
+        except (OSError, ValueError):
+            pass
+        src = find_build(build.from_build) if build.state == "success" else None
+        if src:
+            src.steam_build_id = build.steam_build_id or "uploaded"
     HISTORY.appendleft(build)
     save_history()
     prune_outputs(build.project_id)
@@ -1269,7 +1313,7 @@ def _find_archive(build: "Build") -> str:
 # Install (re-deploy) or a Distribute (TestFlight upload). They take a fraction
 # of a build's time, have no artifact of their own and can't be installed or
 # distributed again themselves.
-DERIVED_SOURCES = ("install", "distribute")
+DERIVED_SOURCES = ("install", "distribute", "steam")
 
 
 def is_derived(b: "Build") -> bool:
@@ -1294,6 +1338,8 @@ def build_kind_label(b: "Build") -> str:
         return "install run"
     if b.source == "distribute":
         return "distribute run"
+    if b.source == "steam":
+        return "Steam upload"
     what = "Simulator build" if b.sim else "build"
     return what + (" + deploy" if b.deploy else "")
 
@@ -1332,13 +1378,21 @@ def avg_duration(build: "Build", n: int = 5) -> Optional[float]:
     return avg_duration_info(build, n)["avg"]
 
 
+def build_output_dir(build: "Build", project: Project) -> Path:
+    """<output_root>/<target name>--<project id>/<date>_b<n>_<branch>--<build id>
+    (see app/outputdirs.py; a project's older id-only folder keeps being used)."""
+    return outputdirs.project_dir(OUTPUT_ROOT, project.id, project.name) / outputdirs.build_dir_name(
+        build.id, number=build.build_number or "", branch=build.branch or project.branch or "",
+        source=build.source, when=build.started_at)
+
+
 def prune_outputs(project_id: str) -> None:
     """Keep only the most recent KEEP_BUILDS_PER_PROJECT output dirs for a project.
     Locked builds' output dirs are never pruned and don't count toward the limit."""
     if KEEP_BUILDS_PER_PROJECT <= 0:
         return
-    proj_dir = OUTPUT_ROOT / project_id
-    if not proj_dir.exists():
+    proj_dir = outputdirs.find_project_dir(OUTPUT_ROOT, project_id)
+    if not proj_dir:
         return
     try:
         locked = {Path(b.output_dir).resolve() for b in HISTORY
@@ -1501,7 +1555,7 @@ def enqueue(project: Project, source: str, deploy: bool, coalesce: bool = False,
         deploy, devices = False, []      # a download, not an install
     if sim is None:      # from the targets: all simulators -> a Simulator build
         sim = sim_build_for(project, list(devices or []) or default_device_ids(project)) \
-            if deploy and source not in ("install", "distribute") else False
+            if deploy and source not in DERIVED_SOURCES else False
     b = Build(id=uuid.uuid4().hex[:12], project_id=project.id,
               project_name=project.name, source=source, deploy=deploy,
               platform=project.platform or "ios", devices=list(devices or []), sim=bool(sim),
@@ -1693,6 +1747,7 @@ _lctx.record = {"max_size": max(240, min(4096, int(CFG.get("record_max_size", 12
                 "max_fps": max(1, min(60, int(CFG.get("record_max_fps", 15)))),
                 "bit_rate": str(CFG.get("record_bit_rate", "2M"))}
 _lctx.record_max_bytes = int(float(CFG.get("record_max_mb", 2000)) * 1024 * 1024)
+_lctx.ffmpeg = lambda: winlocal.ffmpeg_path(str(CFG.get("ffmpeg_path") or ""))
 
 
 def _deploy_progress(run: dict, e: dict, text: str) -> None:
@@ -1715,10 +1770,11 @@ LAUNCH_RUNS = launchruns.LaunchRuns(LOG_DIR / "runs", _lctx)
 
 def _is_installable(b: Build, platform: str, sim: Optional[bool] = None) -> bool:
     """sim (iOS): True = must be a Simulator build, False = a device build,
-    None = either."""
+    None = either. Windows: its zip (launched on this machine's client slots)."""
     return (b.state == "success" and _is_real_build(b) and bool(b.artifact)
-            and platform in DEVICE_PLATFORMS and Path(b.artifact).exists()
+            and platform in LAUNCH_PLATFORMS and Path(b.artifact).exists()
             and not (platform == "android" and b.artifact.endswith(".aab"))
+            and not (platform == "windows" and not b.artifact.lower().endswith(".zip"))
             and (sim is None or platform != "ios" or bool(b.sim) == sim))
 
 
@@ -2737,8 +2793,14 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
                "target_kinds", "deploy_devices",
                "bump_version_from_devices", "uninstall_on_conflict",
                "default_launch_profile", "default_launches", "inherit", "group",
-               "auto_build", "push_merge", "channel"}
+               "auto_build", "push_merge", "channel",
+               "steam_content_dir", "steam_upload_script", "steam_clean_content"}
     fields = {k: v for k, v in body.items() if k in allowed}
+    for k in ("steam_content_dir", "steam_upload_script"):
+        if k in fields:
+            fields[k] = str(fields[k] or "").strip().strip('"')[:500]
+    if "steam_clean_content" in fields:
+        fields["steam_clean_content"] = bool(fields["steam_clean_content"])
     if "inherit" in fields:
         inh = fields["inherit"]
         if not isinstance(inh, list) or any(k not in INHERITABLE_KEYS for k in inh):
@@ -3364,6 +3426,32 @@ async def _android_screenshot(d: dict) -> bytes:
     return r.stdout
 
 
+async def _win_screenshot(dev_id: str) -> bytes:
+    """A Windows client's window, grabbed from the desktop with ffmpeg: only
+    while it's running in a launch run (that's where its window is known)."""
+    ent = next((e for r in LAUNCH_RUNS.active.values() for e in r["entries"]
+                if e["device"] == dev_id and e["state"] == "running"), None)
+    if not ent:
+        raise HTTPException(status_code=409, detail="not running in a launch run")
+    rect = (await asyncio.to_thread(winlocal.client_rect, ent["hwnd"]) if ent.get("hwnd") else None) \
+        or tuple(ent.get("rec_rect") or ())
+    ff = winlocal.ffmpeg_path(str(CFG.get("ffmpeg_path") or ""))
+    if not rect:
+        raise HTTPException(status_code=409, detail="this client has no window")
+    if not ff:
+        raise HTTPException(status_code=409, detail="ffmpeg isn't installed (winget install Gyan.FFmpeg)")
+    try:
+        p = await asyncio.create_subprocess_exec(*winlocal.screenshot_cmd(ff, rect),
+                                                 stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.PIPE, **hproc.group_kwargs())
+        out, err = await asyncio.wait_for(p.communicate(), timeout=15)
+    except (OSError, asyncio.TimeoutError) as e:
+        raise HTTPException(status_code=409, detail=f"screen grab failed: {e!r}")
+    if p.returncode != 0 or not out:
+        raise HTTPException(status_code=409, detail=f"screen grab failed: {(err or b'').decode(errors='replace')[:200]}")
+    return out
+
+
 @app.get("/api/devices/{dev_id}/screenshot")
 async def api_virtual_screenshot(dev_id: str, display: str = ""):
     """PNG of a device's screen: a booted simulator / emulator (they run
@@ -3373,6 +3461,9 @@ async def api_virtual_screenshot(dev_id: str, display: str = ""):
     X-Display say which exist / was shot."""
     from fastapi import Response
     d = DEVICES.get(dev_id)
+    if d and d.get("kind") == winlocal.KIND:
+        return Response(content=await _win_screenshot(dev_id), media_type="image/png",
+                        headers={"Cache-Control": "no-store", "X-Display": "", "X-Displays": "[]"})
     if d and d.get("kind") not in devmod.VIRTUAL_KINDS:
         if d.get("platform") != "android":
             raise HTTPException(status_code=409, detail="live screens aren't available for physical iOS devices")
@@ -3825,7 +3916,7 @@ _repo_status_sem = asyncio.Semaphore(2)    # don't ls-remote every repo at once
 
 
 def _is_real_build(b: Build) -> bool:
-    return b.source not in ("install", "distribute")
+    return b.source not in DERIVED_SOURCES
 
 
 def build_summary(p: Project) -> dict:
@@ -3988,7 +4079,8 @@ async def api_disk():
     except Exception as e:
         vol["error"] = repr(e)
 
-    # Per-project build output sizes. Walk OUTPUT_ROOT/<project-id>/<build-id>/.
+    # Per-project build output sizes. Walk OUTPUT_ROOT/<project>/<build>/ (old
+    # id-only folders and new <name>--<id> ones; outputdirs.id_of reads either).
     projects = []
     builds_total = 0
     names = {p.id: p.name for p in reg.list()}
@@ -3996,7 +4088,7 @@ async def api_disk():
         for proj_dir in sorted(OUTPUT_ROOT.iterdir()):
             if not proj_dir.is_dir():
                 continue
-            pid = proj_dir.name
+            pid = outputdirs.id_of(proj_dir.name)
             build_rows = []
             proj_bytes = 0
             for bdir in sorted(proj_dir.iterdir()):
@@ -4009,7 +4101,8 @@ async def api_disk():
                 except OSError:
                     mt = 0
                 build_rows.append({
-                    "build_id": bdir.name,
+                    "build_id": outputdirs.id_of(bdir.name),
+                    "folder": bdir.name,
                     "bytes": sz,
                     "mb": round(sz / 1e6, 1),
                     "mtime": mt,
@@ -4943,8 +5036,9 @@ async def distribute_build(project_id: str, build_id: str, x_build_token: str = 
         raise HTTPException(status_code=404, detail="no such project/build")
     _reject_derived(b, "distributed")
     if (b.platform or proj.platform) == "windows":
-        raise HTTPException(status_code=400, detail="Distribute is TestFlight-only for now. "
-                            "For Windows, download the zip and upload it to your store (e.g. Steam).")
+        raise HTTPException(status_code=400, detail="Distribute is TestFlight-only. "
+                            "For Windows, use ☁ Steam on the build (set the target's Steam "
+                            "content folder and upload batch file first).")
     if (b.platform or proj.platform) == "android":
         raise HTTPException(status_code=400, detail="Distribute is TestFlight-only for now. "
                             "For Android, download the APK/AAB and sideload it, upload it to "
@@ -4960,6 +5054,47 @@ async def distribute_build(project_id: str, build_id: str, x_build_token: str = 
         raise HTTPException(status_code=404, detail="no .xcarchive for this build to distribute")
     nb = enqueue(proj, "distribute", False)
     nb.artifact = archive   # the build script reads this as UBS_DISTRIBUTE_ARCHIVE
+    nb.from_build = b.id
+    _inherit_source(nb, b)
+    save_active()
+    return JSONResponse(nb.public())
+
+
+def steam_setup_problem(proj: Project) -> str:
+    """Why this target can't upload to Steam from this machine ("" = it can)."""
+    if (proj.platform or "ios") != "windows":
+        return "Steam uploads are for Windows targets"
+    if not proj.steam_content_dir or not proj.steam_upload_script:
+        return "set the Steam content folder and upload batch file in the target's Edit panel"
+    if not Path(proj.steam_upload_script).expanduser().is_file():
+        return f"upload batch file not found on this machine: {proj.steam_upload_script}"
+    if not Path(proj.steam_content_dir).expanduser().is_dir():
+        return f"Steam content folder not found on this machine: {proj.steam_content_dir}"
+    return ""
+
+
+@app.post("/build/{project_id}/steam/{build_id}")
+async def steam_upload(project_id: str, build_id: str, x_build_token: str = Header(default="")):
+    """Hand a finished Windows build to the target's SteamPipe ContentBuilder:
+    fill its content folder with the player and run its upload batch file
+    (scripts/ubsbuild/steam.py). Queued like Distribute, with its own log."""
+    _check_token(x_build_token)
+    proj = reg.get(project_id)
+    b = find_build(build_id)
+    if not proj or not b or b.project_id != project_id:
+        raise HTTPException(status_code=404, detail="no such project/build")
+    _reject_derived(b, "uploaded")
+    _require_ready(proj)
+    if (b.platform or proj.platform) != "windows":
+        raise HTTPException(status_code=400, detail="Steam uploads are for Windows builds")
+    if b.state != "success" or not b.artifact or not b.artifact.lower().endswith(".zip") \
+            or not Path(b.artifact).exists():
+        raise HTTPException(status_code=400, detail="that build has no Windows zip any more — rebuild it")
+    why = steam_setup_problem(proj)
+    if why:
+        raise HTTPException(status_code=400, detail=why)
+    nb = enqueue(proj, "steam", False)
+    nb.artifact = b.artifact      # build.py steam reads it as UBS_INSTALL_ARTIFACT
     nb.from_build = b.id
     _inherit_source(nb, b)
     save_active()

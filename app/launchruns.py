@@ -39,6 +39,15 @@ the app runs (adb over WiFi drops) is restarted as a new segment. Each segment
 keeps the wall-clock time its first frame was written, for lining up devices
 and logs on a timeline.
 
+WINDOWS CLIENTS (app/winlocal.py): on a Windows build machine the "devices"
+win:1 … win:N are client slots on the machine itself. Their entries start the
+build's player (nothing to install) with `-logFile devNN-device.log` and the
+entry's own args, so several clients of one build (a host and its clients, a
+VR client …) run side by side, each with its own log. When the run records,
+or has more than one windowed client, each windowed client gets its own tile
+of the screen; recording is ffmpeg's gdigrab of that tile. Stopping asks the
+window to close (WM_CLOSE) before ending the process.
+
 Everything a run produced stays in <log_dir>/runs/<run id>/ — run.json, each
 device's deploy log, device log, (Android) crash buffer and screen recordings
 (devNN-screen-MM.mp4) — and the logs download as one zip. Old runs are pruned (keep_launch_runs).
@@ -68,6 +77,7 @@ from typing import Callable, Optional
 
 from . import devices as devmod
 from . import logtimeline
+from . import winlocal
 from .hostos import proc as hproc, Sig, build_command
 from .devices import VIRTUAL_KINDS
 
@@ -350,6 +360,10 @@ class Ctx:
     # iOS launches wait this long for a locked device to be unlocked (0 = don't
     # wait) — shown in the UI as a countdown banner (see waits()).
     unlock_wait_s: int = 120
+    # Windows clients: ffmpeg for recording them ("" = not installed), and how
+    # long a client may take to show its window before the run stops waiting.
+    ffmpeg: Callable[[], str] = staticmethod(lambda: "")
+    win_window_wait_s: float = 60.0
 
 
 def _now() -> float:
@@ -479,7 +493,8 @@ class LaunchRuns:
         for e in d["entries"]:
             e["recording"] = bool(e.get("rec_pid")) and run.get("state") != "done"
             for k in ("deploy_pid", "tail_pid", "exit_misses", "tail_restarts", "next_exit_poll",
-                      "unreachable_since", "booted_by_run", "rec_pid", "rec_restarts", "next_rec_try"):
+                      "unreachable_since", "booted_by_run", "rec_pid", "rec_restarts", "next_rec_try",
+                      "app_pid", "hwnd"):
                 e.pop(k, None)
             for kind in ("deploy", "device", "crash", "record"):
                 e[f"{kind}_bytes"] = _size(self.log_path(run["id"], e["idx"], kind))
@@ -834,6 +849,13 @@ class LaunchRuns:
             rc = await self._wait_runner(run, e, exit_path, None)
         elif e.get("kind") in VIRTUAL_KINDS and not await self._boot_virtual(run, e):
             return
+        elif e.get("kind") == winlocal.KIND:
+            async with self._sem:
+                if run.get("stop_requested") or e["state"] != "pending":
+                    return
+                if not await self._launch_win(run, e):
+                    return
+            rc = 0
         elif e.get("kind") == "ios-sim":
             async with self._sem:
                 if run.get("stop_requested") or e["state"] != "pending":
@@ -886,6 +908,8 @@ class LaunchRuns:
         self._procs.pop((rid, idx, "deploy"), None)
         if run.get("stop_requested") or e["state"] != "deploying":
             if e["state"] == "deploying":
+                if e.get("kind") == winlocal.KIND:
+                    await self._stop_win(run, e)    # it was already started
                 self._end_entry(run, e, "stopped", "stopped during deploy")
             return
         if rc != 0:
@@ -1005,6 +1029,145 @@ class LaunchRuns:
             self._end_entry(run, e, "failed", "launch failed — see the deploy log")
             return False
         return True
+
+    # ---- Windows clients (app/winlocal.py) ----------------------------------- #
+    @staticmethod
+    def _win_args(text: str) -> list:
+        """Launch args as Windows passes them: quotes group words, backslashes
+        stay (paths), and the quotes themselves are dropped."""
+        try:
+            parts = shlex.split(text or "", posix=False)
+        except ValueError:
+            parts = (text or "").split()
+        return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] == '"' else p for p in parts]
+
+    def _win_tile(self, run: dict, e: dict) -> Optional[tuple]:
+        """This client's tile of the screen, or None (not tiled). Windowed
+        clients are tiled when the run records or has more than one of them,
+        so no two overlap; computed once per run and kept in run.json."""
+        if not winlocal.has_desktop() or not winlocal.wants_tile(e.get("args") or ""):
+            return None
+        tiles = run.get("win_tiles")
+        if tiles is None:
+            mine = [x["idx"] for x in run["entries"] if x.get("kind") == winlocal.KIND
+                    and x["state"] != "skipped" and winlocal.wants_tile(x.get("args") or "")]
+            tiles = {}
+            if mine and (run["settings"].get("record_screens") or len(mine) > 1):
+                winlocal.dpi_aware()
+                tiles = {str(i): list(t) for i, t in zip(mine, winlocal.tiles(len(mine), winlocal.work_area()))}
+            run["win_tiles"] = tiles
+        t = tiles.get(str(e["idx"]))
+        return tuple(t) if t else None
+
+    def _win_alive(self, run: dict, e: dict) -> bool:
+        p = self._procs.get((run["id"], e["idx"], "app"))
+        if p is not None:
+            return p.poll() is None
+        return _pid_alive(e.get("app_pid", 0), e.get("app_exe") or "")
+
+    def _win_exit_note(self, run: dict, e: dict) -> str:
+        p = self._procs.get((run["id"], e["idx"], "app"))
+        code = p.returncode if p is not None else None
+        if code is None:
+            return "app exited"
+        # Unity's crash handler ends the player with an NTSTATUS such as
+        # 0xC0000005 (access violation): show those in hex.
+        return f"app exited (exit code {code:#x})" if code < 0 or code > 0xFFFF else f"app exited (exit code {code})"
+
+    async def _launch_win(self, run: dict, e: dict) -> bool:
+        """Start one Windows client: find the build's player, start it with its
+        own -logFile and args, then wait for its window to tile, title and
+        record it. False = the entry ended."""
+        rid, idx = run["id"], e["idx"]
+        dlog = self.log_path(rid, idx, "deploy")
+        dev_log = self.log_path(rid, idx, "device")
+        e["state"] = "deploying"
+        e["note"] = "starting"
+        self._save(run)
+        with open(dlog, "w") as f:
+            f.write(f"=== launch run {rid} · {e['device_name']} · {e['project_name']}"
+                    f" {e.get('version_label') or ''} · {time.ctime()} ===\n")
+        exe, note = await asyncio.to_thread(winlocal.find_player, e.get("artifact") or "")
+        _append(dlog, f"{note}\n")
+        if not exe:
+            self._end_entry(run, e, "failed", note[:200])
+            return False
+        tile = self._win_tile(run, e)
+        # Every client logs to its own file in the run (Unity's default
+        # Player.log would be shared — and overwritten — by all of them).
+        argv = [str(exe), "-logFile", str(dev_log), *winlocal.window_args(tile),
+                *self._win_args(e.get("args") or "")]
+        _append(dlog, "$ " + subprocess.list2cmdline(argv) + "\n")
+        if not winlocal.has_desktop():
+            _append(dlog, "note: the server runs without a desktop (Windows session 0, e.g. "
+                          "install-service.ps1 -AtStartup): the client has no visible window and "
+                          "can't be recorded. Fine for -batchmode -nographics clients.\n")
+        try:
+            p = hproc.popen_detached(argv, cwd=str(exe.parent), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     close_fds=True)
+        except Exception as ex:
+            _append(dlog, f"\n=== could not start {exe.name}: {ex!r} ===\n")
+            self._end_entry(run, e, "failed", f"could not start {exe.name}: {ex!r}"[:200])
+            return False
+        e["app_pid"] = p.pid
+        e["app_exe"] = exe.name
+        self._procs[(rid, idx, "app")] = p
+        e["note"] = "waiting for its window"
+        self._save(run)
+        hwnd = None
+        windowed = winlocal.has_desktop() and not winlocal.is_headless(e.get("args") or "")
+        if windowed:
+            deadline = _now() + float(self.ctx.win_window_wait_s or 60)
+            while _now() < deadline:
+                if p.poll() is not None:
+                    _append(dlog, f"\n=== {self._win_exit_note(run, e)} while starting — see the device log ===\n")
+                    self._end_entry(run, e, "failed", f"{self._win_exit_note(run, e)} while starting")
+                    return False
+                if run.get("stop_requested"):
+                    await self._stop_win(run, e)
+                    self._end_entry(run, e, "stopped", "stopped while starting")
+                    return False
+                wins = await asyncio.to_thread(winlocal.windows_of, p.pid)
+                if wins:
+                    hwnd = wins[0]
+                    break
+                await asyncio.sleep(0.5)
+        if hwnd:
+            old = await asyncio.to_thread(winlocal.title, hwnd)
+            await asyncio.to_thread(winlocal.set_title, hwnd, f"{old or exe.stem} · {e['device_name']}")
+            if tile:
+                await asyncio.to_thread(winlocal.place, hwnd, tile)
+                await asyncio.sleep(1.0)            # let Unity take the new size
+            e["hwnd"] = int(hwnd)
+            e["rec_rect"] = list(await asyncio.to_thread(winlocal.client_rect, hwnd) or tile or [])
+            _append(dlog, f"[{time.strftime('%H:%M:%S')}] window up"
+                          + (f" · tiled at {tile[0]},{tile[1]} {tile[2]}×{tile[3]}" if tile else "") + "\n")
+        elif windowed:
+            _append(dlog, f"[{time.strftime('%H:%M:%S')}] no window after "
+                          f"{self.ctx.win_window_wait_s:.0f}s — carrying on without one\n")
+        await self._start_recorder(run, e)
+        return True
+
+    async def _stop_win(self, run: dict, e: dict) -> str:
+        """Close the client like its window's ✕ (Unity flushes its log), then
+        end the process if it hasn't quit within a few seconds."""
+        pid = e.get("app_pid") or 0
+        if not pid or not self._win_alive(run, e):
+            return "app not running"
+        asked = await asyncio.to_thread(winlocal.close, pid)
+        for _ in range(32 if asked else 0):
+            if not self._win_alive(run, e):
+                return "app closed"
+            await asyncio.sleep(0.25)
+        _killpg(pid, Sig.KILL)
+        p = self._procs.pop((run["id"], e["idx"], "app"), None)
+        if p is not None:
+            try:
+                await asyncio.to_thread(p.wait, 5)
+            except Exception:
+                pass
+        return "app ended" + (" (didn't close within 8 s)" if asked else "")
 
     async def _wait_runner(self, run, e, exit_path: Path, proc) -> Optional[int]:
         while True:
@@ -1270,6 +1433,14 @@ class LaunchRuns:
         """Why this entry can't be recorded ("" = it can)."""
         if e.get("kind") == "ios-sim":
             return "" if self._sim_set() else "the iOS Simulator isn't set up on this server"
+        if e.get("kind") == winlocal.KIND:
+            if not winlocal.has_desktop():
+                return "the server has no desktop (Windows session 0) to record"
+            if not self.ctx.ffmpeg():
+                return "ffmpeg isn't installed on the build machine (winget install Gyan.FFmpeg, or set ffmpeg_path)"
+            if not e.get("rec_rect"):
+                return "the client has no window to record"
+            return ""
         if e["platform"] == "android":
             return "" if self.ctx.scrcpy() else ("scrcpy isn't installed on the build machine "
                                                  "(brew install scrcpy, or set scrcpy_path)")
@@ -1279,7 +1450,8 @@ class LaunchRuns:
         p = self._procs.get((run["id"], e["idx"], "rec"))
         if p is not None:
             return p.poll() is None
-        needle = "recordVideo" if e.get("kind") == "ios-sim" else "scrcpy"
+        needle = ("recordVideo" if e.get("kind") == "ios-sim" else
+                  "ffmpeg" if e.get("kind") == winlocal.KIND else "scrcpy")
         return _pid_alive(e.get("rec_pid", 0), needle)
 
     def _rec_cmd(self, run: dict, e: dict, out: Path) -> tuple[list, Optional[dict]]:
@@ -1290,6 +1462,9 @@ class LaunchRuns:
             return (["xcrun", "simctl", "--set", self._sim_set(), "io", udid, "recordVideo",
                      "--codec=h264", "--force", str(out)], None)
         r = {"max_size": 1280, "max_fps": 15, "bit_rate": "2M", **(self.ctx.record or {})}
+        if e.get("kind") == winlocal.KIND:
+            return winlocal.record_cmd(self.ctx.ffmpeg(), tuple(e["rec_rect"]), out,
+                                       fps=int(r["max_fps"]), bit_rate=str(r["bit_rate"])), None
         env = os.environ.copy()
         env["ADB"] = self.ctx.adb()               # the same adb (and server) we use
         cmd = [self.ctx.scrcpy(), "-s", target, "--no-window", "--no-audio", "--no-control",
@@ -1460,6 +1635,15 @@ class LaunchRuns:
                 continue
             capture = run["settings"]["capture_logs"]
             dev_log = self.log_path(run["id"], e["idx"], "device")
+            if e.get("kind") == winlocal.KIND:
+                # The client writes its own log (-logFile): nothing to tail or cap.
+                await self._check_recorder(run, e)
+                if not self._win_alive(run, e):
+                    note = self._win_exit_note(run, e)
+                    self._procs.pop((run["id"], e["idx"], "app"), None)
+                    _append(self.log_path(run["id"], e["idx"], "deploy"), f"\n=== {note} at {time.ctime()} ===\n")
+                    self._end_entry(run, e, "exited", note)
+                continue
             if capture and cap and not e.get("log_capped") and _size(dev_log) > cap:
                 e["log_capped"] = True
                 await self._stop_tail(run, e)
@@ -1523,6 +1707,8 @@ class LaunchRuns:
 
     # ---- finishing ---------------------------------------------------------- #
     async def _stop_app(self, run: dict, e: dict) -> str:
+        if e.get("kind") == winlocal.KIND:
+            return await self._stop_win(run, e)
         if not e.get("bundle_id"):
             return ""
         t = self._transport(e)

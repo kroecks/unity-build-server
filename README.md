@@ -300,8 +300,11 @@ override). API: `GET /api/groups`,
 A target's **Platform** can be **Windows (IL2CPP)**: a 64-bit Windows player
 built with IL2CPP (`BuildScript.PerformWindowsBuild` sets IL2CPP for
 Standalone every time), zipped as the build's artifact. Tap ⤓ on the build to
-download it. There are no devices to install it on, so Install, Build to…,
-deploys and device logs don't apply, and Distribute is TestFlight-only.
+download it. There are no devices to install it on, so Install, Build to… and
+deploys don't apply, and Distribute is TestFlight-only. Instead a Windows
+build can be **run on the PC itself, several copies at once** (Launch tab,
+see [Windows clients](#windows-clients-on-the-build-pc)) and **uploaded to
+Steam** (see [Steam](#steam-uploads)).
 
 - **Which machine builds it.** Unity builds Windows IL2CPP players only on
   Windows: IL2CPP compiles the generated C++ with Microsoft's MSVC. A Mac
@@ -329,6 +332,83 @@ deploys and device logs don't apply, and Distribute is TestFlight-only.
   own projects: add the repo there too, with a Windows target. Pair the
   machines to see and build each other's targets from either page (see
   **Other build machines**).
+
+### Windows clients on the build PC
+
+On a Windows build machine the device list has **client slots**, `win:1` …
+`win:4` ("<PC> · client 1" …; `windows_local_clients` in ⚙ Settings, 0 hides
+them). Put several in a launch plan with a Windows target and **▶ Launch**
+runs that many copies of the build side by side. Each slot is its own row, so
+each copy gets its own launch profile or args: `-host` on one, `-client` on
+another, `-vrmode OpenXR` on a third.
+
+- **Nothing to install.** A client runs the player straight from the build's
+  `windows/player` folder. If that folder has been cleaned up, the zip is
+  extracted once to `windows/extracted` and reused.
+- **A log per client.** Each copy starts with
+  `-logFile <run>/devNN-device.log`, so the copies don't share and overwrite
+  one Player.log. Live log, filters, ⤓ Logs and Playback markers work as
+  for phones. The run sees a client exit when its process ends; a crash's
+  NTSTATUS shows as e.g. `exit code 0xc0000005`.
+- **Windows side by side.** When the run records screens, or has more than one
+  windowed client, each windowed client gets its own tile of the main screen
+  (2 → halves, 3–4 → quarters, …). It starts windowed at about that size and
+  is moved onto its tile, and its title gets " · <slot name>". A client whose
+  args make it fullscreen (`-screen-fullscreen 1`, `-window-mode exclusive`),
+  VR (`-vrmode`), borderless (`-popupwindow`) or headless (`-batchmode`,
+  `-nographics`) is left alone.
+- **Recording** (*Record each device's screen*): ffmpeg records each client's
+  tile of the desktop (`gdigrab`), at the Android fps / bit-rate settings.
+  Install it with `winget install Gyan.FFmpeg`, or set `ffmpeg_path`. The
+  files are fragmented MP4, so a recorder that has to be killed still leaves
+  a video that plays. While a run is going, the clients also appear in
+  📺 Screens.
+- **Stop** closes each client like its window's ✕ (Unity writes the end of
+  its log), and ends the process if it hasn't quit within 8 s.
+- **A desktop is needed for windows.** The default install (a logged-on
+  session, with autologon for unattended reboots) shows and records clients.
+  With `install-service.ps1 -AtStartup` the server runs in Windows'
+  session 0, which has no desktop. Clients still run there, but with no
+  visible window and nothing to record, so that's only useful for
+  `-batchmode -nographics` instances. The slots say "no desktop (session 0)".
+
+Running clients across machines (Android on the Mac + clients on the PC in
+one plan) is planned: see `docs/coordinated-launch-plan.md`.
+
+### Steam uploads
+
+**☁ Steam** on a finished Windows build hands it to *your* SteamPipe setup
+(ContentBuilder / SteamTools). The server doesn't log in to Steam itself.
+Set it up per target (Edit → Steam), or once per project in ⚙ Project to share it:
+
+- **Content folder:** the folder your depot `.vdf`'s ContentRoot points at,
+  e.g. `…\ContentBuilder\content\windows`. It must already exist.
+- **Upload batch file:** the `.bat` / `.cmd` / `.ps1` that logs in and runs
+  `steamcmd +run_app_build …`. It runs from its own folder.
+- **Empty the content folder first** (on by default), so files you deleted
+  from the game don't stay in the depot. A drive root, your home folder or
+  the server's own folder is never emptied.
+
+The upload is queued like a build and gets its own log. The server extracts
+the build's zip into the content folder (without IL2CPP's do-not-ship
+folders), runs your batch file and checks steamcmd's output as well as its
+exit status: steamcmd can exit 0 after `ERROR! Failed to commit build`. If
+it works, the Steam **BuildID** appears on the upload and on the build
+(✓ on its ☁ Steam button). Set the build live in Steamworks → Builds.
+
+- **A different Steam account per project** is a different batch file per
+  project.
+- **Steam Guard:** run the batch file once by hand on the PC, as the user
+  the server runs as, and enter the code. steamcmd caches the login and
+  later uploads reuse it. If it asks again, the upload fails with a note
+  saying so rather than hanging.
+- Your batch file can use `%UBS_STEAM_DESC%` (target, build number, version,
+  commit) as the build's description, plus `%UBS_BUILD_NUMBER%`,
+  `%UBS_BRANCH%` and `%UBS_COMMIT%`. For example, in your
+  `app_build_*.vdf` keep `"Desc" ""` and pass
+  `+run_app_build -desc "%UBS_STEAM_DESC%" …\scripts\app_build_1000.vdf`.
+
+API: `POST /build/{target}/steam/{build}` (token).
 
 ## Other build machines (Mac + PC)
 
@@ -564,7 +644,7 @@ API: `GET/POST /api/launch-plans`, `PUT/DELETE /api/launch-plans/{id}`,
 
 Launch runs don't use the build queue, so they run while a Unity build is going.
 
-One global queue — only one Unity build runs at a time across all projects
+One global queue — only one Unity build (or Steam upload) runs at a time across all projects
 (two builds sharing a Library/ would corrupt it).
 
 ### Screen recording
@@ -634,6 +714,12 @@ write). The log tab's tooltip says which.
 Restart, upgrade or crash the server mid-build and the build carries on; the
 new server picks it up again.
 
+- Build output folders are readable:
+  `<output_root>/<target name>--<target id>/<YYYY-MM-DD_HHMM>_b<number>_<branch>--<build id>/`
+  (Install / Distribute / Steam runs say `install` / `distribute` / `steam`
+  instead of a number). The ids stay at the end, so lookups never depend on
+  the name. A renamed target keeps the folder it was created under, and
+  targets from before this change keep their id-only folder.
 - Each build runs under `app/runner.py`, a small detached process in its own
   session. It owns `build.sh`'s output and writes the log,
   `<id>.phases.jsonl` (phase timestamps) and, at the end, `<id>.exit.json`
@@ -864,6 +950,8 @@ All of these are on the ⚙ Settings tab (the full list, with defaults, is
 | `virtual_min_free_gb` | don't boot another below this much free memory (2.5) |
 | `virtual_idle_minutes`| shut down hand-booted ones idle this long (30; 0 = never) |
 | `java_home`           | JDK for avdmanager (default: Unity's bundled OpenJDK) |
+| `windows_local_clients` | Windows PC: client slots for running copies of a Windows build (default 4; 0 = none) |
+| `ffmpeg_path`         | Windows PC: ffmpeg for recording clients (default: found automatically) |
 
 ## Design decisions / drawbacks
 
@@ -984,13 +1072,17 @@ app/hostdisk.py      storage breakdown, who-needs-what, cleanup, capacity
 app/virtual.py       iOS Simulators / Android Emulators: create, boot (capped), shut down, idle reaper
 app/hostos/          what differs per host OS: process control (procs.py), Unity editor layout (unity.py), host_info
 app/winservice.py    Windows supervisor: keeps the server running, restarts it on request
+app/winlocal.py      Windows clients on the build PC: slots, finding the player, tiling, recording
+app/outputdirs.py    readable build output folder names
 app/peers.py         other build machines: LAN discovery, pairing, requests to them
 tests/               python3 -m unittest discover -s tests
 dev/windows/*.ps1    Windows: setup, start, install-service / uninstall-service, service, upgrade
 .github/workflows/windows.yml   tests + supervisor smoke test on a Windows runner
 dev/setup-android-emulator.sh   one-time Android emulator SDK + first AVD (on the USB drive)
 scripts/build.sh     the build pipeline (all inputs via env from the server)
-scripts/build.py     its Python half (scripts/ubsbuild/); `build.py run` replaces build.sh on Windows
+scripts/build.py     its Python half (scripts/ubsbuild/); `build.py run` replaces build.sh on Windows;
+                     `build.py steam` is the Steam upload (ubsbuild/steam.py)
+docs/coordinated-launch-plan.md   plan: launch plans that span the Mac and the PC
 config/config.example.json
 config/com.local.unitybuild.plist
 ```

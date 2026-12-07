@@ -8,6 +8,7 @@ Build pipeline entry point (Python port of build.sh, in progress).
     build.py android install <apk> <serial>
     build.py android launch <serial>
     build.py android ready <serial>
+    build.py steam
 
 All other inputs come from the UBS_* environment, as for build.sh. Exit
 status is 0 on success, else build.sh's status for the same failure (2 for a
@@ -19,6 +20,9 @@ after the Unity build; build.sh then runs the Xcode stage. build.sh calls
 this for every build and every Android / Quest deploy. Run it with -I (the
 package next to it is found by path, not sys.path).
 
+`steam` hands a finished Windows build to your SteamPipe ContentBuilder
+(ubsbuild/steam.py): fill its content folder, run your upload batch file.
+
 `run` is build.sh itself for every platform but iOS (Install / launch-only,
 Distribute, then `build`). The server runs it in place of build.sh where
 there's no bash, i.e. on a Windows build machine.
@@ -29,7 +33,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from ubsbuild import android, pipeline   # noqa: E402
+from ubsbuild import android, pipeline, steam   # noqa: E402
 from ubsbuild.common import setup_stdio  # noqa: E402
 from ubsbuild.procs import Exit          # noqa: E402
 
@@ -49,6 +53,8 @@ def _dispatch(argv) -> int:
         return pipeline.run()
     if argv == ["build"]:
         return pipeline.build()
+    if argv == ["steam"]:
+        return steam.upload()
     if len(argv) >= 2 and argv[0] == "android":
         cmd, rest = argv[1], argv[2:]
         if cmd == "deploy" and rest and rest[0] in android.DEPLOY_MODES:

@@ -103,12 +103,19 @@ SCHEMA = [
     # ---- screen recording ---------------------------------------------------
     {"key": "record_max_size", "group": "Screen recording", "label": "Android: long side at most (px)",
      "type": "int", "default": 1280, "min": 240, "max": 4096, "live": True},
-    {"key": "record_max_fps", "group": "Screen recording", "label": "Android: frames per second at most",
+    {"key": "record_max_fps", "group": "Screen recording", "label": "Android / Windows: frames per second at most",
      "type": "int", "default": 15, "min": 1, "max": 60, "live": True},
-    {"key": "record_bit_rate", "group": "Screen recording", "label": "Android: bit rate", "type": "text",
+    {"key": "record_bit_rate", "group": "Screen recording", "label": "Android / Windows: bit rate", "type": "text",
      "default": "2M", "live": True, "pattern": r"^\d+(\.\d+)?[KkMm]?$", "help": "e.g. 2M, 800K"},
     {"key": "record_max_mb", "group": "Screen recording", "label": "Stop a recording segment at (MB)",
      "type": "number", "default": 2000, "min": 10, "max": 100000, "live": True},
+    {"key": "ffmpeg_path", "group": "Screen recording", "label": "ffmpeg (records Windows clients)", "type": "path",
+     "live": True, "placeholder": "found automatically",
+     "help": "Windows build machine: winget install Gyan.FFmpeg. Uses the frames-per-second and bit-rate settings above."},
+    {"key": "windows_local_clients", "group": "Launch & deploy", "label": "Windows clients on this PC",
+     "type": "int", "default": 4, "min": 0, "max": 16, "live": False,
+     "help": "Windows build machine: launch slots (win:1 …) for running several copies of a Windows build at once "
+             "from the Launch tab, each with its own args and log. 0 hides them. Restart to apply."},
 
     # ---- simulators & emulators --------------------------------------------
     {"key": "virtual_max_running", "group": "Simulators & emulators", "label": "Booted at once", "type": "int",

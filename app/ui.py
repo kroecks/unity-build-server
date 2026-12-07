@@ -1095,7 +1095,8 @@ async function api(method, url, body) {
 let DEVS = [];
 let KIND_LABEL = { quest:"Quest", android:"Android", iphone:"iPhone", ipad:"iPad",
                    "ios-sim":"iOS Simulator", "android-emu":"Android Emulator" };
-let PLATFORM_KINDS = { ios:["iphone","ipad","ios-sim"], android:["quest","android","android-emu"] };
+let PLATFORM_KINDS = { ios:["iphone","ipad","ios-sim"], android:["quest","android","android-emu"], windows:["win-local"] };
+const isWinClient = d => d && d.kind === "win-local";
 const isVirt = d => d && (d.kind === "ios-sim" || d.kind === "android-emu");
 let VCAP = null;       // simulator / emulator boot slots (from /api/devices)
 let PROJS = [];
@@ -1624,6 +1625,7 @@ function launchPayload(id, e) {
 // same API as the build list's 📲 Install.
 const devInstallProjects = (d) => PROJS.filter(p => !p.onboard_state && compatible(p, d));
 function devInstallBlocker(d) {
+  if (isWinClient(d)) return "Windows clients have nothing to install: add this slot to a launch plan (▶ Launch tab) to run a Windows build here, with its own args and log.";
   if (isVirt(d) && !d.online) return d.state || "Not available.";
   if (!d.online) return d.state === "unauthorized"
     ? "Accept the USB debugging prompt on the device first." : "The device is offline — it can be installed to once it's seen again.";
@@ -1632,7 +1634,22 @@ function devInstallBlocker(d) {
 }
 // Install / distribute runs reuse another build's artifact; they aren't builds
 // themselves, so they get no Install / Distribute / Download of their own.
-const isDerivedRun = (b) => b.derived ?? ["install", "distribute"].includes(b.source);
+const isDerivedRun = (b) => b.derived ?? ["install", "distribute", "steam"].includes(b.source);
+// ☁ Steam: a successful Windows build of a target with Steam set up.
+function canSteam(b) {
+  if (b.platform !== "windows" || isDerivedRun(b) || b.state !== "success" || !b.has_artifact) return false;
+  const p = (typeof PROJS !== "undefined" ? PROJS : []).find(x => x.id === b.project_id);
+  return !!(p && p.steam_content_dir && p.steam_upload_script);
+}
+const steamBtnHtml = (b) => canSteam(b)
+  ? `<button class="sec" data-a="steam" title="Fill the Steam content folder and run the upload batch file">☁ Steam${b.steam_build_id ? " ✓" : ""}</button>` : "";
+async function steamUpload(b, btn, after) {
+  if (!confirm("Upload this build to Steam? The target's content folder is replaced with it and its batch file runs.")) return;
+  if (btn) { btn.disabled = true; btn.textContent = "Queuing…"; }
+  try { await api("POST", `/build/${b.project_id}/steam/${b.id}`); refreshStatus(); if (after) after(); }
+  catch(e){ alert("Steam upload failed: " + e.message); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = "☁ Steam"; } }
+}
 const isInstallable = (b) => b.has_artifact && !isDerivedRun(b);
 // Builds that go onto devices (Install); Windows builds are a download only.
 const canInstall = (b) => ["ios", "android"].includes(b.platform || "ios");
@@ -1697,6 +1714,13 @@ function renderPanelHead(d) {
       + (VCAP ? `${VCAP.running}/${VCAP.limit} boot slots in use` : "")
       + (d.kind === "ios-sim" ? " · installs need a Simulator build" : "")
       + " · runs headless: no window on the Mac — use Screen / Live to see it";
+    return;
+  }
+  if (isWinClient(d)) {
+    $("dpIosNote").innerHTML = `A client slot on this Windows PC. In a launch plan it runs the target's Windows build
+      straight from the build's folder, with its own launch args and its own log (<code>-logFile</code>). Several slots in
+      one run = several clients side by side (host + clients, a VR client …). When the run records, or has more than one
+      windowed client, each window gets its own tile of the screen so they don't overlap.`;
     return;
   }
   $("dpIosNote").innerHTML = android ? "" : `iOS can't be woken, unlocked or held awake from the Mac — there's no
@@ -2935,6 +2959,18 @@ function toggleEdit(el, p) {
       <div class="meta">A Windows build is a 64-bit IL2CPP player, zipped (⤓ on the build) — there are no devices to
         install it on. It builds only on a Windows build machine with Visual Studio's C++ tools
         (“Desktop development with C++”).</div>
+      <div class="ed-sec">Steam</div>
+      <div class="meta">☁ Steam on a finished build hands it to your own SteamPipe ContentBuilder: the server empties the
+        content folder below, extracts the build into it, then runs your upload batch file (the one that logs in and runs
+        <code>steamcmd +run_app_build</code>) and saves its output as the run's log. The Steam account is whichever one that
+        batch file logs in as — use a different batch file per project for a different account. Run it once by hand on this
+        PC to get past Steam Guard. Your batch file can use <code>%UBS_STEAM_DESC%</code> (target, build number, version,
+        commit) as the build description, and <code>%UBS_BUILD_NUMBER%</code>.</div>
+      <label>Content folder <small class="hint">(on this PC — what your depot .vdf's ContentRoot points at, e.g. …\ContentBuilder\content\windows)</small></label>
+      <input type="text" data-f="steam_content_dir" value="${esc(p.steam_content_dir || "")}" placeholder="C:\steamworks\tools\ContentBuilder\content\windows">
+      <label>Upload batch file <small class="hint">(.bat / .cmd / .ps1 — run from its own folder)</small></label>
+      <input type="text" data-f="steam_upload_script" value="${esc(p.steam_upload_script || "")}" placeholder="C:\steamworks\tools\ContentBuilder\run_build.bat">
+      <div class="toggle"><input type="checkbox" data-f="steam_clean_content" ${p.steam_clean_content!==false?"checked":""}><label>Empty the content folder before each upload <small class="hint">(so files deleted from the game don't linger in the depot)</small></label></div>
     </div>
     <div data-only="ios android">
     <div class="ed-sec">Devices &amp; launch</div>
@@ -3679,6 +3715,7 @@ function allBuildRow(b) {
       ${isBuild && b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>` : ""}
       ${isBuild && canInstall(b) ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
       ${!isBuild || b.platform === "android" || b.platform === "windows" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
+      ${steamBtnHtml(b)}
     </div>` : "";
   const hasActs = showActions && isBuild;
   // Version + commit line (only when we have them). version_label is "1.4.2 (57)".
@@ -3714,6 +3751,8 @@ function allBuildRow(b) {
       // Stop button clicks from also opening the build details.
       const inst = el.querySelector('[data-a="install"]');
       if (inst) inst.onclick = (ev) => { ev.stopPropagation(); installTo(b.project_id, b.id, inst, b.sim); };
+      const stm = el.querySelector('[data-a="steam"]');
+      if (stm) stm.onclick = (ev) => { ev.stopPropagation(); steamUpload(b, stm); };
       const dist = el.querySelector('[data-a="distribute"]');
       if (dist) dist.onclick = async (ev) => { ev.stopPropagation();
         if (!confirm("Upload this build to TestFlight / App Store Connect?")) return;
@@ -3827,7 +3866,9 @@ function renderBuildInfo(b, loading) {
   if (b.deploy) rows.push(["Deployed to", (b.device_names || []).length ? esc(b.device_names.join(", ")) : '<span class="hint">project defaults</span>']);
   const ll = launchLabel(b);
   if (ll) rows.push(["Launch", ll.replace(/^ · /, "")]);
-  if (b.from_build) rows.push([b.source === "distribute" ? "Uploaded from" : "Installed from",
+  if (b.steam_build_id) rows.push(["Steam", b.steam_build_id === "uploaded" ? "uploaded"
+    : `BuildID <code>${esc(b.steam_build_id)}</code> <span class="hint">(set it live in Steamworks → Builds)</span>`]);
+  if (b.from_build) rows.push([["distribute", "steam"].includes(b.source) ? "Uploaded from" : "Installed from",
     `<a href="#" data-a="frombuild">${esc(b.from_build_label || b.from_build)}</a>`]);
   if (b.log_run_url) rows.push(["Device logs", `<a href="${esc(b.log_run_url)}">open the run</a>`]);
   rows.push(["Artifact", b.has_artifact ? "available" : '<span class="hint">none on disk</span>']);
@@ -3855,6 +3896,7 @@ function renderBuildInfo(b, loading) {
     if (isBuild) {
       if (canInstall(b)) acts.push('<button class="sec" data-a="install">📲 Install</button>');
       if (b.platform !== "android" && b.platform !== "windows" && !b.sim) acts.push('<button class="sec" data-a="distribute">🚀 Distribute</button>');
+      if (canSteam(b)) acts.push(steamBtnHtml(b));
     }
   }
   if (b.commit_sha && navigator.clipboard) acts.push('<button class="sec" data-a="copysha">📋 Copy commit</button>');
@@ -3867,6 +3909,7 @@ function renderBuildInfo(b, loading) {
   const on = (a, fn) => { const el = box.querySelector(`[data-a="${a}"]`); if (el) el.onclick = () => fn(el); };
   on("log", () => { closeBuildInfo(); b.state === "running" ? reattach(b) : viewLog(b); });
   on("install", (el) => installTo(b.project_id, b.id, el, b.sim));
+  on("steam", (el) => steamUpload(b, el, () => { $("biMsg").textContent = "Steam upload queued — it shows under active builds."; }));
   on("distribute", async (el) => {
     if (!confirm("Upload this build to TestFlight / App Store Connect?")) return;
     el.disabled = true; el.textContent = "Uploading…";
@@ -4244,7 +4287,8 @@ function historyRow(b, active) {
       <span>
         ${isInstallable(b) ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>
           ${canInstall(b) ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
-          ${b.platform === "android" || b.platform === "windows" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}` : ""}
+          ${b.platform === "android" || b.platform === "windows" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
+          ${steamBtnHtml(b)}` : ""}
         <button class="danger" data-a="del">✕</button>
       </span>
     </div>` : ""}`;
@@ -4261,6 +4305,8 @@ function historyRow(b, active) {
   };
   const inst = el.querySelector('[data-a="install"]');
   if (inst) inst.onclick = () => installTo(b.project_id, b.id, inst, b.sim);
+  const stm = el.querySelector('[data-a="steam"]');
+  if (stm) stm.onclick = () => steamUpload(b, stm);
   const dist = el.querySelector('[data-a="distribute"]');
   if (dist) dist.onclick = async () => {
     if (!confirm("Export this build and upload it to TestFlight?")) return;
@@ -4819,7 +4865,7 @@ function lnOpenModal(editIdx) {
       : `<option value="">${picked.size ? "No project deploys to all of these devices" : "Tick a device first"}</option>`;
     $("lmProject").disabled = !ps.length;
     const mixed = new Set(devs().map(d => d.platform)).size > 1;
-    $("lmProjNote").textContent = mixed ? "iOS and Android devices need different projects — add them separately." : "";
+    $("lmProjNote").textContent = mixed ? "Devices of different platforms (iOS / Android / Windows) need different targets — add them separately." : "";
     drawLaunch(); loadBuilds();
   };
   const drawLaunch = () => {
@@ -4958,7 +5004,8 @@ function scrRender() {
   // Simulators / emulators that are up, plus physical Android devices (and
   // Quests) while they're in a run: those are captured over adb, on demand.
   const devs = DEVS.filter(d => (isVirt(d) && (d.booted || d.state === "booting"))
-                                || (!isVirt(d) && d.platform === "android" && d.online && scrRunInfo(d.id)));
+                                || (!isVirt(d) && d.platform === "android" && d.online && scrRunInfo(d.id))
+                                || (isWinClient(d) && scrRunInfo(d.id)));
   // Devices in the same run sit together, in plan order.
   const order = d => { const i = scrRunInfo(d.id); return (i ? "0" + i.run : "1") + d.name; };
   devs.sort((a, b) => order(a).localeCompare(order(b)));
@@ -5080,7 +5127,7 @@ function rvFollowLog(runId, idx) {
 async function rvShot() {
   const id = RV.dev; if (!id || RV.shotBusy) return;
   const d = devById(id);
-  if (!d || (isVirt(d) ? !d.booted : !(d.platform === "android" && d.online))) {
+  if (!d || (isVirt(d) ? !d.booted : isWinClient(d) ? !scrRunInfo(d.id) : !(d.platform === "android" && d.online))) {
     $("rvShotAge").textContent = !d ? "" : !isVirt(d) && d.platform === "ios" ? "live screen isn't available for physical iOS devices" : devState(d);
     return;
   }

@@ -49,10 +49,13 @@ from .hostos import proc as hproc, Sig
 PLATFORM_KINDS = {
     "ios": ["iphone", "ipad", "ios-sim"],
     "android": ["quest", "android", "android-emu"],
-    "windows": [],            # desktop build: a zip to download, no devices
+    # Windows builds don't install onto devices; "win-local" is a client slot
+    # on the Windows build machine itself (app/winlocal.py) for the Launch tab.
+    "windows": ["win-local"],
 }
 KIND_LABEL = {"quest": "Quest", "android": "Android", "iphone": "iPhone", "ipad": "iPad",
-              "ios-sim": "iOS Simulator", "android-emu": "Android Emulator"}
+              "ios-sim": "iOS Simulator", "android-emu": "Android Emulator",
+              "win-local": "Windows client"}
 VIRTUAL_KINDS = ("ios-sim", "android-emu")
 
 # Fallback hints when the manufacturer can't be read yet (e.g. unauthorized).

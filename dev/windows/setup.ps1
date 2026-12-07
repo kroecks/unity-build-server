@@ -80,6 +80,14 @@ if ($msvc) {
     $problems += "Visual Studio's C++ tools weren't found. Windows IL2CPP builds need Visual Studio 2022 (Community is fine) or its Build Tools with the 'Desktop development with C++' workload."
 }
 
+# Optional: ffmpeg records Windows clients started from the Launch tab.
+$ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
+if ($ffmpeg) {
+    Write-Host "ffmpeg (records Windows clients): $($ffmpeg.Source)"
+} else {
+    Write-Host "ffmpeg not found (optional): recording Windows clients needs it -- winget install Gyan.FFmpeg" -ForegroundColor DarkYellow
+}
+
 # 4. Firewall: let phones / the Mac / your browser reach the port.
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)

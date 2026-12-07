@@ -157,6 +157,16 @@ class Project:
     auto_build: bool = True
     push_merge: bool = True
     channel: str = ""
+    # Steam (Windows targets): the server hands a finished build to your own
+    # SteamPipe ContentBuilder setup instead of owning the Steam integration —
+    # it fills steam_content_dir with the player (emptying it first when
+    # steam_clean_content) and runs steam_upload_script (your batch file, which
+    # logs in and runs steamcmd +run_app_build). The Steam account is whatever
+    # that script logs in as, so a different account per project is a
+    # different script. See scripts/ubsbuild/steam.py.
+    steam_content_dir: str = ""
+    steam_upload_script: str = ""
+    steam_clean_content: bool = True
 
     @property
     def ready(self) -> bool:
@@ -220,6 +230,9 @@ INHERITABLE = [
     ("reclaim_disk", "Uninstall other Unity versions to save space", "bool", ""),
     ("clean_ignored", "git clean -fdx (nukes Library/)", "bool", ""),
     ("auto_distribute", "Auto-upload webhook builds to TestFlight", "bool", "ios"),
+    ("steam_content_dir", "Steam content folder (ContentBuilder)", "text", "windows"),
+    ("steam_upload_script", "Steam upload batch file", "text", "windows"),
+    ("steam_clean_content", "Empty the Steam content folder before each upload", "bool", "windows"),
 ]
 INHERITABLE_KEYS = [k for k, *_ in INHERITABLE]
 # Settings that used to be shareable and are now per target (a dev and a

@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -109,7 +110,9 @@ class Platforms(unittest.TestCase):
         b = server.Build(id="w1", project_id=self.ids["windows"], project_name="game_windows",
                          source="phone", deploy=False, platform="windows", state="success")
         b.artifact = str(z)
-        self.assertFalse(server._is_installable(b, "windows"))
+        # Launchable on this PC's Windows client slots (Launch tab) …
+        self.assertTrue(server._is_installable(b, "windows"))
+        # … but never "installed": Install / Distribute still refuse it.
         server.HISTORY.appendleft(b)
         try:
             r = self.c.post(f"/build/{self.ids['windows']}/install/w1", headers=H, json={})
@@ -119,6 +122,60 @@ class Platforms(unittest.TestCase):
             self.assertEqual(r.status_code, 400)
         finally:
             server.HISTORY.remove(b)
+
+    def test_output_folders_are_named_after_the_target(self):
+        proj = server.reg.get(self.ids["windows"])
+        b = server.Build(id="abcdefabcdef", project_id=proj.id, project_name=proj.name, source="phone",
+                         deploy=False, platform="windows", build_number="12", branch="main",
+                         started_at=time.mktime((2026, 12, 6, 9, 5, 0, 0, 0, -1)))
+        d = server.build_output_dir(b, proj)
+        self.assertEqual(d.parent.name, f"game_windows--{proj.id}")
+        self.assertEqual(d.name, "2026-12-06_0905_b12_main--abcdefabcdef")
+        self.assertEqual(d.parent.parent, server.OUTPUT_ROOT)
+
+    def test_steam_upload_needs_setup_then_queues_a_steam_run(self):
+        pid = self.ids["windows"]
+        out = TMP / "out-steam" / "windows"
+        out.mkdir(parents=True)
+        z = out / "Game-9-win64.zip"
+        z.write_bytes(b"PK")
+        b = server.Build(id="s1", project_id=pid, project_name="game_windows", source="phone",
+                         deploy=False, platform="windows", state="success", build_number="9")
+        b.artifact = str(z)
+        server.HISTORY.appendleft(b)
+        try:
+            r = self.c.post(f"/build/{pid}/steam/s1", headers=H)
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("Edit panel", r.json()["detail"])
+            content = TMP / "steam" / "ContentBuilder" / "content"
+            content.mkdir(parents=True)
+            script = content.parent / "run_build.bat"
+            script.write_text("@echo off\n")
+            r = self.c.patch(f"/api/projects/{pid}", headers=H, json={
+                "steam_content_dir": f'"{content}"', "steam_upload_script": str(script),
+                "steam_clean_content": False})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["steam_content_dir"], str(content))      # quotes from Explorer dropped
+            r = self.c.post(f"/build/{pid}/steam/s1", headers=H)
+            self.assertEqual(r.status_code, 200, r.text)
+            nb = server.QUEUE[-1]
+            self.assertEqual((nb.source, nb.from_build, nb.artifact, nb.build_number), ("steam", "s1", str(z), "9"))
+            self.assertTrue(server.is_derived(nb))
+            r = self.c.post(f"/build/{pid}/steam/{nb.id}", headers=H)      # not from a steam run
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("steam run, not a build", r.json()["detail"])
+            r = self.c.post(f"/build/{self.ids['android']}/steam/s1", headers=H)
+            self.assertEqual(r.status_code, 404)
+        finally:
+            server.HISTORY.remove(b)
+
+    def test_windows_clients_are_launch_targets_of_windows_targets_only(self):
+        win = server.reg.get(self.ids["windows"])
+        andr = server.reg.get(self.ids["android"])
+        slot = {"id": "win:1", "platform": "windows", "kind": "win-local"}
+        self.assertTrue(server.is_compatible(win, slot))
+        self.assertFalse(server.is_compatible(andr, slot))
+        self.assertEqual(server.allowed_kinds(win), ["win-local"])
 
 
 if __name__ == "__main__":

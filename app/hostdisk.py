@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .hostos import unity_layout as _LAYOUT
+from . import outputdirs
 
 HOME = Path.home()
 GB = 1_000_000_000
@@ -724,8 +725,8 @@ def _discover_projects(projects: list, items: list) -> None:
                            project_id=ps[0]["id"], status="project",
                            used_by=[_ref(p) for p in ps]))
     for p in projects:
-        out = CTX.output_root / p["id"]
-        if out.is_dir():
+        out = outputdirs.find_project_dir(CTX.output_root, p["id"])
+        if out:
             items.append(_item(f"proj:out:{p['id']}", "projects", "output",
                                f"{p['name']} — build output", out,
                                project_id=p["id"], status="project", used_by=[_ref(p)],
