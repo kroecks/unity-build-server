@@ -266,6 +266,9 @@ class TwoServers(unittest.TestCase):
         self.assertTrue(ov["online"], ov)
         self.assertEqual([p["name"] for p in ov["projects"]], ["PcGame"])
         self.assertIn("status", ov["projects"][0])
+        self.assertIn("recent", ov["projects"][0]["status"])      # X / Y successful builds
+        self.assertEqual(ov["waits"], [])                         # its unlock countdowns
+        self.assertIsNotNone(ov["now"])
         # Build needs this server's token, not the peer's.
         st, _ = self.mac("POST", f"/api/peers/{pc}/build/{self.project}", {}, token="")
         self.assertEqual(st, 401)

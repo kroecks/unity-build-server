@@ -22,6 +22,9 @@ DEFAULTS = {
     "am_start": "Starting: Intent { cmp=com.example.app/.Main }\n",
     "monkey_rc": 0,
     "shell_on_rc": 0,
+    "devices_out": None,         # replaces the `adb devices` listing (lines after the header)
+    "mdns_out": "",              # `adb mdns services` output
+    "serialno": {},              # transport -> getprop ro.serialno
 }
 
 
@@ -51,8 +54,14 @@ def main(argv):
     if cmd == "connect":
         print(f"connected to {argv[1]}")
         return 0
+    if cmd == "mdns":
+        sys.stdout.write(sc["mdns_out"])
+        return 0
     if cmd == "devices":
         print("List of devices attached")
+        if sc["devices_out"] is not None:
+            sys.stdout.write(sc["devices_out"])
+            return 0
         print("1WMHH000000000         device usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:1")
         print("")
         return 0
@@ -70,6 +79,9 @@ def main(argv):
         return rc
     if cmd == "shell":
         line = " ".join(argv[1:])
+        if line == "getprop ro.serialno":
+            print(sc["serialno"].get(serial, serial))
+            return 0
         if "dumpsys window policy" in line:
             print(nxt("lock"))
             return 0

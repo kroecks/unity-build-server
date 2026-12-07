@@ -50,6 +50,11 @@ saved by the service in `config/projects.json` — still no script editing.
 - **Install** on a finished build opens a device picker and re-pushes the
   artifact to the devices you tick, without rebuilding.
 
+A running build shows a progress bar (elapsed vs. that target's average) on its
+target's row, and while the build list and log are scrolled out of view a
+**current build** bar floats at the bottom of the Builds tab; tap it for the
+live log.
+
 ### Deploy logs (on by default)
 
 Whenever a build or Install puts the app on devices, its log is saved. build.sh
@@ -74,6 +79,22 @@ A phone on its lock screen but still inside its "Require passcode after…"
 grace period counts too: its launch is refused as "Locked", so the launch is
 retried (same banner and countdown) until it's unlocked.
 
+The countdowns of paired machines (see [Other build machines](#other-build-machines-mac--pc))
+show in the same banner, marked "(on <machine>)"; tapping one opens the log on
+that machine. To be told on your phone even with no page open, set a push URL
+(an [ntfy](https://ntfy.sh) topic, or any webhook that takes a plain-text POST)
+and / or an email address + SMTP server in **Settings → Notifications**, and
+*This page's address* for a tap-to-open link. One notification per wait;
+**Send a test** checks the setup. API: `POST /api/notify/test` (token).
+
+**Targets the build missed.** Deploy targets are picked when a build *starts*.
+A headset asleep then is skipped, and a WiFi Quest whose Wireless debugging
+port moved during a long build (sleep, reboot, an adb server restart) used to
+fail the install while a later **Install** worked. Now the install looks the
+device up again by its id when its old address stops answering, and after a
+successful build any target it still missed gets one automatic Install as soon
+as it's online (the build log says so). Off: `"deploy_retry_missed": false`.
+
 **Launch arguments on Install.** Install to… / Build and install to… (and the
 device panel's Install / Launch) pick how each device launches, a launch
 profile or custom args, on every platform (keep-awake is Android only).
@@ -95,6 +116,9 @@ Each project card shows, at a glance:
 - **origin/<branch>** tip, and for auto-sync projects (`merge_from`) whether the
   parent's tip is already in the branch's history (**in sync**) or how many of
   its commits aren't merged yet.
+- **Merge conflicts ahead** — for auto-sync targets, the parent is test-merged
+  in memory (`git merge-tree`, git 2.38+): if the next build's merge would
+  conflict, the card says which files, with **⤵ Resolve merge…**.
 - **Up to date / N commits not built** — commits on origin (branch + parent)
   missing from the last *successful* build. Merge commits are ignored, so a
   branch you re-synced by hand (same content, different sha) counts as up to date.
@@ -108,6 +132,27 @@ Remote tips come from `git ls-remote`; missing objects are fetched into
 `refs/ubs-status/*` (never `origin/*`), skipped while that project is building.
 Results are cached for `repo_status_ttl_s` (default 120 s); ↻ check forces one.
 API: `GET /api/projects/status[?refresh=1]`, `GET /api/builds/{id}`.
+
+### Resolving merge conflicts on the server
+
+**⤵ Merge…** on an auto-sync target (or **⤵ Resolve merge…** on its conflict
+alert) merges origin/<merge_from> into origin/<branch> on the build machine,
+in memory: nothing is checked out, no LFS download, safe while a build runs in
+that clone (it fetches into `refs/ubs-merge/*`, never `origin/*`). Each
+conflicted file shows its conflict hunks side by side with a little context;
+keep one branch's whole file, or pick per hunk (either side, or both in either
+order). **Commit, push & build** commits the merge with both parents and pushes
+it to origin/<branch> as a fast-forward; if origin moved meanwhile, nothing is
+pushed and you're asked to reload.
+
+Tick **always do this on builds** on a whole-file pick to save it as an
+auto-resolve rule on the target (`merge_auto_resolve`: `[{"path": glob, "take":
+"ours" | "theirs"}]`, ours = <branch>, theirs = <merge_from>). A build whose
+merge conflicts *only* in files covered by rules resolves them that way, logs
+it, and carries on (pushing back as usual); any other conflict still stops it.
+
+API: `GET /api/projects/{id}/merge`, `POST /api/projects/{id}/merge`
+`{ours, theirs, files: {path: {take} | {hunks: [ours|theirs|both|both_theirs_first]}}, remember: [paths], build}` (token).
 
 ## Devices
 
@@ -144,9 +189,12 @@ Per project (Edit):
 - **Apps from this server** — one card per bundle id / package name of the
   projects that can deploy to the device. It shows the **installed version**
   (`versionName (versionCode)` / `CFBundleShortVersionString (CFBundleVersion)`)
-  and the build it matches, how many builds behind the newest successful
-  build it is (build numbers are shared by every target of one app, so they
-  compare directly), and the **last time this server pushed** the app here.
+  and the build it matches, how far behind the newest successful build it is
+  — in **commits** (`git rev-list` from the installed build's commit to the
+  newest build's, merges ignored; "~N" when the clone can't tell and it's
+  estimated from the newer builds' commits), since rebuilds and several targets
+  of one bundle id make the build count overstate it — and the **last time this
+  server pushed** the app here.
   If that push succeeded but the device has a different build number, the
   card warns that the install didn't take.
 - **▶ Open** (Android wakes the screen first) · **■ Close** (force-stop) ·
@@ -517,6 +565,11 @@ the PC appear together.
   the new one to the machines it's paired with.
 - A paired machine whose address changes (DHCP) is followed automatically while
   discovery can see it. Otherwise pair it again by address.
+
+Each machine's header shows **✓ X/Y succeeding** (targets whose last build
+succeeded, of those with one); each target shows its last 10 builds' success
+rate, and a running build has a live progress bar, as on this machine's own
+target rows.
 
 The browser only talks to its own server, which forwards to the other machine
 with the token saved at pairing. That's stored in `config/peers.json` (with this

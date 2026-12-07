@@ -341,7 +341,7 @@ class PeerHub:
         p = self.get(node_id)
         out = {"node_id": node_id, "name": p.get("name") or node_id, "url": p.get("url", ""),
                "os": p.get("os", ""), "online": False, "error": "", "projects": [], "groups": [],
-               "current": None, "queued": [], "devices": [], "devices_error": "",
+               "current": None, "queued": [], "waits": [], "now": None, "devices": [], "devices_error": "",
                "fetched_at": time.time()}
 
         async def devices():
@@ -388,6 +388,10 @@ class PeerHub:
         live = live if isinstance(live, dict) else {}
         out["current"] = live.get("current")
         out["queued"] = live.get("queued") or []
+        # Its unlock countdowns, so this machine's page shows them too. Their
+        # times are on its clock; "now" lets the page convert.
+        out["waits"] = [w for w in (live.get("waits") or []) if isinstance(w, dict)]
+        out["now"] = live.get("now")
         if isinstance(devs, PeerError):
             out["devices_error"] = str(devs)
         elif isinstance(devs, dict):

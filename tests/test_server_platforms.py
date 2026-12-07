@@ -302,5 +302,110 @@ class Platforms(unittest.TestCase):
         self.assertEqual(server.allowed_kinds(win), ["win-local"])
 
 
+
+
+@unittest.skipIf(server is None, "server deps missing")
+class Wishlist(unittest.TestCase):
+    """Device "behind" in commits, retrying missed deploy targets, notifications."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = TestClient(server.app)
+        d = HOME / "game_quest"
+        (d / "ProjectSettings").mkdir(parents=True)
+        (d / "ProjectSettings/ProjectVersion.txt").write_text("m_EditorVersion: 2022.3.40f1\n")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True)
+        r = cls.c.post("/api/projects/adopt", headers=H,
+                       json={"name": "game_quest", "local_path": str(d), "platform": "android"})
+        assert r.status_code == 200, r.text
+        cls.pid = r.json()["id"]
+        cls.p = server.reg.get(cls.pid)
+
+    def tearDown(self):
+        server.QUEUE.clear()
+        for b in [b for b in server.HISTORY if b.project_id == self.pid]:
+            server.HISTORY.remove(b)
+
+    def build(self, n, sha, state="success", **kw):
+        b = server.Build(id=f"b{n}{sha}", project_id=self.pid, project_name="game_quest", source="phone",
+                         deploy=True, state=state, build_number=str(n), commit_sha=sha, **kw)
+        server.HISTORY.appendleft(b)
+        return b
+
+    def test_behind_counts_commits_not_builds(self):
+        # Builds 10..14: a rebuild of the installed commit and two builds of one newer commit.
+        self.build(10, "aaaa"); self.build(11, "aaaa"); self.build(12, "bbbb")
+        self.build(13, "cccc"); self.build(14, "cccc")
+        dev = {"id": "Q1", "kind": "quest", "platform": "android"}
+        res = server._compare_builds(dev, [self.p], {"installed": True, "build": "10"})
+        self.assertEqual(res["status"], "behind")
+        self.assertEqual(res["behind"], 4)              # builds
+        self.assertEqual(res["behind_commits"], 2)      # bbbb, cccc
+        self.assertFalse(res["behind_commits_exact"])   # no git history here: estimated
+
+    def test_recent_success_counts(self):
+        self.build(1, "a1", "success"); self.build(2, "a2", "failed"); self.build(3, "a3", "success")
+        st = self.c.get(f"/api/projects/status?project_id={self.pid}").json()[self.pid]
+        self.assertEqual(st["recent"], {"success": 2, "total": 3})
+
+    def test_missed_targets_get_one_install(self):
+        b = self.build(20, "dddd", devices=["Q1", "Q2"])
+        b.deployed_to, b.deploy_transports = ["Q1"], ["t1"]
+        b.output_dir = str(TMP / "out20"); Path(b.output_dir).mkdir(exist_ok=True)
+        (Path(b.output_dir) / "installed.txt").write_text("t1\n")
+        b.artifact = str(Path(b.output_dir) / "a.apk"); Path(b.artifact).write_text("x")
+        b.log_path.parent.mkdir(parents=True, exist_ok=True)
+        devs = {"Q1": {"id": "Q1", "kind": "quest", "platform": "android", "online": True},
+                "Q2": {"id": "Q2", "kind": "quest", "platform": "android", "online": True}}
+
+        async def scan(**_kw):
+            return None
+        with mock.patch.object(server.DEVICES, "get", side_effect=devs.get), \
+                mock.patch.object(server.DEVICES, "scan", side_effect=scan), \
+                mock.patch.object(server, "is_compatible", return_value=True):
+            self.assertEqual(server.missed_targets(b, self.p), ["Q2"])
+            import asyncio
+            asyncio.run(server.retry_missed_targets(b, self.p))
+        q = [x for x in server.QUEUE if x.project_id == self.pid]
+        self.assertEqual(len(q), 1)
+        self.assertEqual((q[0].source, q[0].devices, q[0].from_build), ("install", ["Q2"], b.id))
+        self.assertIn("missed this deploy", b.log_path.read_text())
+
+    def test_merge_endpoints_need_merge_from(self):
+        r = self.c.get(f"/api/projects/{self.pid}/merge", headers=H)
+        self.assertEqual(r.status_code, 400)
+        r = self.c.patch(f"/api/projects/{self.pid}", headers=H,
+                         json={"merge_auto_resolve": [{"path": "ProjectSettings/*", "take": "sideways"}]})
+        self.assertEqual(r.status_code, 400)
+        r = self.c.patch(f"/api/projects/{self.pid}", headers=H,
+                         json={"merge_auto_resolve": [{"path": "ProjectSettings/*", "take": "theirs"}]})
+        self.assertEqual(r.json()["merge_auto_resolve"], [{"path": "ProjectSettings/*", "take": "theirs"}])
+
+    def test_notify_test_needs_a_channel(self):
+        r = self.c.post("/api/notify/test", headers=H)
+        self.assertEqual(r.status_code, 400)
+
+    def test_unlock_notifier_sends_once_per_wait(self):
+        from app import notify
+        sent = []
+        waits = [{"key": "k1", "device": "udid", "device_name": "Ken's iPhone", "what": "Game",
+                  "build_id": "b1", "deadline": 1120, "started": 1000, "link": "#build=b1", "reason": "Unlock"}]
+        n = notify.UnlockNotifier(cfg=lambda: {"notify_url": "https://ntfy.example/t", "public_url": "http://mac:8712"},
+                                  waits=lambda: waits, node_name=lambda: "mac")
+
+        async def fake_send(cfg, title, body, link="", urgent=True):
+            sent.append((title, body, link)); return []
+        import asyncio
+        with mock.patch.object(notify, "send", side_effect=fake_send):
+            asyncio.run(n.tick(1000)); asyncio.run(n.tick(1002))
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], "Unlock Ken's iPhone (mac)")
+            self.assertIn("2:00", sent[0][1])
+            self.assertEqual(sent[0][2], "http://mac:8712/#build=b1")
+            waits.clear(); asyncio.run(n.tick(1004))
+            waits.append({"key": "k1", "build_id": "b2", "deadline": 2000, "link": "#build=b2"})
+            asyncio.run(n.tick(1006))
+            self.assertEqual(len(sent), 2)
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ of build.sh's install-only path and its post-build deploy (deploy()).
 
 Environment (set by the server, see build.sh's header): UBS_ADB, UBS_DEVICES,
 UBS_BUNDLE_ID, UBS_LAUNCH_PLAN, UBS_QUEST_SERIALS, UBS_HELD_AWAKE,
-UBS_SKIP_LAUNCH, UBS_UNINSTALL_ON_CONFLICT, UBS_UNLOCK_WAIT_SECS,
+UBS_SKIP_LAUNCH, UBS_UNINSTALL_ON_CONFLICT, UBS_DEVICE_IDS (stable ids, one per UBS_DEVICES entry), UBS_UNLOCK_WAIT_SECS,
 UBS_OUTPUT_DIR, UBS_BUILD_ID.
 """
 
@@ -117,6 +117,88 @@ def device_ready(serial: str) -> bool:
 def device_ready_quiet(serial: str) -> bool:
     with open(os.devnull, "w") as dn, redirect_stdout(dn), redirect_stderr(dn):
         return device_ready(serial)
+
+
+# --- Transport drift ---------------------------------------------------------- #
+# The server resolves each target's adb transport when the build STARTS. A
+# build takes minutes; meanwhile a Quest over WiFi can get a new Wireless
+# debugging port (sleep, reboot, an adb server restart — Unity's own bundled
+# adb kills a server of another version, dropping every WiFi connection). The
+# old transport then fails at install time, while a later Install (resolved
+# fresh) works. So before installing, check the transport still answers and,
+# if not, find the same device (UBS_DEVICE_IDS: its stable id, ro.serialno)
+# under whatever transport it has now.
+
+_MDNS_SERIAL = re.compile(r"^adb-(.+)-[A-Za-z0-9]{6}$")
+_ADDRESS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]*:\d{1,5}$")
+
+
+def device_id_for(serial: str) -> str:
+    """The stable device id the server paired with this transport, if given."""
+    ts, ids = devices(), env("UBS_DEVICE_IDS").split()
+    if len(ids) == len(ts) and serial in ts:
+        return ids[ts.index(serial)]
+    return ""
+
+
+def _state(t: str) -> str:
+    _, s = adb(t, "get-state", stderr=False)
+    return s.strip()
+
+
+def _attached() -> List[str]:
+    _, o = run([adb_path(), "devices"], stderr=False)
+    return [ln.split()[0] for ln in o.splitlines()[1:] if len(ln.split()) >= 2 and ln.split()[1] == "device"]
+
+
+def _find_transport(dev_id: str) -> str:
+    def match(t: str) -> bool:
+        if t == dev_id:
+            return True
+        m = _MDNS_SERIAL.match(t.split(".", 1)[0])
+        if m:
+            return m.group(1) == dev_id
+        if ":" in t:
+            _, sn = adb(t, "shell", "getprop", "ro.serialno", stderr=False)
+            return sn.strip() == dev_id
+        return False
+    for t in _attached():
+        if match(t):
+            return t
+    # Not attached: the headset's Wireless debugging service on mDNS.
+    _, o = run([adb_path(), "mdns", "services"], stderr=False)
+    for ln in o.splitlines():
+        parts = ln.split()
+        if len(parts) >= 3 and "_adb" in parts[1] and "pairing" not in parts[1] and _ADDRESS.match(parts[2]):
+            m = _MDNS_SERIAL.match(parts[0])
+            if (m.group(1) if m else parts[0]) == dev_id:
+                run([adb_path(), "connect", parts[2]])
+                if _state(parts[2]) == "device":
+                    return parts[2]
+    return ""
+
+
+def current_transport(serial: str) -> str:
+    """serial if it still answers, else the device's transport now (or serial
+    unchanged when it can't be found — device_ready then reports why)."""
+    if not resolve_adb():
+        return serial
+    if ":" in serial:
+        run([adb_path(), "connect", serial])
+    if _state(serial) == "device":
+        return serial
+    dev_id = device_id_for(serial)
+    if not dev_id:
+        return serial
+    for attempt in range(3):
+        t = _find_transport(dev_id)
+        if t:
+            if t != serial:
+                log(f"{dev_id}: transport changed during the build ({serial} -> {t}); installing over {t}.")
+            return t
+        if attempt < 2:
+            time.sleep(5)       # mDNS needs a moment after an adb server restart
+    return serial
 
 
 # --- Install ---------------------------------------------------------------- #
@@ -253,7 +335,7 @@ def wait_for_unlock(serial: str, what: str) -> bool:
 
 # --- Keep awake ------------------------------------------------------------- #
 
-def keep_awake(serial: str, mins: str) -> None:
+def keep_awake(serial: str, mins: str, key: str = "") -> None:
     """Launch setting "keep awake N min" (0 = off). Quest: act as worn
     (proximity override, like MQDH's toggle). Other Android: "Stay awake while
     charging". A detached timer undoes it; a newer deploy to the same device
@@ -261,11 +343,12 @@ def keep_awake(serial: str, mins: str) -> None:
     device panel (UBS_HELD_AWAKE) are left to the server. Never fails."""
     if not mins.isdigit() or int(mins) < 1:
         return
-    if in_list(serial, env("UBS_HELD_AWAKE")):
+    key = key or serial
+    if in_list(key, env("UBS_HELD_AWAKE")) or in_list(serial, env("UBS_HELD_AWAKE")):
         err(f"  Keep-awake: {serial} is held awake from the device panel — leaving its hold as is.")
         return
     secs = int(mins) * 60
-    if in_list(serial, env("UBS_QUEST_SERIALS")):
+    if in_list(key, env("UBS_QUEST_SERIALS")):
         on = "am broadcast -a com.oculus.vrpowermanager.prox_close"
         off = "am broadcast -a com.oculus.vrpowermanager.automation_disable"
         what = "will act as worn"
@@ -334,16 +417,19 @@ def launch_with_args(serial: str, args: str) -> None:
         log(LAUNCH_FAILED_HINT)
 
 
-def launch(serial: str) -> None:
-    awake, args = read_launch_plan(serial)
+def launch(serial: str, key: str = "") -> None:
+    """key = the transport the server named this target by (launch plan,
+    Quest list) when serial is the one it has now."""
+    key = key or serial
+    awake, args = read_launch_plan(key)
     wake(serial)
     # A PIN / pattern can't be dismissed over adb: give someone time to unlock
     # it. Launching anyway after a lockout is fine (the app waits behind the
     # lock screen). Quest's keyguard state means nothing off-head.
-    if not in_list(serial, env("UBS_QUEST_SERIALS")):
+    if not in_list(key, env("UBS_QUEST_SERIALS")):
         if not wait_for_unlock(serial, "launch"):
             err("  Launching anyway — the app stays paused behind the lock screen until it's unlocked.")
-    keep_awake(serial, awake)
+    keep_awake(serial, awake, key)
     if not bundle_id():
         log("No package name set — not launching.")
         return
@@ -397,13 +483,16 @@ def deploy(mode: str, artifact: str = "") -> int:
                 launch(serial)
             installed.append(serial)
             continue
-        if install_apk(artifact, serial):
+        # installed.txt and the launch plan name the target by the transport
+        # the server gave; adb talks to the one the device has now.
+        t = current_transport(serial)
+        if install_apk(artifact, t):
             installed.append(serial)
             if mode == "after-build" and skip_launch:
-                log(f"Installed on {serial} (the server launches it and saves its log).")
+                log(f"Installed on {t} (the server launches it and saves its log).")
             elif not skip_launch:
-                log(f"Installed on {serial}. Launching…")
-                launch(serial)
+                log(f"Installed on {t}. Launching…")
+                launch(t, serial)
         else:
             failed.append(serial)
     return install_summary(installed, failed)

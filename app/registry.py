@@ -122,6 +122,11 @@ class Project:
                                         # into it (e.g. "main" when branch is "ios").
                                         # CLEAN/fast-forward only; a conflict ABORTS the
                                         # build and leaves the branch untouched. Empty = off.
+    # When the merge_from merge conflicts ONLY in files matching these patterns,
+    # resolve them this way and go on building instead of aborting:
+    # [{"path": "ProjectSettings/ProjectSettings.asset", "take": "theirs"}]
+    # (ours = <branch>, theirs = <merge_from>). Set from the merge resolver.
+    merge_auto_resolve: list = field(default_factory=list)
     auto_distribute: bool = False       # upload successful webhook builds to TestFlight
                                         # automatically (uses shared ASC key in config)
     next_build_number: int = 1          # monotonic build number the server injects +

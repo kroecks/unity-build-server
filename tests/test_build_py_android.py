@@ -78,6 +78,30 @@ class Deploy(unittest.TestCase):
         self.assertIn(["-s", PHONE, "shell", "am", "force-stop", "com.example.app"], self.calls)
         self.assertEqual(self.calls[-1][:4], ["-s", PHONE, "shell", "monkey"])
 
+    def test_stale_wifi_transport_is_found_again_by_device_id(self):
+        # The Quest's Wireless debugging port changed during the build: the
+        # transport the server resolved at build start no longer answers.
+        old, new = "192.168.1.50:37001", "192.168.1.50:41234"
+        sc = {"state": {old: "none"}, "serialno": {new: QUEST},
+              "devices_out": f"{new}\tdevice product:eureka model:Quest_3\n"}
+        rc = self.run_py(["android", "deploy", "after-build", str(self.apk)], sc,
+                         UBS_DEVICES=old, UBS_DEVICE_IDS=QUEST, UBS_QUEST_SERIALS=old, UBS_SKIP_LAUNCH="1")
+        self.assertEqual(rc, 0, self.out)
+        self.assertIn("transport changed during the build", self.out)
+        self.assertIn(["-s", new, "install", "-r", str(self.apk)], self.calls)
+        # installed.txt keeps the server's name for it, so the deploy log run pairs up.
+        self.assertEqual(self.installed(), [old])
+
+    def test_stale_transport_reconnects_over_mdns(self):
+        old, new = "adb-1WMHH000000000-AbCdEf._adb-tls-connect._tcp", "192.168.1.50:41234"
+        sc = {"state": {old: "none"}, "devices_out": "",
+              "mdns_out": f"adb-{QUEST}-XyZ123\t_adb-tls-connect._tcp\t{new}\n"}
+        rc = self.run_py(["android", "deploy", "after-build", str(self.apk)], sc,
+                         UBS_DEVICES=old, UBS_DEVICE_IDS=QUEST, UBS_SKIP_LAUNCH="1")
+        self.assertEqual(rc, 0, self.out)
+        self.assertIn(["connect", new], self.calls)
+        self.assertIn(["-s", new, "install", "-r", str(self.apk)], self.calls)
+
     def test_downgrade_retries_with_d(self):
         rc = self.run_py(["android", "deploy", "install-only", str(self.apk)],
                          {"install": [[1, "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]"], [0, "Success"]]},

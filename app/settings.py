@@ -97,11 +97,38 @@ SCHEMA = [
     {"key": "deploy_record_screens", "group": "Launch & deploy",
      "label": "Record screens after every project's deploys", "type": "bool", "default": False, "live": True,
      "help": "Per project: “Record device screens after a deploy” in its Edit panel. This turns it on for all."},
+    {"key": "deploy_retry_missed", "group": "Launch & deploy",
+     "label": "Install to targets the build missed once it's done", "type": "bool", "default": True, "live": True,
+     "help": "A target asleep when the build started, or whose install failed (a WiFi Quest's adb port moved "
+             "during the build), gets an automatic Install as soon as the build succeeds and it's online."},
     {"key": "unlock_wait_s", "group": "Launch & deploy", "label": "Wait for a locked device to be unlocked (seconds)",
      "type": "int", "default": 120, "min": 0, "max": 1800, "live": True,
      "help": "Installs / launches on a locked iPhone or iPad (or an Android device with a PIN / pattern) wait "
              "this long, with a countdown banner on this page. iOS gives up after it; Android launches anyway "
              "(the app waits behind the lock screen). 0 = don't wait."},
+    # ---- notifications ------------------------------------------------------
+    {"key": "notify_unlock", "group": "Notifications", "label": "Tell me when a deploy waits for a locked device",
+     "type": "bool", "default": True, "live": True,
+     "help": "Sends to the push URL and / or email below as soon as the unlock countdown starts. "
+             "“Send a test” is under this section."},
+    {"key": "notify_url", "group": "Notifications", "label": "Push URL (ntfy topic or webhook)", "type": "text",
+     "live": True, "placeholder": "https://ntfy.sh/my-build-server-topic",
+     "help": "Plain-text POST. With ntfy, subscribe to the same topic in the ntfy phone app (pick a hard-to-guess "
+             "topic name: anyone who knows it can read it). Empty = no push."},
+    {"key": "notify_email_to", "group": "Notifications", "label": "Email to", "type": "text", "live": True,
+     "placeholder": "me@example.com", "help": "Comma-separated. Needs the SMTP server below."},
+    {"key": "smtp_host", "group": "Notifications", "label": "SMTP server", "type": "text", "live": True,
+     "placeholder": "smtp.gmail.com"},
+    {"key": "smtp_port", "group": "Notifications", "label": "SMTP port", "type": "int", "default": 587,
+     "min": 1, "max": 65535, "live": True, "help": "465 = SSL; anything else uses STARTTLS when offered."},
+    {"key": "smtp_user", "group": "Notifications", "label": "SMTP user", "type": "text", "live": True},
+    {"key": "smtp_password", "group": "Notifications", "label": "SMTP password", "type": "secret", "live": True,
+     "help": "For Gmail, an app password."},
+    {"key": "smtp_from", "group": "Notifications", "label": "From address", "type": "text", "live": True,
+     "placeholder": "the SMTP user"},
+    {"key": "public_url", "group": "Notifications", "label": "This page's address (for links)", "type": "text",
+     "live": True, "placeholder": "http://buildmac.local:8712",
+     "help": "Tapping a notification opens the waiting build here. Empty = no link."},
     {"key": "launch_parallel_deploys", "group": "Launch & deploy", "label": "Devices installed to at once",
      "type": "int", "default": 4, "min": 1, "max": 32, "live": True},
     {"key": "launch_log_max_mb", "group": "Launch & deploy", "label": "Cap each device log at (MB)",

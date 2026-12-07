@@ -192,6 +192,9 @@ async def compute(local_path: str, branch: str, merge_from: str = "",
                          "branch_only": ahead, "in_sync": behind == 0})
             if behind:
                 info["pending"] = await _pending_commits(cwd, [p_sha], [b_sha])
+                # Would the build's merge conflict? (in memory, git 2.38+; None = can't tell)
+                from .mergeresolve import conflicts as _merge_conflicts
+                info["conflicts"] = await _merge_conflicts(cwd, b_sha, p_sha)
         res["parent"] = info
 
     # 3b. The version a build would get: bundleVersion on origin. With an

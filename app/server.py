@@ -101,6 +101,8 @@ from . import outputdirs
 from . import steamcheck
 from . import shipping
 from . import winlocal
+from . import notify as notifymod
+from . import mergeresolve
 from .hostos import proc as hproc, Sig
 from .ui import INDEX_HTML
 
@@ -135,6 +137,9 @@ DEPLOY_LOG_MINUTES = max(1, min(12 * 60, int(CFG.get("deploy_log_minutes", 120))
 # ...and records their screens too (simulators / Android; off by default: a
 # deploy run can last deploy_log_minutes).
 DEPLOY_RECORD_SCREENS = bool(CFG.get("deploy_record_screens", False))
+# After a successful build + deploy, Install to the targets it missed (asleep at
+# build start, or the install failed) that are online by then.
+DEPLOY_RETRY_MISSED = bool(CFG.get("deploy_retry_missed", True))
 # How long an install / launch waits for someone to unlock a locked device
 # before giving up (0 = don't wait). The UI shows a countdown banner meanwhile.
 UNLOCK_WAIT_S = max(0, min(30 * 60, int(CFG.get("unlock_wait_s", 120))))
@@ -946,6 +951,10 @@ async def run_build(build: Build, project: Project) -> None:
         # build script installs to each. UBS_DEVICE_UDID = the first, for
         # single-device code paths.
         "UBS_DEVICES": " ".join(transports),
+        # The same targets' stable ids, in the same order: when a transport has
+        # gone stale by install time (a WiFi Quest's port changed during the
+        # build), the deploy finds the device again by id.
+        "UBS_DEVICE_IDS": " ".join(build.deployed_to) if len(build.deployed_to) == len(transports) else "",
         "UBS_DEVICE_UDID": transports[0] if transports else "",
         "UBS_RECLAIM_DISK": "1" if project.reclaim_disk else "0",
         "UBS_UNINSTALL_ON_CONFLICT": "1" if project.uninstall_on_conflict else "0",
@@ -976,6 +985,8 @@ async def run_build(build: Build, project: Project) -> None:
         "UBS_SCRIPTING_DEFINES": project.scripting_defines,
         "UBS_MERGE_FROM": project.merge_from,
         "UBS_MERGE_PUSH": "1" if project.push_merge else "0",
+        # Conflicts only in these paths are resolved this way (gitsync.merge).
+        "UBS_MERGE_RESOLVE": json.dumps(project.merge_auto_resolve or []),
         # Release targets: build.sh fails if any of these ends up in the final
         # scripting defines (the target's own or ones committed to the repo).
         "UBS_FORBIDDEN_DEFINES": ";".join(forbidden_defines(project)),
@@ -1192,6 +1203,12 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
             asyncio.get_running_loop().create_task(start_deploy_log(build, project))
         except RuntimeError:
             pass
+    if (project and DEPLOY_RETRY_MISSED and build.state == "success" and build.deploy
+            and _is_real_build(build) and platform in DEVICE_PLATFORMS and build.artifact):
+        try:
+            asyncio.get_running_loop().create_task(retry_missed_targets(build, project))
+        except RuntimeError:
+            pass
     # Auto-distribute: a successful webhook build of a project that opted in gets
     # queued for TestFlight upload (only if ASC is configured). Never auto-distribute
     # install/distribute runs themselves, or manual/failed builds.
@@ -1212,6 +1229,61 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
                 nb.from_build = build.id
                 _inherit_source(nb, build)
                 save_active()
+
+
+def missed_targets(build: Build, project: Project) -> list[str]:
+    """Real devices this build meant to install to but didn't: offline when it
+    started (resolve_deploy_targets skipped them), or build.sh's install to
+    them failed (not in installed.txt)."""
+    try:
+        installed = set((Path(build.output_dir) / "installed.txt").read_text().split())
+    except OSError:
+        installed = None                # no summary written: can't tell, don't guess
+    got = {d for d, t in zip(build.deployed_to, build.deploy_transports or []) if installed and t in installed}
+    if installed is None:
+        got = set(build.deployed_to)
+    elif not build.deploy_transports:
+        # No log capture, so transports weren't kept: trust the ids build.sh had.
+        got = set(build.deployed_to) if installed else set()
+    want = build.devices or default_device_ids(project)
+    out = []
+    for x in want:
+        d = DEVICES.get(x)
+        if x in got or x in (build.virtual_targets or []) or not d:
+            continue
+        if d.get("kind") in devmod.VIRTUAL_KINDS or not is_compatible(project, d):
+            continue
+        out.append(x)
+    return out
+
+
+async def retry_missed_targets(build: Build, project: Project) -> None:
+    """Queue one Install of this build to the targets it missed that are online
+    now — what you'd otherwise do by hand with Install after the build."""
+    missed = missed_targets(build, project)
+    if not missed:
+        return
+    try:
+        await DEVICES.scan(max_age=0)   # fresh: reconnects WiFi headsets too
+    except Exception:
+        pass
+    online = [x for x in missed if (DEVICES.get(x) or {}).get("online")]
+    names = ", ".join(_device_name(x) for x in online)
+    rest = ", ".join(_device_name(x) for x in missed if x not in online)
+    if not online:
+        _append_log(build.log_path, f"=== not installed on {rest}: still offline. Install it from this "
+                                    f"build when it's back. ===\n")
+        return
+    nb = enqueue(project, "install", True, devices=online, sim=bool(build.sim))
+    if not nb:
+        return
+    nb.artifact = build.artifact
+    nb.from_build = build.id
+    _inherit_source(nb, build)
+    save_active()
+    _append_log(build.log_path, f"=== {names} missed this deploy (asleep when the build started, or the "
+                                f"install failed); queued Install {nb.id} to it now that it's online"
+                                + (f". Still offline: {rest}" if rest else "") + " ===\n")
 
 
 async def start_deploy_log(build: Build, project: Project) -> None:
@@ -1553,6 +1625,7 @@ async def _startup() -> None:
     asyncio.create_task(hoststats.sampler(_build_pid))
     asyncio.create_task(POWER.run())
     asyncio.create_task(VIRTUAL.run())      # shuts down idle simulators / emulators
+    asyncio.create_task(UNLOCK_NOTIFIER.run())   # push / email when a deploy waits for an unlock
     for note in LAUNCH_RUNS.recover():      # launch runs active before the restart
         print(f"[launch] {note}", flush=True)
     # A clone that was mid-download when the server stopped picks up where it
@@ -2461,7 +2534,7 @@ def _apply_live(cfg: dict) -> None:
     """Put the settings that don't need a restart into effect now."""
     global CFG, BUILD_TOKEN, GITEA_WEBHOOK_SECRET, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH
     global ANDROID_KEYSTORES, ADB_CFG, KEEP_BUILDS_PER_PROJECT, BROWSE_ROOT, REPO_STATUS_TTL
-    global DEPLOY_CAPTURE_LOGS, DEPLOY_LOG_MINUTES, DEPLOY_RECORD_SCREENS, UNLOCK_WAIT_S
+    global DEPLOY_CAPTURE_LOGS, DEPLOY_LOG_MINUTES, DEPLOY_RECORD_SCREENS, UNLOCK_WAIT_S, DEPLOY_RETRY_MISSED
     global STEAM_WEBAPI_KEY, STEAM_STATUS_TTL
     CFG = cfg
     token_changed = bool(BUILD_TOKEN) and cfg.get("build_token", "") != BUILD_TOKEN
@@ -2484,6 +2557,7 @@ def _apply_live(cfg: dict) -> None:
     DEPLOY_CAPTURE_LOGS = bool(cfg.get("deploy_capture_logs", True))
     DEPLOY_LOG_MINUTES = max(1, min(12 * 60, int(cfg.get("deploy_log_minutes", 120))))
     DEPLOY_RECORD_SCREENS = bool(cfg.get("deploy_record_screens", False))
+    DEPLOY_RETRY_MISSED = bool(cfg.get("deploy_retry_missed", True))
     UNLOCK_WAIT_S = max(0, min(30 * 60, int(cfg.get("unlock_wait_s", 120))))
     _lctx.unlock_wait_s = UNLOCK_WAIT_S
     _lctx.log_max_bytes = int(float(cfg.get("launch_log_max_mb", 100)) * 1024 * 1024)
@@ -3141,7 +3215,7 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
                "webhook_deploys", "record_deploys", "reclaim_disk", "clean_ignored", "pre_build_steps",
                "ccd_project_id", "ccd_environment", "ccd_bucket",
                "addressables_profile", "remote_build_path", "scripting_defines",
-               "merge_from", "auto_distribute",
+               "merge_from", "merge_auto_resolve", "auto_distribute",
                "platform", "android_build_aab", "keystore_path", "keystore_alias",
                "target_kinds", "deploy_devices",
                "bump_version_from_devices", "uninstall_on_conflict",
@@ -3178,6 +3252,11 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
     for k in ("auto_build", "push_merge"):
         if k in fields:
             fields[k] = bool(fields[k])
+    if "merge_auto_resolve" in fields:
+        try:
+            fields["merge_auto_resolve"] = mergeresolve.valid_rules(fields["merge_auto_resolve"])
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     if "channel" in fields:
         fields["channel"] = str(fields["channel"] or "").strip().lower()
         if fields["channel"] not in CHANNELS:
@@ -3953,7 +4032,53 @@ def _compare_builds(d: dict, projs: list, inst: dict) -> dict:
                 and last.build_number and str(last.build_number) != code):
             lp["mismatch"] = True        # pushed X, device has Y: install didn't take
     res["last_push"] = lp
+    # What "behind" means to a person: commits, not build numbers. Several
+    # builds can share one commit (rebuilds, a dev + release target of the same
+    # bundle id), so N builds newer is often far fewer commits. Distinct
+    # commits among the newer builds is the cheap answer; _add_commits_behind
+    # replaces it with a git count from the installed build's commit when the
+    # clone has both commits.
+    if res["status"] == "behind" and code.isdigit():
+        n = int(code)
+        shas = {b.commit_sha for b in numbered if _build_num(b) > n and b.commit_sha}
+        if match and match.commit_sha:
+            shas.discard(match.commit_sha)
+        res["behind_commits"] = len(shas)
+        res["behind_commits_exact"] = False
     return res
+
+
+_COMMITS_CACHE: dict = {}       # (cwd, old, new) -> count; commits never change
+
+
+async def _add_commits_behind(app_row: dict) -> None:
+    """Replace the estimate with `git rev-list --count installed..latest` in the
+    clone of the installed build's target (no merges: a re-synced branch with
+    the same content shouldn't read as behind)."""
+    m, latest = app_row.get("match"), app_row.get("latest")
+    if app_row.get("status") != "behind" or not m or not latest:
+        return
+    old, new = _history_build(m["id"]), _history_build(latest["id"])
+    if not old or not new or not old.commit_sha or not new.commit_sha:
+        return
+    if old.commit_sha == new.commit_sha:
+        app_row["behind_commits"], app_row["behind_commits_exact"] = 0, True
+        return
+    p = reg.get(old.project_id) or reg.get(new.project_id)
+    if not p or not p.local_path or not Path(p.local_path).expanduser().is_dir():
+        return
+    key = (p.local_path, old.commit_sha, new.commit_sha)
+    if key not in _COMMITS_CACHE:
+        n = await repostatus._count(str(Path(p.local_path).expanduser()), f"{old.commit_sha}..{new.commit_sha}",
+                             no_merges=True)
+        if n is None:
+            return
+        _COMMITS_CACHE[key] = n
+    app_row["behind_commits"], app_row["behind_commits_exact"] = _COMMITS_CACHE[key], True
+
+
+def _history_build(build_id: str) -> Optional[Build]:
+    return next((b for b in HISTORY if b.id == build_id), None)
 
 
 def _device_activity(dev_id: str) -> list[dict]:
@@ -3991,6 +4116,11 @@ async def _device_apps(d: dict, force: bool = False) -> dict:
             apps.append({"bundle_id": t["bundle_id"],
                          "projects": [{"id": p.id, "name": p.name} for p in t["projects"]],
                          **inst, **_compare_builds(d, t["projects"], inst)})
+        for a in apps:
+            try:
+                await _add_commits_behind(a)
+            except Exception:
+                pass                    # the estimate stays
         lock_state = ""
         if transport and d.get("platform") == "ios" and d.get("kind") not in devmod.VIRTUAL_KINDS:
             lock_state = await launchruns.ios_lock_state(transport)
@@ -4295,6 +4425,9 @@ def build_summary(p: Project) -> dict:
             break
     running = CURRENT if (CURRENT and CURRENT.project_id == p.id) else None
     queued = [b for b in QUEUE if b.project_id == p.id]
+    # Success rate of the recent finished builds (cancelled ones don't count).
+    recent = [b for b in HISTORY if b.project_id == p.id and _is_real_build(b)
+              and b.state in ("success", "failed", "interrupted")][:RECENT_BUILDS_N]
 
     def brief(b: Optional[Build]) -> Optional[dict]:
         if not b:
@@ -4305,7 +4438,11 @@ def build_summary(p: Project) -> dict:
                                       "has_artifact", "artifact_url", "label", "returncode")}
     return {"last": brief(last), "last_success": brief(last_ok),
             "running": brief(running), "queued": len(queued),
+            "recent": {"success": sum(1 for b in recent if b.state == "success"), "total": len(recent)},
             "last_hook": LAST_HOOKS.get(p.id)}
+
+
+RECENT_BUILDS_N = 10
 
 
 def _same_dir(a: str, b: str) -> bool:
@@ -4716,6 +4853,75 @@ async def api_project_shipping(project_id: str, refresh: bool = False,
             "steam": (st or {}).get("data") if info and info["channel"] == "steam" else None}
 
 
+# --------------------------------------------------------------------------- #
+# Merge conflicts (targets with merge_from): resolve on the server (app/mergeresolve.py)
+# --------------------------------------------------------------------------- #
+
+def _merge_target(project_id: str) -> Project:
+    p = reg.get(project_id)
+    if not p:
+        raise HTTPException(status_code=404, detail="no such project")
+    if not p.merge_from or p.merge_from == p.branch:
+        raise HTTPException(status_code=400, detail="this target doesn't auto-merge another branch")
+    if not p.local_path or not Path(p.local_path).expanduser().is_dir():
+        raise HTTPException(status_code=409, detail="the clone isn't on this machine yet")
+    return p
+
+
+@app.get("/api/projects/{project_id}/merge")
+async def api_merge_prepare(project_id: str, x_build_token: str = Header(default="")):
+    """Merge origin/<merge_from> into origin/<branch> in memory and list the
+    conflicts: {state: up_to_date | clean | conflicts, ours, theirs, files:
+    [{path, kind: text|whole|binary|deleted, hunks: [{ours, theirs, base,
+    before, after}], rule}]}. Fetches into refs/ubs-merge/*; no checkout."""
+    _check_token(x_build_token)
+    p = _merge_target(project_id)
+    try:
+        res = await mergeresolve.prepare(str(Path(p.local_path).expanduser()), p.branch, p.merge_from,
+                                         p.merge_auto_resolve or [])
+    except mergeresolve.MergeError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    res["rules"] = p.merge_auto_resolve or []
+    res["push_merge"] = p.push_merge
+    return res
+
+
+@app.post("/api/projects/{project_id}/merge")
+async def api_merge_resolve(project_id: str, request: Request, x_build_token: str = Header(default="")):
+    """Body: {ours, theirs (the shas GET returned), files: {path: {take: ours|theirs}
+    | {hunks: [ours|theirs|both|both_theirs_first|{text}]}}, remember: [paths],
+    build: bool}. Commits the merge and pushes it to origin/<branch>; remember
+    saves whole-file picks as auto-resolve rules; build queues a build after."""
+    _check_token(x_build_token)
+    p = _merge_target(project_id)
+    body = await _json_body(request)
+    files = body.get("files")
+    if not isinstance(files, dict) or not files:
+        raise HTTPException(status_code=400, detail="files: {path: choice} is required")
+    cwd = str(Path(p.local_path).expanduser())
+    try:
+        res = await mergeresolve.resolve(cwd, p.branch, p.merge_from, str(body.get("ours") or ""),
+                                         str(body.get("theirs") or ""), files)
+    except mergeresolve.MergeError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    remember = [x for x in (body.get("remember") or []) if isinstance(x, str)]
+    if remember:
+        rules = [r for r in (p.merge_auto_resolve or []) if r.get("path") not in remember]
+        for path in remember:
+            take = (files.get(path) or {}).get("take")
+            if take in mergeresolve.TAKES:
+                rules.append({"path": path, "take": take})
+        p = reg.update(p.id, merge_auto_resolve=mergeresolve.valid_rules(rules))
+        res["rules"] = p.merge_auto_resolve
+    REPO_STATUS.pop(p.id, None)
+    schedule_repo_status(p.id, force=True)
+    if body.get("build"):
+        if not (host_block(p) or release_block(p)):
+            b = enqueue(p, "phone", True)        # same as the card's Build button
+            res["build_id"] = b.id if b else None
+    return res
+
+
 @app.get("/api/projects/status")
 async def api_projects_status(refresh: bool = False, project_id: str = ""):
     """Per-project status for the cards: build summary (live, from history) plus
@@ -4937,6 +5143,33 @@ async def api_hostdisk_clear_logs(request: Request, x_build_token: str = Header(
     return {"results": results}
 
 
+def _all_waits() -> list:
+    """Deploys blocked on a person (locked devices): the banner's list."""
+    waits = _build_waits(CURRENT) if CURRENT and CURRENT.state == "running" else []
+    return waits + LAUNCH_RUNS.waits()
+
+
+UNLOCK_NOTIFIER = notifymod.UnlockNotifier(
+    cfg=lambda: CFG, waits=_all_waits,
+    node_name=lambda: str(CFG.get("node_name") or ""))
+
+
+@app.post("/api/notify/test")
+async def api_notify_test(x_build_token: str = Header(default="")):
+    """Send a test notification through every configured channel."""
+    _check_token(x_build_token)
+    if not notifymod.configured(CFG):
+        raise HTTPException(status_code=400, detail="Set a push URL or an email address (and SMTP server) "
+                                                    "in Settings → Notifications first.")
+    base = str(CFG.get("public_url") or "").rstrip("/")
+    errs = await notifymod.send(CFG, "Test from the Unity build server",
+                                "Notifications work. You'll get one like this when a deploy waits for a "
+                                "locked device.", base + "/" if base else "", urgent=False)
+    if errs:
+        raise HTTPException(status_code=502, detail="; ".join(errs))
+    return {"ok": True}
+
+
 @app.get("/status")
 async def status():
     cur = None
@@ -4949,8 +5182,7 @@ async def status():
     # Free space where build outputs land, so the UI can warn before it fills.
     free = _disk_free_gb(OUTPUT_ROOT)
     # Deploys blocked on a person (locked devices), for the countdown banner.
-    waits = _build_waits(CURRENT) if CURRENT and CURRENT.state == "running" else []
-    waits += LAUNCH_RUNS.waits()
+    waits = _all_waits()
     return {
         "now": time.time(),          # the UI's countdown uses server time (no clock skew)
         "waits": waits,

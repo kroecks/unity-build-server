@@ -166,6 +166,21 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(git(self.origin, "rev-parse", "conflicty"), before)
         self.assertFalse((self.out / "build-info.json").exists())
 
+    def test_merge_conflict_auto_resolved_by_rule(self):
+        rules = json.dumps([{"path": "README*", "take": "theirs"}])
+        self.assertEqual(self.build(UBS_BRANCH="conflicty", UBS_MERGE_FROM="main", UBS_MERGE_RESOLVE=rules),
+                         0, self.output)
+        self.assertIn("README.md: took main's", self.output)
+        self.assertEqual((self.proj / "README.md").read_text(), "main\n")
+        head = git(self.proj, "rev-parse", "HEAD")
+        self.assertEqual(git(self.origin, "rev-parse", "conflicty"), head)      # pushed back
+        self.assertEqual(len(git(self.proj, "rev-list", "--parents", "-1", "HEAD").split()), 3)
+
+    def test_merge_conflict_not_covered_by_rules_still_stops(self):
+        rules = json.dumps([{"path": "ProjectSettings/*", "take": "theirs"}])
+        self.assertEqual(self.build(UBS_BRANCH="conflicty", UBS_MERGE_FROM="main", UBS_MERGE_RESOLVE=rules), 2)
+        self.assertIn("MERGE CONFLICT", self.output)
+
     def test_missing_branch(self):
         self.assertEqual(self.build(UBS_BRANCH="nope"), 1)
         self.assertIn("branch 'nope' does not exist on origin", self.output)

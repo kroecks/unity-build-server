@@ -14,6 +14,8 @@ first auth after idling, so network steps are timed out and retried.
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import os
 import time
 from pathlib import Path
@@ -128,6 +130,50 @@ def _ahead(branch: str) -> bool:
     return bool(capture(["git", "rev-list", f"origin/{branch}..HEAD"])[1])
 
 
+def _resolve_rules() -> list:
+    """UBS_MERGE_RESOLVE: [{"path": glob, "take": "ours"|"theirs"}] (the
+    target's merge_auto_resolve, saved from the web page's merge resolver)."""
+    try:
+        rules = json.loads(env("UBS_MERGE_RESOLVE") or "[]")
+    except ValueError:
+        return []
+    return [r for r in rules if isinstance(r, dict) and r.get("path") and r.get("take") in ("ours", "theirs")]
+
+
+def auto_resolve(conflicts: str, branch: str, mf: str) -> bool:
+    """Resolve the in-progress merge's conflicts by the target's rules, if
+    EVERY conflicted file has one; then commit the merge. False = leave it
+    (the caller aborts as before)."""
+    rules = _resolve_rules()
+    paths = [p for p in conflicts.splitlines() if p.strip()]
+    if not rules or not paths:
+        return False
+    picks = {}
+    for path in paths:
+        take = next((r["take"] for r in rules if fnmatch.fnmatchcase(path, r["path"])), None)
+        if not take:
+            return False
+        picks[path] = take
+    log(f"Merge conflict in {len(paths)} file(s), all covered by this target's auto-resolve rules:")
+    for path, take in picks.items():
+        side = branch if take == "ours" else mf
+        out_ok = call(["git", "checkout", f"--{take}", "--", path], quiet_stderr=True) == 0
+        if not out_ok:
+            # Deleted on that side: resolving to "that side" means removing it.
+            out_ok = call(["git", "rm", "-q", "--", path], quiet_stderr=True) == 0
+        else:
+            out_ok = call(["git", "add", "--", path]) == 0
+        log(f"    {path}: took {side}'s" + ("" if out_ok else "  (FAILED)"))
+        if not out_ok:
+            return False
+    if _conflicts():
+        return False
+    ident = []
+    if not capture(["git", "config", "user.email"])[1]:
+        ident = ["-c", "user.name=Unity build server", "-c", "user.email=build-server@localhost"]
+    return call(["git", *ident, "commit", "--no-edit", "-q"]) == 0
+
+
 def merge(project_dir: str, branch: str, merge_from: str, output_dir: Path) -> None:
     """Step 1a: merge origin/<merge_from> into <branch>, e.g. the 'ios' branch
     takes in 'main' so a push to main is built on ios. CLEAN only: a conflict
@@ -166,6 +212,9 @@ def merge(project_dir: str, branch: str, merge_from: str, output_dir: Path) -> N
             merge_ok = True
             break
         if _conflicts():
+            if auto_resolve(_conflicts(), branch, mf):
+                log("Conflicts resolved by the auto-resolve rules — continuing with the merged tree")
+                merge_ok = True
             break
         if tries >= net_tries():
             break
@@ -193,8 +242,9 @@ def merge(project_dir: str, branch: str, merge_from: str, output_dir: Path) -> N
     if conflicts:
         log(f"MERGE CONFLICT: origin/{mf} does not merge cleanly into {branch}.")
         err(f"  The build is aborted and origin/{branch} is untouched.")
-        err(f"  Resolve by hand:  git checkout {branch} && git merge origin/{mf}")
-        err("  …fix conflicts, commit, push, then rebuild.")
+        err("  Resolve it from the web page: the target's ⤵ Resolve merge… (pick a side per")
+        err("  file or per hunk; it commits and pushes the merge), then rebuild. Or by hand:")
+        err(f"    git checkout {branch} && git merge origin/{mf}  …fix, commit, push, rebuild.")
         indent(conflicts, captured=True, to_stderr=True)
     else:
         why = f"timed out after {net_timeout()}s" if merge_rc == 124 else f"exit {merge_rc}"

@@ -119,6 +119,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .modal-box { background:#1a1d24; border:1px solid #2a2f3a; border-radius:14px 14px 0 0;
                width:100%; max-width:720px; max-height:80vh; overflow:auto; padding:14px; }
   @media (min-width:740px){ .modal { align-items:center; } .modal-box { border-radius:14px; } }
+  /* merge resolver */
+  .mr-box { max-width:860px; max-height:90vh; }
+  .mr-file { border:1px solid #2a2f3a; border-radius:10px; padding:10px; margin-top:10px; }
+  .mr-file h3 { margin:0 0 6px; font-size:14px; overflow-wrap:anywhere; }
+  .mr-hunk { margin-top:8px; border-top:1px dashed #2a2f3a; padding-top:8px; }
+  .mr-ctx, .mr-side { font:12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap;
+                      word-break:break-word; margin:0; padding:6px 8px; border-radius:6px;
+                      height:auto; max-height:40vh; overflow:auto; border:1px solid #1a1d24; }
+  .mr-ctx { color:#9ca3af; background:#0b0d12; }
+  .mr-sides { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin:4px 0; }
+  @media (max-width:640px){ .mr-sides { grid-template-columns:1fr; } }
+  .mr-side { background:#0b0d12; border:2px solid transparent; cursor:pointer; min-height:22px; }
+  .mr-side.ours { box-shadow:inset 3px 0 #3b82f6; } .mr-side.theirs { box-shadow:inset 3px 0 #a855f7; }
+  .mr-side.picked { border-color:#22c55e; }
+  .mr-side .mr-lab { display:block; font-family:system-ui, sans-serif; font-size:11px; opacity:.7; margin-bottom:2px; }
+  .mr-picks { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .mr-picks button { padding:4px 9px; font-size:12px; }
+  .mr-picks button.on { background:#14532d; border-color:#22c55e; color:#dcfce7; }
   /* build info modal */
   .bi-box { max-width:560px; }
   .bi-kv { display:grid; grid-template-columns:auto 1fr; gap:7px 14px; font-size:13px; margin-top:12px; }
@@ -442,10 +460,30 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .unlock.urgent .ul-bar > div { background:#ef4444; }
   @keyframes ulpulse { 50% { box-shadow:0 0 0 4px rgba(239,68,68,.35), 0 6px 24px rgba(0,0,0,.55); } }
   body.has-unlock { padding-bottom:120px; }
+  /* Floating "current build": the running build, pinned to the bottom of the
+     Builds tab whenever its own rows (Recent builds / the log card) are
+     scrolled out of view. Tap = jump to its live log. */
+  .cur-float { pointer-events:auto; display:none; width:100%; max-width:696px; cursor:pointer;
+               background:#111827; border:1px solid #1d4ed8; color:#dbeafe; border-radius:12px;
+               padding:8px 12px; box-shadow:0 6px 24px rgba(0,0,0,.55); }
+  .cur-float.show { display:block; }
+  .cur-float .cf-top { display:flex; justify-content:space-between; align-items:baseline; gap:10px; font-size:13px; }
+  .cur-float .cf-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cur-float .cf-more { font-size:12px; opacity:.75; white-space:nowrap; }
+  .cur-float .rowprog { margin-top:4px !important; }
+  body.has-curfloat { padding-bottom:80px; }
+  body.has-curfloat.has-unlock { padding-bottom:190px; }
+  /* In-progress build on its target row (local and other machines' targets). */
+  .tprog { margin-top:6px; }
+  .tprog .tp-head { font-size:12px; display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
+  .tprog .tp-head a { font-size:12px; }
 </style>
 </head>
 <body>
-  <div id="unlockWrap" class="unlock-wrap" aria-live="polite"></div>
+  <div class="unlock-wrap" id="bottomDock">
+    <div class="cur-float" id="curFloat" role="button" tabindex="0" title="Jump to this build's live log"></div>
+    <div id="unlockWrap" style="display:contents" aria-live="polite"></div>
+  </div>
   <h1>Unity build machine <span class="hint" id="nodeName" style="font-weight:400"></span></h1>
 
   <div id="hostBar" class="hostbar" role="button" tabindex="0" aria-expanded="false"
@@ -862,6 +900,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="mergeModal" style="display:none" role="dialog" aria-modal="true" aria-labelledby="mrTitle">
+  <div class="modal-box mr-box">
+    <div class="proj-head">
+      <b id="mrTitle" style="min-width:0; overflow:hidden; text-overflow:ellipsis">Resolve merge</b>
+      <button class="sec" id="mrClose" style="padding:6px 10px" aria-label="Close">✕</button>
+    </div>
+    <div id="mrBody"></div>
+  </div>
+</div>
 <div class="modal" id="lnModal" style="display:none">
   <div class="modal-box">
     <div class="proj-head">
@@ -1125,6 +1172,8 @@ const isWinClient = d => d && d.kind === "win-local";
 const isVirt = d => d && (d.kind === "ios-sim" || d.kind === "android-emu");
 let VCAP = null;       // simulator / emulator boot slots (from /api/devices)
 let PROJS = [];
+// The last /status answer's running / queued builds (target rows, floating bar).
+let LIVE = { current: null, queued: [] };
 let DEV_ERRORS = [];
 let DEVS_LOADED = false;
 
@@ -1971,7 +2020,14 @@ function daRender(id, r) {
     if (a.foreground) badges.push(`<span class="badge ok">in front</span>`);
     else if (a.running) badges.push(`<span class="badge ok">running</span>`);
     if (a.status === "latest") badges.push(`<span class="badge ok">✓ latest build</span>`);
-    else if (a.status === "behind") badges.push(`<span class="badge warn">${a.behind} build${a.behind === 1 ? "" : "s"} behind</span>`);
+    else if (a.status === "behind") {
+      // Commits are what matter (several builds can share one commit); builds as the hint.
+      const bt = `${a.behind} newer build${a.behind === 1 ? "" : "s"} here`;
+      badges.push(a.behind_commits != null
+        ? `<span class="badge warn" title="${esc(bt)}${a.behind_commits_exact ? "" : " · commit count estimated from those builds"}">${
+            a.behind_commits === 0 ? "newer build of the same commit" : `${a.behind_commits_exact ? "" : "~"}${plural(a.behind_commits, "commit")} behind`}</span>`
+        : `<span class="badge warn">${a.behind} build${a.behind === 1 ? "" : "s"} behind</span>`);
+    }
     else if (a.status === "ahead") badges.push(`<span class="badge amber" title="Its build number is higher than any successful build on this server — built elsewhere or from TestFlight?">newer than builds here</span>`);
     const lines = [];
     if (unknown) lines.push(`<div class="da-line meta">Installed: ${r.online ? esc(a.error || "couldn't tell") : "unknown (device offline)"}</div>`);
@@ -2845,6 +2901,7 @@ function projectCard(p) {
         ${p.host_block ? `title="${esc(p.host_block)}"` : releaseClash(p).length ? `title="Release target with debug-only defines: ${esc(releaseClash(p).join(", "))}"` : ""}>Build${needs.length?" (configure first)":""}</button>
     </div>
     <div class="sum-badges">${platBadge} <span data-sumbadges="${p.id}">${summaryBadges(p)}</span></div>
+    <div data-tprog="${p.id}">${targetProgHtml(p.id)}</div>
     <div class="proj-body" style="display:none">
     <div style="margin-top:8px">${versionBadge} ${scriptBadge}</div>
     <div class="meta">⎇ ${esc(p.branch)}${p.bundle_id ? " · " + esc(p.bundle_id) : ""}${
@@ -2858,6 +2915,7 @@ function projectCard(p) {
     <div class="btn-row">
       ${onDevices(p) ? `<button class="sec" data-act="buildto" ${needs.length || p.host_block ?"disabled":""} title="Build and install to devices you pick">Build to…</button>` : ""}
       <button class="sec" data-act="edit">Edit</button>
+      ${p.merge_from && p.merge_from !== p.branch ? `<button class="sec" data-act="merge" title="Merge origin/${esc(p.merge_from)} into ${esc(p.branch)} here, resolving any conflicts on the page">⤵ Merge…</button>` : ""}
       ${groupById(p.group) ? `<button class="sec" data-act="dup" title="A new target starting as a copy of this one (e.g. a release build next to this dev one)">Duplicate…</button>` : ""}
     </div>
     ${!isAndroid(p) && allowedKinds(p).includes("ios-sim") ? `<div class="btn-row">
@@ -2886,6 +2944,8 @@ function projectCard(p) {
     if (ids && ids.length) startBuild(p, ids, Array.isArray(pick) ? null : pick);
   };
   el.querySelector('[data-act="edit"]').onclick = () => toggleEdit(el, p);
+  const mb = el.querySelector('[data-act="merge"]');
+  if (mb) mb.onclick = () => openMerge(p);
   const dup = el.querySelector('[data-act="dup"]');
   if (dup) dup.onclick = () => openGroupPanel("target", groupById(p.group), { base: p.id, branch: p.branch });
   const bs = el.querySelector('[data-act="buildsim"]');
@@ -3619,9 +3679,29 @@ const ICON = { success:"✓", failed:"✕", running:"●", queued:"…",
 // started, deadline, link}). One banner each, with a bar that drains to the
 // lockout; the tab title counts down too, so it shows from another tab.
 const UNLOCK = { waits: [], skew: 0, timer: 0, fast: 0, baseTitle: document.title };
+// Other machines' waits (from their overview), converted to this server's clock
+// and linked to their page.
+function peerWaits() {
+  const out = [];
+  for (const p of (PEER.list && PEER.list.paired) || []) {
+    const ov = PEER.ov[p.node_id];
+    if (!ov || !ov.online || !(ov.waits || []).length) continue;
+    // Their clock → this server's: shift by (our fetch time − their "now").
+    const shift = ov.now && ov.fetched_at ? ov.fetched_at - ov.now : 0;
+    const name = ov.name || p.name;
+    for (const w of ov.waits) out.push({ ...w, started: (w.started || 0) + shift, deadline: (w.deadline || 0) + shift,
+      device_name: `${w.device_name || w.device} (on ${name})`,
+      link: String(ov.url || p.url || "").replace(/\/+$/, "") + "/" + (w.link || ""), external: true,
+      key: `${p.node_id}:${w.key || w.device}` });
+  }
+  return out;
+}
 function setUnlockWaits(st) {
-  if (st.now) UNLOCK.skew = st.now * 1000 - Date.now();      // server clock, not ours
-  UNLOCK.waits = st.waits || [];
+  if (st) {
+    if (st.now) UNLOCK.skew = st.now * 1000 - Date.now();      // server clock, not ours
+    UNLOCK.local = st.waits || [];
+  }
+  UNLOCK.waits = (UNLOCK.local || []).concat(peerWaits());
   const wrap = $("unlockWrap");
   const sig = UNLOCK.waits.map(w => `${w.build_id || w.run_id || ""}|${w.key}|${w.deadline}`).join(",");
   if (wrap.dataset.sig !== sig) {
@@ -3631,7 +3711,8 @@ function setUnlockWaits(st) {
       const a = document.createElement("a");
       a.className = "unlock";
       a.href = w.link || "#";
-      a.title = "Open the log";
+      if (w.external) { a.target = "_blank"; a.rel = "noopener"; }
+      a.title = w.external ? "Open the log on that machine" : "Open the log";
       a.innerHTML = '<div class="ul-top"><span class="ul-title"></span><span class="ul-time"></span></div>'
                   + '<div class="ul-sub"></div><div class="ul-bar"><div></div></div>';
       a.querySelector(".ul-title").textContent = `🔒 ${w.reason || "Unlock"}: ${w.device_name || w.device}`;
@@ -3646,6 +3727,8 @@ function setUnlockWaits(st) {
     // Poll faster while something waits, so the banner goes as soon as it's unlocked.
     if (!UNLOCK.fast) UNLOCK.fast = setInterval(async () => {
       try { setUnlockWaits(await (await fetch("/status")).json()); } catch(e) {}
+      // Another machine's wait: re-read it every 2 s so its banner goes when it's unlocked.
+      if (UNLOCK.waits.some(w => w.external) && (UNLOCK.n = (UNLOCK.n || 0) + 1) % 2 === 0) loadPeers(true);
     }, 1000);
     tickUnlock();
   } else {
@@ -3685,6 +3768,9 @@ async function refreshStatus() {
     dw.textContent = `⚠ Low disk on the build machine: ${st.disk_free_gb} GB free. `
       + `Builds and saves may fail. Delete old build outputs under output_root.`;
   } else { dw.style.display = "none"; }
+  LIVE = { current: st.current, queued: st.queued || [] };
+  renderTargetProgress();
+  renderCurFloat();
   const wrap = $("history"); wrap.innerHTML = "";
 
   // #history shows ONLY the live running/queued builds; finished builds live in
@@ -4400,6 +4486,65 @@ function tickRowProgress() {
   }
 }
 setInterval(tickRowProgress, 1000);
+
+// ---- the running build on its target row + the floating "current build" --- //
+function targetProgHtml(pid) {
+  const cur = LIVE.current;
+  const q = (LIVE.queued || []).filter(b => b.project_id === pid).length;
+  if (cur && cur.project_id === pid && (cur.state === "running" || cur.state === "queued")) {
+    return `<div class="tprog">
+      <div class="tp-head"><span class="running">●</span> <b>${cur.source === "install" ? "installing" : "building"}</b>
+        ${cur.version_label ? `<span class="hint">${esc(cur.version_label)}</span>` : ""}
+        <a href="#build=${encodeURIComponent(cur.id)}" data-tp-live="${esc(cur.id)}" title="Follow the live log">live log</a>
+        ${q ? `<span class="queued">· ${q} queued</span>` : ""}</div>
+      ${rowProgHtml(cur)}</div>`;
+  }
+  return q ? `<div class="tprog"><div class="tp-head"><span class="queued">…</span> ${q} build${q === 1 ? "" : "s"} queued</div></div>` : "";
+}
+function renderTargetProgress() {
+  document.querySelectorAll("[data-tprog]").forEach(el => {
+    const html = targetProgHtml(el.dataset.tprog);
+    // Rebuild only when what's shown changes, so the bar's CSS transition stays smooth.
+    const sig = LIVE.current && LIVE.current.project_id === el.dataset.tprog
+      ? `${LIVE.current.id}|${LIVE.current.state}|${LIVE.current.avg_duration}|${LIVE.current.version_label}|${html.length}` : html;
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig; el.innerHTML = html;
+    const a = el.querySelector("[data-tp-live]");
+    if (a) a.onclick = ev => { ev.preventDefault(); reattach(LIVE.current); };
+  });
+}
+// Builds tab only, and only while neither the active-builds list nor the log
+// card showing this build is on screen.
+function inView(el) {
+  if (!el || el.offsetParent === null) return false;
+  const r = el.getBoundingClientRect();
+  return r.bottom > 40 && r.top < window.innerHeight - 40;
+}
+function renderCurFloat() {
+  const el = $("curFloat"), cur = LIVE.current;
+  const live = cur && (cur.state === "running" || cur.state === "queued");
+  const modalOpen = [...document.querySelectorAll(".modal")].some(m => m.style.display && m.style.display !== "none");
+  const show = live && !modalOpen && $("paneBuilds").style.display !== "none"
+    && !inView($("history")) && !(currentBuildId === cur.id && inView($("buildCard")));
+  el.classList.toggle("show", !!show);
+  document.body.classList.toggle("has-curfloat", !!show);
+  if (!show) { el.dataset.sig = ""; return; }
+  const q = (LIVE.queued || []).length;
+  const sig = `${cur.id}|${cur.state}|${cur.avg_duration}|${q}`;
+  if (el.dataset.sig === sig) return;
+  el.dataset.sig = sig;
+  el.innerHTML = `<div class="cf-top"><span class="cf-name"><span class="running">●</span> ${
+      cur.source === "install" ? "Installing" : "Building"} ${esc(cur.project_name || "")}${
+      cur.version_label ? ` <span class="hint">${esc(cur.version_label)}</span>` : ""}</span>
+    <span class="cf-more">${q ? `+${q} queued · ` : ""}tap for the log ↓</span></div>${cur.state === "running" ? rowProgHtml(cur) : ""}`;
+}
+$("curFloat").onclick = () => { if (LIVE.current) reattach(LIVE.current); };
+$("curFloat").onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && LIVE.current) { e.preventDefault(); reattach(LIVE.current); } };
+let cfScroll = 0;
+window.addEventListener("scroll", () => {
+  if (cfScroll) return;
+  cfScroll = requestAnimationFrame(() => { cfScroll = 0; renderCurFloat(); });
+}, { passive: true });
 function reattach(b) {
   $("buildCard").style.display="block";
   $("buildTitle").textContent = "Building: " + b.project_name;
@@ -4515,6 +4660,14 @@ function statusModel(p) {
   // badge and the auto-sync row already explain it.)
   if (par && par.behind && built && built.current) {
     m.alerts.push({cls:"", html:`The last build included <b>${esc(par.name)}</b>, but origin/${esc(g.branch ? g.branch.name : p.branch)} doesn't contain it yet — the merge-back push may have failed.`});
+  }
+  if (par && (par.conflicts || []).length) {
+    const rules = p.merge_auto_resolve || [];
+    const covered = par.conflicts.every(f => mrRuleFor(f, rules));
+    m.alerts.push({cls: covered ? "" : "red", act: "merge", html: covered
+      ? `origin/<b>${esc(par.name)}</b> conflicts with ${esc(p.branch)} in ${par.conflicts.map(f => `<code>${esc(f)}</code>`).join(", ")}; this target's auto-resolve rules cover ${par.conflicts.length === 1 ? "it" : "them all"}, so the build will resolve it.`
+      : `origin/<b>${esc(par.name)}</b> doesn't merge cleanly into <b>${esc(p.branch)}</b> — conflicts in ${par.conflicts.slice(0, 4).map(f => `<code>${esc(f)}</code>`).join(", ")}${
+          par.conflicts.length > 4 ? ` and ${par.conflicts.length - 4} more` : ""}. The next build will stop at the merge.`});
   }
   const loc = g.local || {};
   if (loc.unpushed) {
@@ -4687,7 +4840,8 @@ function statusHtml(p) {
     : `<span class="hint">no webhook received yet (triggers on ${esc(s.trigger_branch)})</span>`]);
 
   const alerts = m.alerts.map(a => `<div class="st-alert ${a.cls}">${a.html}${
-    a.act === "build" ? `<button data-act="stbuild">Build now</button>` : ""}</div>`).join("");
+    a.act === "build" ? `<button data-act="stbuild">Build now</button>`
+    : a.act === "merge" ? `<button data-act="stmerge">⤵ Resolve merge…</button>` : ""}</div>`).join("");
   const notes = (g.notes || []).map(n => `<div class="hint" style="color:#fbbf24">${esc(n)}</div>`).join("");
   return `
     ${rows.map(([k, v]) => `<div class="st-row"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("")}
@@ -4704,6 +4858,139 @@ function wireStatus(el, p) {
   if (scs) scs.addEventListener("click", () => { SC_OPEN[p.id] = !scs.parentElement.open; });
   const b = el.querySelector('[data-act="stbuild"]');
   if (b) b.onclick = (ev) => { ev.stopPropagation(); startBuild(p); };
+  const mg = el.querySelector('[data-act="stmerge"]');
+  if (mg) mg.onclick = (ev) => { ev.stopPropagation(); openMerge(p); };
+}
+
+// ---- merge resolver (targets with merge_from) ------------------------------ //
+// GET /api/projects/<id>/merge merges origin/<merge_from> into origin/<branch>
+// in memory on the server and lists the conflicts; pick a side per file or per
+// hunk, and POST commits the merge and pushes it to origin/<branch>.
+const MR = { p: null, data: null, picks: {}, remember: new Set() };
+function mrGlob(g) {
+  let re = "";
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === "*") re += "[\\s\\S]*";
+    else if (c === "?") re += "[\\s\\S]";
+    else if (c === "[") { const j = g.indexOf("]", i + 1); if (j > i) { re += "[" + g.slice(i + 1, j).replace(/^!/, "^").replace(/\\/g, "\\\\") + "]"; i = j; } else re += "\\["; }
+    else re += c.replace(/[.+^${}()|\\\/]/g, "\\$&");
+  }
+  return new RegExp("^" + re + "$");
+}
+function mrRuleFor(path, rules) {
+  for (const r of rules || []) { try { if (mrGlob(r.path).test(path)) return r.take; } catch(e) {} }
+  return null;
+}
+function closeMerge() { $("mergeModal").style.display = "none"; MR.p = null; }
+$("mrClose").onclick = closeMerge;
+$("mergeModal").onclick = e => { if (e.target === $("mergeModal")) closeMerge(); };
+document.addEventListener("keydown", e => { if (e.key === "Escape" && $("mergeModal").style.display !== "none") closeMerge(); });
+
+async function openMerge(p) {
+  MR.p = p; MR.data = null; MR.picks = {}; MR.remember = new Set();
+  $("mrTitle").textContent = `Merge ${p.merge_from} → ${p.branch} · ${p.name}`;
+  $("mrBody").innerHTML = `<div class="meta">Fetching both branches and merging them on the build machine (nothing is checked out)…</div>`;
+  $("mergeModal").style.display = "flex"; renderCurFloat();
+  try { MR.data = await api("GET", `/api/projects/${encodeURIComponent(p.id)}/merge`); }
+  catch(e) { $("mrBody").innerHTML = `<div class="meta" style="color:#fca5a5">✕ ${esc(e.message)}</div>`; return; }
+  for (const f of MR.data.files) {
+    // Start from the saved rule, if any; otherwise undecided.
+    if (f.rule) MR.picks[f.path] = { take: f.rule };
+    else if (f.kind === "text") MR.picks[f.path] = { hunks: f.hunks.map(() => null) };
+    else MR.picks[f.path] = {};
+  }
+  mrRender();
+}
+const mrSideName = (side) => side === "ours" ? MR.p.branch : MR.p.merge_from;
+function mrDone(f) {
+  const c = MR.picks[f.path] || {};
+  return !!c.take || (Array.isArray(c.hunks) && c.hunks.length && c.hunks.every(h => h != null));
+}
+function mrRender() {
+  const d = MR.data, p = MR.p, body = $("mrBody");
+  const head = `<div class="meta">${esc(p.branch)} <span class="sha">${esc(d.ours.short)}</span> ${esc(d.ours.subject || "")}<br>
+    ${esc(p.merge_from)} <span class="sha">${esc(d.theirs.short)}</span> ${esc(d.theirs.subject || "")}</div>`;
+  if (d.state === "up_to_date" || d.state === "clean") {
+    body.innerHTML = head + `<div class="st-alert" style="margin-top:10px">${d.state === "up_to_date"
+      ? `${esc(p.branch)} already has everything from ${esc(p.merge_from)}. Nothing to merge.`
+      : `It merges cleanly now — the build does this merge itself.`}</div>
+      <div class="btn-row"><button data-mr="build">Build now</button><button class="sec" data-mr="close">Close</button></div>`;
+    body.querySelector('[data-mr="build"]').onclick = () => { closeMerge(); startBuild(p); };
+    body.querySelector('[data-mr="close"]').onclick = closeMerge;
+    return;
+  }
+  const n = d.files.length, done = d.files.filter(mrDone).length;
+  let html = head + `<div class="meta" style="margin-top:6px">${n} file${n === 1 ? "" : "s"} conflict. For each, keep
+    <b style="color:#93c5fd">${esc(p.branch)}</b>'s side, <b style="color:#d8b4fe">${esc(p.merge_from)}</b>'s, or pick per hunk.
+    The merge is committed with both parents and pushed to origin/${esc(p.branch)}.</div>`;
+  d.files.forEach((f, fi) => {
+    const c = MR.picks[f.path] || {};
+    const whole = side => `<button class="sec ${c.take === side ? "on" : ""}" data-take="${side}" data-f="${fi}">Keep ${esc(mrSideName(side))}'s${
+      side === "ours" ? (f.ours_exists ? "" : " (deleted)") : (f.theirs_exists ? "" : " (deleted)")}</button>`;
+    html += `<div class="mr-file"><h3>${mrDone(f) ? "✓" : "○"} ${esc(f.path)} <span class="hint" style="font-weight:400">${
+      f.kind === "text" ? `${f.hunks.length} hunk${f.hunks.length === 1 ? "" : "s"}` : f.kind === "deleted" ? "changed on one side, deleted on the other" : f.kind === "binary" ? "binary" : "whole file"}</span></h3>
+      <div class="mr-picks">${whole("ours")} ${whole("theirs")}
+        <label class="hint" style="display:inline-flex; gap:4px; align-items:center; margin:0" title="Saved on the target: future builds resolve a conflict in this file the same way instead of stopping">
+          <input type="checkbox" data-rem="${fi}" ${MR.remember.has(f.path) ? "checked" : ""} ${c.take ? "" : "disabled"}> always do this on builds</label>
+        ${f.rule ? `<span class="badge" title="This target's auto-resolve rule">rule: ${esc(mrSideName(f.rule))}'s</span>` : ""}</div>`;
+    if (f.kind === "text") f.hunks.forEach((h, hi) => {
+      const pick = c.take || (c.hunks || [])[hi];
+      const side = (k) => `<pre class="mr-side ${k} ${pick === k || pick === "both" || pick === "both_theirs_first" ? "picked" : ""}" data-hunk="${hi}" data-f="${fi}" data-side="${k}"
+        title="Use this side for this hunk"><span class="mr-lab">${esc(mrSideName(k))}</span>${esc(h[k]) || '<span class="hint">(nothing)</span>'}</pre>`;
+      html += `<div class="mr-hunk">${h.before ? `<pre class="mr-ctx">${esc(h.before)}</pre>` : ""}
+        <div class="mr-sides">${side("ours")}${side("theirs")}</div>
+        <div class="mr-picks"><span class="hint">hunk ${hi + 1}:</span>
+          ${["ours", "theirs", "both", "both_theirs_first"].map(k => `<button class="sec ${pick === k ? "on" : ""}" data-hunk="${hi}" data-f="${fi}" data-side="${k}">${
+            k === "ours" ? esc(mrSideName("ours")) : k === "theirs" ? esc(mrSideName("theirs")) : k === "both" ? "both" : "both, " + esc(mrSideName("theirs")) + " first"}</button>`).join("")}</div>
+        ${h.after ? `<pre class="mr-ctx">${esc(h.after)}</pre>` : ""}</div>`;
+    });
+    html += `</div>`;
+  });
+  html += `<div class="meta" id="mrMsg" style="margin-top:10px"></div>
+    <div class="btn-row"><button data-mr="go" ${done === n ? "" : "disabled"}>Commit, push &amp; build</button>
+      <button class="sec" data-mr="push" ${done === n ? "" : "disabled"}>Commit &amp; push only</button></div>
+    <div class="hint">${done}/${n} resolved.</div>`;
+  body.innerHTML = html;
+  body.querySelectorAll("[data-take]").forEach(b => b.onclick = () => {
+    const f = d.files[+b.dataset.f]; MR.picks[f.path] = { take: b.dataset.take }; mrRender();
+  });
+  body.querySelectorAll("[data-hunk]").forEach(b => b.onclick = () => {
+    const f = d.files[+b.dataset.f];
+    let c = MR.picks[f.path];
+    if (!c || !Array.isArray(c.hunks)) c = MR.picks[f.path] = { hunks: f.hunks.map(() => null) };
+    c.hunks[+b.dataset.hunk] = b.dataset.side;
+    MR.remember.delete(f.path);       // per-hunk picks can't be a rule
+    mrRender();
+  });
+  body.querySelectorAll("[data-rem]").forEach(cb => cb.onchange = () => {
+    const f = d.files[+cb.dataset.rem];
+    cb.checked ? MR.remember.add(f.path) : MR.remember.delete(f.path);
+  });
+  body.querySelectorAll('[data-mr="go"], [data-mr="push"]').forEach(b => b.onclick = () => mrSubmit(b.dataset.mr === "go"));
+}
+async function mrSubmit(build) {
+  const p = MR.p, d = MR.data;
+  const files = {};
+  for (const f of d.files) files[f.path] = MR.picks[f.path].take ? { take: MR.picks[f.path].take } : { hunks: MR.picks[f.path].hunks };
+  const remember = [...MR.remember].filter(x => files[x] && files[x].take);
+  $("mrBody").querySelectorAll("button").forEach(b => b.disabled = true);
+  $("mrMsg").style.color = ""; $("mrMsg").textContent = `Committing and pushing to origin/${p.branch}…`;
+  try {
+    const r = await api("POST", `/api/projects/${encodeURIComponent(p.id)}/merge`,
+                        { ours: d.ours.sha, theirs: d.theirs.sha, files, remember, build });
+    $("mrBody").innerHTML = `<div class="st-alert">✓ Pushed merge <span class="sha">${esc(r.short)}</span> to origin/${esc(p.branch)}.
+      ${r.build_id ? `Build queued — <a href="#build=${encodeURIComponent(r.build_id)}">watch it</a>.` : ""}</div>
+      <ul class="bi-commits">${(r.summary || []).map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+      ${remember.length ? `<div class="meta">Saved ${remember.length} auto-resolve rule${remember.length === 1 ? "" : "s"} on this target.</div>` : ""}
+      <div class="btn-row"><button class="sec" data-mr="close">Close</button></div>`;
+    $("mrBody").querySelector('[data-mr="close"]').onclick = closeMerge;
+    if (remember.length) loadProjects();
+    loadProjectStatus(false); refreshStatus();
+  } catch(e) {
+    $("mrMsg").style.color = "#fca5a5"; $("mrMsg").textContent = "✕ " + e.message;
+    $("mrBody").querySelectorAll("button").forEach(b => b.disabled = false);
+  }
 }
 
 // ---- deep links: #build=<id> opens that build's log ----------------------- //
@@ -5892,6 +6179,7 @@ async function loadPeers(force) {
     }));
   }
   renderPeers();
+  setUnlockWaits(null);        // their unlock countdowns, next to this machine's
   if ($("paneSettings").style.display !== "none") renderMachines();
 }
 
@@ -5927,11 +6215,16 @@ function peerSection(p, ov, projs) {
     : ov.error ? `<span class="dot-warn">● ${esc(ov.error.includes("token") ? "pair again" : "problem")}</span>`
     : ov.online ? `<span class="dot-on">● online</span>` : `<span class="dot-off">○ checking…</span>`;
   const busy = ov.current ? ` · building ${esc(ov.current.project_name || "")}` : "";
+  // X / Y: targets whose newest finished build succeeded, of those with a build.
+  const built = projs.filter(t => t.status && t.status.last && t.status.last.state !== "running");
+  const green = built.filter(t => t.status.last.state === "success").length;
+  const health = built.length ? ` <span class="badge ${green === built.length ? "ok" : green ? "amber" : "bad"}"
+    title="Targets whose last build succeeded, of the ${built.length} with a build">✓ ${green}/${built.length} succeeding</span>` : "";
   sec.innerHTML = `
     <div class="sec-head">
       <button class="sec collapser" data-act="sec" aria-expanded="true">
         <span class="caret">▸</span> 🖥 ${esc(ov.name || p.name)}
-        <span class="hint" style="font-weight:400">${os ? esc(os) + " · " : ""}${plural(projs.length, "target")}</span></button>
+        <span class="hint" style="font-weight:400">${os ? esc(os) + " · " : ""}${plural(projs.length, "target")}</span>${health}</button>
       <span class="hint">${state}${busy} · <a href="${peerUrl(ov.url || p.url, "/")}" target="_blank" rel="noopener"
         title="Everything else (Edit, Install, devices, logs) on that machine's own page">Open its page ↗</a></span>
     </div>
@@ -5983,12 +6276,16 @@ function peerCard(p, ov, t) {
   const run = s.running;
   const el = document.createElement("div"); el.className = "card peer-card";
   const lines = [];
-  if (run) lines.push(`<div><span class="running">●</span> <b>building</b> · ${fmtDur(run.elapsed || 0)}${
-    run.version_label ? " · " + esc(run.version_label) : ""} · <a href="${peerUrl(base, "/#build=" + encodeURIComponent(run.id))}"
-    target="_blank" rel="noopener">live log ↗</a></div>`);
+  // The machine's /status has the running build with its average: a live bar.
+  const live = run && ov.current && ov.current.id === run.id ? ov.current : null;
+  if (run) lines.push(`<div><span class="running">●</span> <b>${run.source === "install" ? "installing" : "building"}</b>${
+    run.version_label ? " · " + esc(run.version_label) : ""}${live ? "" : " · " + fmtDur(run.elapsed || 0)} · <a href="${peerUrl(base, "/#build=" + encodeURIComponent(run.id))}"
+    target="_blank" rel="noopener">live log ↗</a></div>${rowProgHtml(live || run)}`);
   if (queued.length) lines.push(`<div><span class="queued">…</span> ${plural(queued.length, "build")} queued</div>`);
   if (!run) lines.push(peerBuildLine(base, s.last, "Last:") || `<div class="hint">No builds yet</div>`);
   if (s.last_success && (!s.last || s.last_success.id !== s.last.id)) lines.push(peerBuildLine(base, s.last_success, "Last success:"));
+  const rc = s.recent;
+  if (rc && rc.total) lines.push(`<div class="hint" title="Of this target's last ${rc.total} finished builds on that machine">✓ ${rc.success}/${rc.total} recent builds succeeded</div>`);
   const why = !ov.online ? "That machine isn't answering" : t.onboard_state ? "Still being set up on that machine"
     : t.host_block || "";
   const msg = PEER.msg[p.node_id + "/" + t.id];
@@ -6596,6 +6893,19 @@ function stRender() {
     b.textContent = ST.clear[k] ? "Undo clear" : "Clear"; stDirty();
   });
   box.querySelectorAll("[data-up]").forEach(b => b.onclick = () => stUpload(b.dataset.accept, path => { $(b.dataset.up).value = path; stDirty(); }));
+  const ng = box.querySelector('details[data-g="Notifications"]');
+  if (ng) {
+    const row = document.createElement("div"); row.className = "row"; row.style.marginTop = "8px";
+    row.innerHTML = `<button class="sec" data-ntest>Send a test</button><span class="hint" data-nmsg>Save first: the test uses the saved settings.</span>`;
+    ng.appendChild(row);
+    row.querySelector("[data-ntest]").onclick = async ev => {
+      const b = ev.currentTarget, m = row.querySelector("[data-nmsg]");
+      b.disabled = true; m.textContent = "Sending…";
+      try { await api("POST", "/api/notify/test"); m.textContent = "✓ Sent — check your phone / inbox."; }
+      catch(e) { m.textContent = "✕ " + e.message; }
+      finally { b.disabled = false; }
+    };
+  }
   if ($("stKs")) { stRenderKs(); $("stKsAdd").onclick = () => { ST.ks.push({ path: "", store_pass_set: false, key_pass_set: false }); stRenderKs(); stDirty(); }; }
   ST.clear = {};
   stDirty();
