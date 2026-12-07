@@ -98,6 +98,7 @@ from . import configfiles
 from . import hostos
 from . import peers as peersmod
 from . import outputdirs
+from . import shipping
 from . import winlocal
 from .hostos import proc as hproc, Sig
 from .ui import INDEX_HTML
@@ -147,6 +148,11 @@ GITEA_WEBHOOK_SECRET = CFG.get("gitea_webhook_secret", "").encode()
 ASC_KEY_ID = CFG.get("asc_key_id", "")
 ASC_ISSUER_ID = CFG.get("asc_issuer_id", "")
 ASC_KEY_PATH = str(Path(CFG["asc_key_path"]).expanduser()) if CFG.get("asc_key_path") else ""
+
+# Steamworks Web API publisher key (optional): reads which build is live on each
+# branch and the recent builds, for the target cards and the ship guard.
+STEAM_WEBAPI_KEY = CFG.get("steam_webapi_key", "")
+STEAM_STATUS_TTL = float(CFG.get("steam_status_ttl_s", 300))
 
 # Android keystore PASSWORDS (host-level secrets, like the ASC key — never in the
 # registry or the UI). Keyed by keystore path as entered on the project; a
@@ -997,9 +1003,11 @@ async def run_build(build: Build, project: Project) -> None:
             "UBS_BRANCH": (src.branch if src else "") or project.branch,
             "UBS_COMMIT": (src.commit_sha if src else "") or "",
             # For the batch file: steamcmd +run_app_build -desc "%UBS_STEAM_DESC%" …
-            "UBS_STEAM_DESC": " ".join(x for x in (
-                project.name, f"b{src.build_number}" if src and src.build_number else "",
-                (src.version if src else ""), (src.commit_sha or "")[:8] if src else "") if x),
+            # "<target> b57 v1.4.2 abcd1234": shipping.parse_desc reads the
+            # number and version back from Steam's build list.
+            "UBS_STEAM_DESC": shipping.make_desc(
+                project.name, (src.build_number if src else "") or "",
+                (src.version if src else "") or "", (src.commit_sha if src else "") or ""),
         })
     # Unity / UGS service accounts from Settings (else the service's own env).
     for key, var in (("unity_service_account_id", "UNITY_SERVICE_ACCOUNT_ID"),
@@ -1189,10 +1197,19 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
     if (project and build.state == "success" and build.source == "gitea" and platform == "ios"
             and not build.sim and project.auto_distribute and ASC_KEY_ID and ASC_ISSUER_ID and ASC_KEY_PATH):
         archive = _find_archive(build)
-        if archive:
+        why = ship_block(project, build.version, build.build_number) if archive else ""
+        if why:
+            try:
+                with open(build.log_path, "a") as lf:
+                    lf.write(f"=== not auto-distributed: {why} ===\n")
+            except OSError:
+                pass
+        elif archive:
             nb = enqueue(project, "distribute", False)
             if nb:
                 nb.artifact = archive
+                nb.from_build = build.id
+                _inherit_source(nb, build)
                 save_active()
 
 
@@ -2444,6 +2461,7 @@ def _apply_live(cfg: dict) -> None:
     global CFG, BUILD_TOKEN, GITEA_WEBHOOK_SECRET, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH
     global ANDROID_KEYSTORES, ADB_CFG, KEEP_BUILDS_PER_PROJECT, BROWSE_ROOT, REPO_STATUS_TTL
     global DEPLOY_CAPTURE_LOGS, DEPLOY_LOG_MINUTES, DEPLOY_RECORD_SCREENS, UNLOCK_WAIT_S
+    global STEAM_WEBAPI_KEY, STEAM_STATUS_TTL
     CFG = cfg
     token_changed = bool(BUILD_TOKEN) and cfg.get("build_token", "") != BUILD_TOKEN
     BUILD_TOKEN = cfg.get("build_token", "")
@@ -2453,6 +2471,10 @@ def _apply_live(cfg: dict) -> None:
     ASC_KEY_ID = cfg.get("asc_key_id", "")
     ASC_ISSUER_ID = cfg.get("asc_issuer_id", "")
     ASC_KEY_PATH = str(Path(cfg["asc_key_path"]).expanduser()) if cfg.get("asc_key_path") else ""
+    if cfg.get("steam_webapi_key", "") != STEAM_WEBAPI_KEY:
+        STEAM_STATE.clear()                         # re-read Steam with the new key
+    STEAM_WEBAPI_KEY = cfg.get("steam_webapi_key", "")
+    STEAM_STATUS_TTL = float(cfg.get("steam_status_ttl_s", 300))
     ANDROID_KEYSTORES = cfg.get("android_keystores", {}) or {}
     ADB_CFG = str(Path(cfg["adb_path"]).expanduser()) if cfg.get("adb_path") else ""
     KEEP_BUILDS_PER_PROJECT = int(cfg.get("keep_builds_per_project", 10))
@@ -3124,8 +3146,18 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
                "bump_version_from_devices", "uninstall_on_conflict",
                "default_launch_profile", "default_launches", "inherit", "group",
                "auto_build", "push_merge", "channel",
-               "steam_content_dir", "steam_upload_script", "steam_clean_content"}
+               "steam_content_dir", "steam_upload_script", "steam_clean_content",
+               "steam_app_id", "steam_branch", "ship_guard", "ship_require_new_version"}
     fields = {k: v for k, v in body.items() if k in allowed}
+    if "steam_app_id" in fields:
+        fields["steam_app_id"] = str(fields["steam_app_id"] or "").strip()
+        if fields["steam_app_id"] and not fields["steam_app_id"].isdigit():
+            raise HTTPException(status_code=400, detail="Steam App ID is a number (Steamworks → App Admin)")
+    if "steam_branch" in fields:
+        fields["steam_branch"] = str(fields["steam_branch"] or "").strip()[:64]
+    for k in ("ship_guard", "ship_require_new_version"):
+        if k in fields:
+            fields[k] = bool(fields[k])
     for k in ("steam_content_dir", "steam_upload_script"):
         if k in fields:
             fields[k] = str(fields[k] or "").strip().strip('"')[:500]
@@ -4340,6 +4372,241 @@ def schedule_repo_status(project_id: str, force: bool = False) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------- #
+# Versions and what's shipped (Steam / TestFlight) — see app/shipping.py
+# --------------------------------------------------------------------------- #
+# A target's card shows the version + build number of its last successful
+# build, the build number its next build gets, the bundleVersion committed on
+# origin, and where the app stands on its store: this server's own Steam
+# uploads / TestFlight distributes (of every target that ships the same app),
+# plus, with a Steamworks Web API key, what Steam itself reports. ☁ Steam and
+# 🚀 Distribute refuse a build that wouldn't move the app forward (409), unless
+# forced.
+
+CHANNEL_LABELS = {"steam": "Steam", "testflight": "TestFlight"}
+STEAM_STATE: dict = {}                      # app id -> {"at", "data", "error"}
+STEAM_TASKS: "dict[str, asyncio.Task]" = {}
+STEAM_API = shipping.SteamWebApi()
+STEAM_GUARD_MAX_AGE = 60                    # an upload re-reads Steam if older (s)
+
+
+def ship_channel(p: Project) -> str:
+    plat = p.platform or "ios"
+    return "steam" if plat == "windows" else "testflight" if plat == "ios" else ""
+
+
+def _ship_peers(p: Project, channel: str) -> set:
+    """Targets whose uploads count as the same app on this channel: the same
+    Steam App ID, or iOS targets with the same bundle id."""
+    if channel == "steam" and p.steam_app_id:
+        return {o.id for o in reg.list() if o.steam_app_id == p.steam_app_id} | {p.id}
+    if channel == "testflight" and p.bundle_id:
+        return {o.id for o in reg.list()
+                if (o.platform or "ios") == "ios" and o.bundle_id == p.bundle_id} | {p.id}
+    return {p.id}
+
+
+def local_shipped(p: Project, channel: str) -> list:
+    """This server's uploads of the app on a channel: successful runs, and
+    ones queued / running now (so two uploads can't race past the guard)."""
+    src = "steam" if channel == "steam" else "distribute"
+    peers = _ship_peers(p, channel)
+    out, seen = [], set()
+    for b in [x for x in ([CURRENT, _REATTACH] + list(QUEUE)) if x] + list(HISTORY):
+        if b.id in seen or b.source != src or b.project_id not in peers:
+            continue
+        seen.add(b.id)
+        pending = b.state in ("queued", "running")
+        if not pending and b.state != "success":
+            continue
+        out.append({"version": b.version or "", "build_number": b.build_number or "",
+                    "steam_build_id": b.steam_build_id if b.steam_build_id != "uploaded" else "",
+                    "build_id": b.from_build or "", "run_id": b.id, "project_id": b.project_id,
+                    "time": b.finished_at or b.created_at, "from": "server", "pending": pending})
+    return out
+
+
+def _steam_remote(data: dict, local: list) -> list:
+    """Steam's builds this server has no record of, whose description says
+    their build number / version (uploads from elsewhere, or older ones)."""
+    known = {e["steam_build_id"] for e in local if e.get("steam_build_id")}
+    return [{"version": b["version"], "build_number": b["build_number"],
+             "steam_build_id": b["build_id"], "time": b["created"], "from": "steam",
+             "description": b["description"]}
+            for b in (data or {}).get("builds", [])
+            if b["build_id"] not in known and (b["build_number"] or b["version"])]
+
+
+def _steam_live(branch: str, data: dict, entries: list) -> dict:
+    """The build live on a branch, with its version when we can tell."""
+    br = next((x for x in data.get("branches", []) if x["name"] == branch), None)
+    if not br:
+        return {"branch": branch, "missing": True,
+                "branches": [x["name"] for x in data.get("branches", [])]}
+    bid = br["build_id"]
+    known = next((e for e in entries if bid and e.get("steam_build_id") == bid), None)
+    if not known:
+        sb = next((b for b in data.get("builds", []) if b["build_id"] == bid), None)
+        known = {"version": sb["version"], "build_number": sb["build_number"]} if sb else {}
+    return {"branch": branch, "build_id": bid, "updated": br.get("updated", 0),
+            "version": known.get("version", ""), "build_number": known.get("build_number", ""),
+            "label": shipping.label(known), "build": known.get("build_id", "")}
+
+
+def ship_entries(p: Project) -> tuple:
+    """(info, entries): what the card shows about the target's store, and the
+    shipped entries the guard compares against. info is None for platforms
+    without a channel here (Android)."""
+    ch = ship_channel(p)
+    if not ch:
+        return None, []
+    local = local_shipped(p, ch)
+    entries = list(local)
+    info: dict = {"channel": ch, "label": CHANNEL_LABELS[ch], "guard": bool(p.ship_guard),
+                  "require_new_version": bool(p.ship_require_new_version),
+                  "remote": "", "remote_error": "", "checked_at": None, "live": None}
+    if ch == "steam":
+        info["app_id"] = p.steam_app_id
+        info["branch"] = shipping.normalize_branch_name(p.steam_branch)
+        if p.steam_app_id and STEAM_WEBAPI_KEY:
+            info["remote"] = "steam"
+            st = STEAM_STATE.get(p.steam_app_id)
+            if st:
+                info["checked_at"] = st["at"]
+                info["remote_error"] = st.get("error", "")
+                if st.get("data"):
+                    entries += _steam_remote(st["data"], local)
+                    info["live"] = _steam_live(info["branch"], st["data"], entries)
+                    info["steam_builds"] = len(st["data"].get("builds", []))
+        elif p.steam_app_id:
+            info["remote_note"] = "add a Steamworks Web API key (⚙ Settings → Steam) to see what's live"
+    top = shipping.newest(entries)
+    info["latest"] = ({k: top.get(k) for k in ("version", "build_number", "steam_build_id", "from",
+                                                "pending", "time", "build_id")}
+                      | {"label": shipping.label(top)}) if top else None
+    info["count"] = len(entries)
+    return info, entries
+
+
+async def refresh_steam(app_id: str) -> None:
+    prev = STEAM_STATE.get(app_id) or {}
+    try:
+        data = await asyncio.to_thread(STEAM_API.app_state, STEAM_WEBAPI_KEY, app_id)
+        STEAM_STATE[app_id] = {"at": time.time(), "data": data, "error": ""}
+    except shipping.SteamApiError as e:
+        STEAM_STATE[app_id] = {"at": time.time(), "data": prev.get("data"), "error": str(e)}
+    except Exception as e:                      # never let a bad reply break the page
+        STEAM_STATE[app_id] = {"at": time.time(), "data": prev.get("data"), "error": f"Steam check failed: {e!r}"}
+
+
+def schedule_steam(app_id: str, force: bool = False) -> bool:
+    """Background Steam re-read when the cached one is old (or forced)."""
+    if not app_id or not STEAM_WEBAPI_KEY:
+        return False
+    t = STEAM_TASKS.get(app_id)
+    if t and not t.done():
+        return True
+    st = STEAM_STATE.get(app_id)
+    if not force and st and time.time() - st["at"] < STEAM_STATUS_TTL:
+        return False
+    try:
+        STEAM_TASKS[app_id] = asyncio.get_running_loop().create_task(refresh_steam(app_id))
+    except RuntimeError:
+        return False
+    return True
+
+
+def ship_block(p: Project, version: str, number: str) -> str:
+    """Why the guard refuses (version, number) on the target's channel ("" =
+    it may go). Uses what's cached; see ship_guard for a fresh Steam read."""
+    if not p.ship_guard:
+        return ""
+    info, entries = ship_entries(p)
+    if not info:
+        return ""
+    r = shipping.check(version, number, entries, p.ship_require_new_version, channel=info["label"])
+    return "" if r["ok"] else r["reason"]
+
+
+async def ship_guard(p: Project, b: Build, force: bool) -> None:
+    """Raise 409 if b mustn't go out (and force isn't set). Re-reads Steam
+    first when the cached state is older than a minute."""
+    if force or not p.ship_guard:
+        return
+    if ship_channel(p) == "steam" and p.steam_app_id and STEAM_WEBAPI_KEY:
+        st = STEAM_STATE.get(p.steam_app_id)
+        if not st or time.time() - st["at"] > STEAM_GUARD_MAX_AGE:
+            try:
+                await asyncio.wait_for(refresh_steam(p.steam_app_id), timeout=20)
+            except asyncio.TimeoutError:
+                pass                            # Steam slow: judge on what we have
+    why = ship_block(p, b.version, b.build_number)
+    if why:
+        raise HTTPException(status_code=409, detail=why, headers={"X-UBS-Ship-Guard": "1"})
+
+
+async def _force_flag(request: Request, force: bool) -> bool:
+    if force:
+        return True
+    body = await _json_body(request)
+    return bool(body.get("force")) if isinstance(body, dict) else False
+
+
+def version_info(p: Project) -> dict:
+    """Last successful build's version / number, the next build number and
+    the bundleVersion on origin (the version the next build gets)."""
+    built = next((b for b in HISTORY if b.project_id == p.id and _is_real_build(b)
+                  and b.state == "success"), None)
+    ver = (REPO_STATUS.get(p.id) or {}).get("version") or {}
+    cands = [v for v in (ver.get("branch"), ver.get("parent")) if v]
+    origin = max(cands, key=shipping.version_key) if cands else ""
+    nxt = reg.peek_build_number(p.id)
+    return {"built": {"id": built.id, "version": built.version, "build_number": built.build_number,
+                      "label": shipping.label({"version": built.version, "build_number": built.build_number}),
+                      "steam_build_id": built.steam_build_id} if built else None,
+            "next_build_number": str(nxt) if nxt else "",
+            "origin_version": origin, "origin_versions": ver}
+
+
+def ship_status(p: Project, vinfo: dict) -> Optional[dict]:
+    """ship_entries' info plus the guard's verdict on the last successful
+    build (can it be uploaded?) and on the next one (will it be?)."""
+    info, entries = ship_entries(p)
+    if not info:
+        return None
+    built = vinfo.get("built")
+    if built:
+        # Already shipped this exact build? Then it's not a candidate any more.
+        r = shipping.check(built["version"], built["build_number"], entries,
+                           p.ship_require_new_version, channel=info["label"])
+        info["built_check"] = {"ok": r["ok"], "reason": r["reason"],
+                               "shipped": any(e.get("build_id") == built["id"] for e in entries)}
+    nv = vinfo.get("origin_version") or (built or {}).get("version") or ""
+    r = shipping.check(nv, vinfo.get("next_build_number"), entries,
+                       p.ship_require_new_version, channel=info["label"])
+    info["next_check"] = {"ok": r["ok"], "reason": r["reason"]}
+    return info
+
+
+@app.get("/api/projects/{project_id}/shipping")
+async def api_project_shipping(project_id: str, refresh: bool = False,
+                               x_build_token: str = Header(default="")):
+    """What the target's store channel holds: this server's uploads, and with
+    a Steam key Steam's branches and recent builds (raw, normalised), for
+    checking the setup. ?refresh=1 re-reads Steam first."""
+    _check_token(x_build_token)
+    p = reg.get(project_id)
+    if not p:
+        raise HTTPException(status_code=404, detail="no such project")
+    if refresh and ship_channel(p) == "steam" and p.steam_app_id and STEAM_WEBAPI_KEY:
+        await refresh_steam(p.steam_app_id)
+    vinfo = version_info(p)
+    info, entries = ship_entries(p)
+    st = STEAM_STATE.get(p.steam_app_id) if p.steam_app_id else None
+    return {"version": vinfo, "ship": ship_status(p, vinfo), "entries": entries,
+            "steam": (st or {}).get("data") if info and info["channel"] == "steam" else None}
+
+
 @app.get("/api/projects/status")
 async def api_projects_status(refresh: bool = False, project_id: str = ""):
     """Per-project status for the cards: build summary (live, from history) plus
@@ -4363,6 +4630,10 @@ async def api_projects_status(refresh: bool = False, project_id: str = ""):
         d["branch"] = p.branch
         d["merge_from"] = p.merge_from
         d["trigger_branch"] = p.merge_from or p.branch
+        d["version"] = version_info(p)
+        if ship_channel(p) == "steam" and p.steam_app_id:
+            d["ship_checking"] = schedule_steam(p.steam_app_id, force=refresh)
+        d["ship"] = ship_status(p, d["version"])
         out[p.id] = d
     return out
 
@@ -5357,8 +5628,10 @@ async def install_artifact(project_id: str, build_id: str, request: Request,
 
 
 @app.post("/build/{project_id}/distribute/{build_id}")
-async def distribute_build(project_id: str, build_id: str, x_build_token: str = Header(default="")):
-    """Export a built archive for App Store and upload it to TestFlight."""
+async def distribute_build(project_id: str, build_id: str, request: Request, force: bool = False,
+                           x_build_token: str = Header(default="")):
+    """Export a built archive for App Store and upload it to TestFlight.
+    409 when the ship guard refuses it; ?force=1 (or {"force": true}) overrides."""
     _check_token(x_build_token)
     proj = reg.get(project_id)
     b = find_build(build_id)
@@ -5382,6 +5655,7 @@ async def distribute_build(project_id: str, build_id: str, x_build_token: str = 
     archive = _find_archive(b)
     if not archive:
         raise HTTPException(status_code=404, detail="no .xcarchive for this build to distribute")
+    await ship_guard(proj, b, await _force_flag(request, force))
     nb = enqueue(proj, "distribute", False)
     nb.artifact = archive   # the build script reads this as UBS_DISTRIBUTE_ARCHIVE
     nb.from_build = b.id
@@ -5404,10 +5678,12 @@ def steam_setup_problem(proj: Project) -> str:
 
 
 @app.post("/build/{project_id}/steam/{build_id}")
-async def steam_upload(project_id: str, build_id: str, x_build_token: str = Header(default="")):
+async def steam_upload(project_id: str, build_id: str, request: Request, force: bool = False,
+                       x_build_token: str = Header(default="")):
     """Hand a finished Windows build to the target's SteamPipe ContentBuilder:
     fill its content folder with the player and run its upload batch file
-    (scripts/ubsbuild/steam.py). Queued like Distribute, with its own log."""
+    (scripts/ubsbuild/steam.py). Queued like Distribute, with its own log.
+    409 when the ship guard refuses it; ?force=1 (or {"force": true}) overrides."""
     _check_token(x_build_token)
     proj = reg.get(project_id)
     b = find_build(build_id)
@@ -5423,6 +5699,7 @@ async def steam_upload(project_id: str, build_id: str, x_build_token: str = Head
     why = steam_setup_problem(proj)
     if why:
         raise HTTPException(status_code=400, detail=why)
+    await ship_guard(proj, b, await _force_flag(request, force))
     nb = enqueue(proj, "steam", False)
     nb.artifact = b.artifact      # build.py steam reads it as UBS_INSTALL_ARTIFACT
     nb.from_build = b.id

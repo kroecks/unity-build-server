@@ -169,6 +169,130 @@ class Platforms(unittest.TestCase):
         finally:
             server.HISTORY.remove(b)
 
+    def _win_build(self, bid, number, version, source="phone", **kw):
+        out = TMP / "out-guard" / bid
+        out.mkdir(parents=True, exist_ok=True)
+        z = out / f"Game-{number}-win64.zip"
+        z.write_bytes(b"PK")
+        b = server.Build(id=bid, project_id=self.ids["windows"], project_name="game_windows", source=source,
+                         deploy=False, platform="windows", state="success", build_number=number,
+                         version=version, **kw)
+        b.artifact = str(z)
+        server.HISTORY.appendleft(b)
+        return b
+
+    def test_steam_ship_guard_uses_this_servers_uploads_and_steams_builds(self):
+        pid = self.ids["windows"]
+        content = TMP / "steam-guard" / "content"
+        content.mkdir(parents=True)
+        script = content.parent / "run_build.bat"
+        script.write_text("@echo off\n")
+        added = []
+        old_key, old_api = server.STEAM_WEBAPI_KEY, server.STEAM_API
+        try:
+            r = self.c.patch(f"/api/projects/{pid}", headers=H, json={
+                "steam_content_dir": str(content), "steam_upload_script": str(script), "steam_app_id": "480"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(self.c.patch(f"/api/projects/{pid}", headers=H,
+                                          json={"steam_app_id": "abc"}).status_code, 400)
+            added.append(self._win_build("g9", "9", "1.0.0"))
+            added.append(self._win_build("st9", "9", "1.0.0", source="steam", from_build="g9",
+                                         steam_build_id="900"))
+            # The same build again: refused, with why; forcing it queues.
+            r = self.c.post(f"/build/{pid}/steam/g9", headers=H)
+            self.assertEqual(r.status_code, 409, r.text)
+            self.assertEqual(r.headers.get("x-ubs-ship-guard"), "1")
+            self.assertIn("Build 9 is already on Steam", r.json()["detail"])
+            self.assertIn("BuildID 900", r.json()["detail"])
+            self.assertEqual(self.c.post(f"/build/{pid}/steam/g9", headers=H, json={"force": True}).status_code, 200)
+            server.QUEUE.clear()
+            added.append(self._win_build("g10", "10", "1.0.1"))
+            r = self.c.post(f"/build/{pid}/steam/g10", headers=H)
+            self.assertEqual(r.status_code, 200, r.text)
+            # …and the queued upload now counts: the same build can't be queued twice.
+            r = self.c.post(f"/build/{pid}/steam/g10", headers=H)
+            self.assertEqual(r.status_code, 409)
+            self.assertIn("queued / uploading now", r.json()["detail"])
+            server.QUEUE.clear()
+
+            # With a Web API key, builds Steam knows about (uploaded elsewhere) count too.
+            def fake(url, params):
+                if "GetAppBetas" in url:
+                    return {"response": {"betas": {"public": {"BuildID": 950, "TimeUpdated": 1700000000}}}}
+                return {"response": {"builds": {
+                    "950": {"BuildID": 950, "Description": "game_windows b12 v1.1.0 abcd1234"},
+                    "900": {"BuildID": 900, "Description": "game_windows b9 v1.0.0 00000000"}}}}
+            server.STEAM_WEBAPI_KEY = "K"
+            server.STEAM_API = server.shipping.SteamWebApi(fetch=fake)
+            server.STEAM_STATE.clear()
+            r = self.c.post(f"/build/{pid}/steam/g10", headers=H)
+            self.assertEqual(r.status_code, 409, r.text)
+            self.assertIn("older than build 12", r.json()["detail"])
+            self.assertIn("seen on Steam", r.json()["detail"])
+
+            st = self.c.get(f"/api/projects/status?project_id={pid}").json()[pid]
+            self.assertEqual(st["version"]["built"]["label"], "1.0.1 (10)")
+            ship = st["ship"]
+            self.assertEqual((ship["channel"], ship["app_id"], ship["branch"]), ("steam", "480", "public"))
+            self.assertEqual(ship["live"]["build_id"], "950")
+            self.assertEqual(ship["live"]["label"], "1.1.0 (12)")
+            self.assertEqual(ship["latest"]["build_number"], "12")
+            self.assertFalse(ship["built_check"]["ok"])
+
+            dbg = self.c.get(f"/api/projects/{pid}/shipping", headers=H).json()
+            self.assertEqual(len(dbg["steam"]["builds"]), 2)
+
+            # The guard can be switched off per target.
+            self.c.patch(f"/api/projects/{pid}", headers=H, json={"ship_guard": False})
+            self.assertEqual(self.c.post(f"/build/{pid}/steam/g10", headers=H).status_code, 200)
+        finally:
+            server.QUEUE.clear()
+            server.STEAM_WEBAPI_KEY, server.STEAM_API = old_key, old_api
+            server.STEAM_STATE.clear()
+            for b in added:
+                server.HISTORY.remove(b)
+            self.c.patch(f"/api/projects/{pid}", headers=H, json={
+                "steam_content_dir": "", "steam_upload_script": "", "steam_app_id": "", "ship_guard": True})
+
+    def test_testflight_ship_guard(self):
+        pid = self.ids["ios"]
+        out = TMP / "out-guard-ios"
+        (out / "Game.xcarchive").mkdir(parents=True, exist_ok=True)
+        b = server.Build(id="i5", project_id=pid, project_name="game_ios", source="phone", deploy=False,
+                         platform="ios", state="success", build_number="5", version="2.0")
+        d = server.Build(id="d5", project_id=pid, project_name="game_ios", source="distribute", deploy=False,
+                         platform="ios", state="success", build_number="5", version="2.0", from_build="i5")
+        server.HISTORY.appendleft(b)
+        server.HISTORY.appendleft(d)
+        try:
+            with mock.patch.multiple(server, ASC_KEY_ID="k", ASC_ISSUER_ID="i", ASC_KEY_PATH="/k.p8"), \
+                    mock.patch.object(server, "_find_archive", return_value=str(out / "Game.xcarchive")):
+                r = self.c.post(f"/build/{pid}/distribute/i5", headers=H)
+                self.assertEqual(r.status_code, 409, r.text)
+                self.assertIn("already on TestFlight", r.json()["detail"])
+                r = self.c.post(f"/build/{pid}/distribute/i5?force=1", headers=H)
+                self.assertEqual(r.status_code, 200, r.text)
+                st = self.c.get(f"/api/projects/status?project_id={pid}").json()[pid]["ship"]
+                self.assertEqual(st["channel"], "testflight")
+                self.assertTrue(st["latest"]["pending"])
+                # An auto-distribute of a build that wouldn't ship is skipped, with a note in its log.
+                self.c.patch(f"/api/projects/{pid}", headers=H, json={"auto_distribute": True})
+                server.QUEUE.clear()
+                p = server.reg.get(pid)
+                g = server.Build(id="g4", project_id=pid, project_name="game_ios", source="gitea", deploy=False,
+                                 platform="ios", state="running", build_number="4", version="2.0",
+                                 started_at=time.time())
+                with mock.patch.object(server, "_find_artifact", return_value=""), \
+                        mock.patch.object(server, "prune_outputs"), mock.patch.object(server, "save_history"):
+                    server.finalize_build(g, p, 0)
+                self.assertEqual(len(server.QUEUE), 0)
+                self.assertIn("not auto-distributed: Build 4 is older than build 5", g.log_path.read_text())
+        finally:
+            server.QUEUE.clear()
+            for x in [b, d] + [x for x in server.HISTORY if x.id == "g4"]:
+                server.HISTORY.remove(x)
+            self.c.patch(f"/api/projects/{pid}", headers=H, json={"auto_distribute": False})
+
     def test_windows_clients_are_launch_targets_of_windows_targets_only(self):
         win = server.reg.get(self.ids["windows"])
         andr = server.reg.get(self.ids["android"])

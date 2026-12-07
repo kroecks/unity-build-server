@@ -167,6 +167,18 @@ class Project:
     steam_content_dir: str = ""
     steam_upload_script: str = ""
     steam_clean_content: bool = True
+    # Optional: with a Steamworks Web API publisher key (⚙ Settings → Steam),
+    # the card shows which build is live on steam_branch ("" / "default" =
+    # the default branch) and the guard also checks uploads Steam knows about.
+    # Targets with the same App ID count each other's uploads.
+    steam_app_id: str = ""
+    steam_branch: str = ""
+    # Ship guard (☁ Steam and 🚀 Distribute): refuse to upload a build whose
+    # build number isn't above everything already shipped on that channel, or
+    # whose version is older. ship_require_new_version also refuses the same
+    # version twice. The upload dialog can override it.
+    ship_guard: bool = True
+    ship_require_new_version: bool = False
 
     @property
     def ready(self) -> bool:
@@ -233,6 +245,10 @@ INHERITABLE = [
     ("steam_content_dir", "Steam content folder (ContentBuilder)", "text", "windows"),
     ("steam_upload_script", "Steam upload batch file", "text", "windows"),
     ("steam_clean_content", "Empty the Steam content folder before each upload", "bool", "windows"),
+    ("steam_app_id", "Steam App ID", "text", "windows"),
+    ("steam_branch", "Steam branch to watch", "text", "windows"),
+    ("ship_guard", "Block uploads that don't move the version forward", "bool", ""),
+    ("ship_require_new_version", "…and require a new version (bundleVersion) for every upload", "bool", ""),
 ]
 INHERITABLE_KEYS = [k for k, *_ in INHERITABLE]
 # Settings that used to be shareable and are now per target (a dev and a
@@ -639,6 +655,25 @@ class Registry:
             self._write(data)
             return self._effective(data[project_id])
 
+    def _counter_peers(self, data: dict, project_id: str) -> list:
+        """Targets sharing one build-number counter: same platform + bundle id."""
+        me = self._effective(data[project_id])
+        peers = [project_id]
+        if me.bundle_id:
+            peers += [pid for pid, r in data.items() if pid != project_id
+                      and (r.get("platform") or "ios") == (me.platform or "ios")
+                      and self._effective(r).bundle_id == me.bundle_id]
+        return peers
+
+    def peek_build_number(self, project_id: str) -> int:
+        """The number the next build of this target will get (0 = unknown),
+        without claiming it."""
+        data = self._read()
+        if project_id not in data:
+            return 0
+        return max(int(data[pid].get("next_build_number", 1) or 1)
+                   for pid in self._counter_peers(data, project_id))
+
     def claim_build_number(self, project_id: str, at_least: int = 0) -> int:
         """Atomically return this project's next build number and increment the
         stored counter, so each build gets a unique, monotonically-increasing
@@ -652,12 +687,7 @@ class Registry:
             # Targets that ship the same app (same platform + bundle id, e.g. a
             # dev and a release target) share one counter: the store / device
             # sees one app, so two targets must never hand out the same number.
-            me = self._effective(data[project_id])
-            peers = [project_id]
-            if me.bundle_id:
-                peers += [pid for pid, r in data.items() if pid != project_id
-                          and (r.get("platform") or "ios") == (me.platform or "ios")
-                          and self._effective(r).bundle_id == me.bundle_id]
+            peers = self._counter_peers(data, project_id)
             n = max(int(data[pid].get("next_build_number", 1) or 1) for pid in peers)
             n = max(n, int(at_least or 0))
             for pid in peers:

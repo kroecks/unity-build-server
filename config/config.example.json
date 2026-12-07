@@ -23,6 +23,9 @@
   "asc_issuer_id": "00000000-0000-0000-0000-000000000000",
   "asc_key_path": "~/keys/AuthKey_ABC123DEFG.p8",
 
+  "_comment_steam": "Optional. A Steamworks Web API PUBLISHER key (Steamworks -> Users & Permissions -> Manage Groups -> Web API key): Windows targets with a Steam App ID then show which build is live on Steam, and uploads are checked against Steam's builds. Never sent to the browser.",
+  "steam_webapi_key": "",
+
   "_comment_android_keystores": "Optional; needed only for release-signed Android builds. KEYED BY KEYSTORE PATH, exactly as typed in the project's 'Keystore path' field. store_pass = password of the keystore file. key_pass = password of the key (the project's 'Key alias') inside it; omit it if it equals store_pass, which is always the case for PKCS12 keystores. 'default' applies to any keystore with no entry of its own.",
   "android_keystores": {
     "~/keys/voxelmage.keystore": {

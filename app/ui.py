@@ -1089,9 +1089,23 @@ async function api(method, url, body) {
   try {
     const r = await fetch(url, opt);
     if (r.status === 401) tokenNag(true);
-    if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status);
+    if (!r.ok) {
+      const e = new Error((await r.json().catch(()=>({}))).detail || r.status);
+      e.status = r.status; e.guard = r.headers.get("X-UBS-Ship-Guard") === "1";
+      throw e;
+    }
     return await r.json();
   } finally { if (busy) busyEnd(); }
+}
+// ☁ Steam / 🚀 Distribute: the server refuses (409) a build that wouldn't
+// move the app forward on its store. Say why and offer to send it anyway.
+async function shipPost(url) {
+  try { return await api("POST", url); }
+  catch (e) {
+    if (!e.guard) throw e;
+    if (!confirm(`⛔ ${e.message}\n\nUpload it anyway?`)) return null;
+    return await api("POST", url, { force: true });
+  }
 }
 
 // ---- devices ------------------------------------------------------------- //
@@ -1652,7 +1666,7 @@ const steamBtnHtml = (b) => canSteam(b)
 async function steamUpload(b, btn, after) {
   if (!confirm("Upload this build to Steam? The target's content folder is replaced with it and its batch file runs.")) return;
   if (btn) { btn.disabled = true; btn.textContent = "Queuing…"; }
-  try { await api("POST", `/build/${b.project_id}/steam/${b.id}`); refreshStatus(); if (after) after(); }
+  try { if (await shipPost(`/build/${b.project_id}/steam/${b.id}`)) { refreshStatus(); loadProjectStatus(false); if (after) after(); } }
   catch(e){ alert("Steam upload failed: " + e.message); }
   finally { if (btn) { btn.disabled = false; btn.textContent = "☁ Steam"; } }
 }
@@ -2978,13 +2992,25 @@ function toggleEdit(el, p) {
         content folder below, extracts the build into it, then runs your upload batch file (the one that logs in and runs
         <code>steamcmd +run_app_build</code>) and saves its output as the run's log. The Steam account is whichever one that
         batch file logs in as — use a different batch file per project for a different account. Run it once by hand on this
-        PC to get past Steam Guard. Your batch file can use <code>%UBS_STEAM_DESC%</code> (target, build number, version,
-        commit) as the build description, and <code>%UBS_BUILD_NUMBER%</code>.</div>
-      <label>Content folder <small class="hint">(on this PC — what your depot .vdf's ContentRoot points at, e.g. …\ContentBuilder\content\windows)</small></label>
-      <input type="text" data-f="steam_content_dir" value="${esc(p.steam_content_dir || "")}" placeholder="C:\steamworks\tools\ContentBuilder\content\windows">
+        PC to get past Steam Guard. Pass <code>%UBS_STEAM_DESC%</code> (“&lt;target&gt; b57 v1.4.2 &lt;commit&gt;”) as the build
+        description — <code>+run_app_build -desc "%UBS_STEAM_DESC%" …</code> — so Steam's build list says which version each
+        BuildID is; <code>%UBS_BUILD_NUMBER%</code> is there too.</div>
+      <label>Content folder <small class="hint">(on this PC — what your depot .vdf's ContentRoot points at, e.g. …\\ContentBuilder\\content\\windows)</small></label>
+      <input type="text" data-f="steam_content_dir" value="${esc(p.steam_content_dir || "")}" placeholder="C:\\steamworks\\tools\\ContentBuilder\\content\\windows">
       <label>Upload batch file <small class="hint">(.bat / .cmd / .ps1 — run from its own folder)</small></label>
-      <input type="text" data-f="steam_upload_script" value="${esc(p.steam_upload_script || "")}" placeholder="C:\steamworks\tools\ContentBuilder\run_build.bat">
+      <input type="text" data-f="steam_upload_script" value="${esc(p.steam_upload_script || "")}" placeholder="C:\\steamworks\\tools\\ContentBuilder\\run_build.bat">
       <div class="toggle"><input type="checkbox" data-f="steam_clean_content" ${p.steam_clean_content!==false?"checked":""}><label>Empty the content folder before each upload <small class="hint">(so files deleted from the game don't linger in the depot)</small></label></div>
+      <label>Steam App ID <small class="hint">(optional — with a Steamworks Web API key in ⚙ Settings → Steam the card shows what's live, and uploads are checked against Steam's builds too; targets with the same App ID count each other's uploads)</small></label>
+      <input type="text" inputmode="numeric" data-f="steam_app_id" value="${esc(p.steam_app_id || "")}" placeholder="e.g. 1234560">
+      <label>Branch to watch <small class="hint">(empty = default)</small></label>
+      <input type="text" data-f="steam_branch" value="${esc(p.steam_branch || "")}" placeholder="default">
+    </div>
+    <div data-only="ios windows">
+      <div class="ed-sec">Ship guard</div>
+      <div class="meta">Checked when you tap ☁ Steam / 🚀 Distribute (and before auto-distribute): the build must have a higher build
+        number than everything already uploaded for this app and must not be an older version. You can still upload anyway from the dialog.</div>
+      <div class="toggle"><input type="checkbox" data-f="ship_guard" ${p.ship_guard!==false?"checked":""}><label>Block uploads that would repeat or roll back the build number / version</label></div>
+      <div class="toggle"><input type="checkbox" data-f="ship_require_new_version" ${p.ship_require_new_version?"checked":""}><label>…and require a new version (bundleVersion) for every upload <small class="hint">(not just a new build number)</small></label></div>
     </div>
     <div data-only="ios android">
     <div class="ed-sec">Devices &amp; launch</div>
@@ -3771,7 +3797,7 @@ function allBuildRow(b) {
       if (dist) dist.onclick = async (ev) => { ev.stopPropagation();
         if (!confirm("Upload this build to TestFlight / App Store Connect?")) return;
         dist.disabled = true; dist.textContent = "Uploading…";
-        try { await api("POST", `/build/${b.project_id}/distribute/${b.id}`); refreshStatus(); }
+        try { if (await shipPost(`/build/${b.project_id}/distribute/${b.id}`)) { refreshStatus(); loadProjectStatus(false); } }
         catch(e){ alert("Distribute failed: " + e.message); }
         finally { dist.disabled = false; dist.textContent = "🚀 Distribute"; }
       };
@@ -3927,8 +3953,8 @@ function renderBuildInfo(b, loading) {
   on("distribute", async (el) => {
     if (!confirm("Upload this build to TestFlight / App Store Connect?")) return;
     el.disabled = true; el.textContent = "Uploading…";
-    try { await api("POST", `/build/${b.project_id}/distribute/${b.id}`); refreshStatus();
-          $("biMsg").textContent = "Distribute queued — it shows under active builds."; }
+    try { if (await shipPost(`/build/${b.project_id}/distribute/${b.id}`)) { refreshStatus(); loadProjectStatus(false);
+          $("biMsg").textContent = "Distribute queued — it shows under active builds."; } }
     catch(e){ alert("Distribute failed: " + e.message); }
     finally { el.disabled = false; el.textContent = "🚀 Distribute"; }
   });
@@ -4324,7 +4350,7 @@ function historyRow(b, active) {
   const dist = el.querySelector('[data-a="distribute"]');
   if (dist) dist.onclick = async () => {
     if (!confirm("Export this build and upload it to TestFlight?")) return;
-    try { await api("POST", `/build/${b.project_id}/distribute/${b.id}`); refreshStatus(); }
+    try { if (await shipPost(`/build/${b.project_id}/distribute/${b.id}`)) { refreshStatus(); loadProjectStatus(false); } }
     catch(e){ alert("Distribute failed: " + e.message); }
   };
   const del = el.querySelector('[data-a="del"]');
@@ -4500,7 +4526,86 @@ function summaryBadges(p) {
   const n = m.alerts.length;
   const L = PSTATUS[p.id].last_log;
   const logging = L && L.live ? ` <span class="badge run" title="a device log is being saved — open the card for the link">● logging</span>` : "";
-  return `${m.buildBadge} ${m.freshBadge}${logging}${n ? ` <span class="badge warn" title="open the card for details">⚠ ${n}</span>` : ""}`;
+  const vb = versionBadges(p);
+  return `${m.buildBadge} ${m.freshBadge}${logging}${n ? ` <span class="badge warn" title="open the card for details">⚠ ${n}</span>` : ""}${vb ? " " + vb : ""}`;
+}
+
+// ---- versions & store state (status.version / status.ship) ---------------- //
+const SHIP_ICON = { steam: "☁", testflight: "✈" };
+const steamBranchLabel = (b) => !b || b === "public" ? "default" : b;
+// "1.4.3 (58)" for the next build: origin's bundleVersion + the next number.
+function nextLabel(v) {
+  const n = v.next_build_number, ov = v.origin_version;
+  return ov && n ? `${ov} (${n})` : ov || (n ? `build ${n}` : "");
+}
+function versionBadges(p) {
+  const s = PSTATUS[p.id]; if (!s || !s.version) return "";
+  const v = s.version, sh = s.ship, out = [];
+  if (v.built && v.built.label)
+    out.push(`<span class="badge build" title="Last successful build: version (build number)">🏷 ${esc(v.built.label)}</span>`);
+  const nl = nextLabel(v);
+  if (nl) out.push(`<span class="badge" title="The next build: bundleVersion committed on origin, and the build number it will get${
+    p.bundle_id ? " (shared by every target of " + esc(p.bundle_id) + ")" : ""}">next ${esc(nl)}</span>`);
+  if (!sh) return out.join(" ");
+  const ic = SHIP_ICON[sh.channel] || "⇪";
+  const live = sh.live, latest = sh.latest;
+  if (live && !live.missing) {
+    out.push(`<span class="badge ok" title="Live on Steam branch “${esc(steamBranchLabel(live.branch))}”: BuildID ${esc(live.build_id)}${
+      live.updated ? " · set live " + ago(live.updated) : ""}">${ic} ${esc(steamBranchLabel(live.branch))}: ${esc(live.label || "BuildID " + live.build_id)}</span>`);
+    if (latest && latest.steam_build_id && latest.steam_build_id !== live.build_id)
+      out.push(`<span class="badge amber" title="Newest upload to Steam (BuildID ${esc(latest.steam_build_id)}); not live on “${
+        esc(steamBranchLabel(live.branch))}” yet — set it live in Steamworks → Builds">${ic} ↑ ${esc(latest.label)}</span>`);
+  } else if (latest) {
+    out.push(`<span class="badge ok" title="Newest ${esc(sh.label)} upload${latest.from === "steam" ? " (seen on Steam)" : " from this server"}${
+      latest.steam_build_id ? ": BuildID " + esc(latest.steam_build_id) : ""}">${ic} ${esc(sh.label)} ${esc(latest.label || "uploaded")}${latest.pending ? " …" : ""}</span>`);
+  } else if (sh.channel === "steam" ? (p.steam_content_dir || sh.app_id) : sh.channel === "testflight") {
+    out.push(`<span class="badge" title="No ${esc(sh.label)} upload recorded for this app yet">${ic} nothing on ${esc(sh.label)}</span>`);
+  }
+  if (sh.remote_error) out.push(`<span class="badge warn" title="${esc(sh.remote_error)}">${ic} Steam check failed</span>`);
+  if (sh.guard) {
+    const bc = sh.built_check, nc = sh.next_check;
+    if (bc && !bc.ok && !bc.shipped)
+      out.push(`<span class="badge bad" title="${esc(bc.reason)}">⛔ last build can't ship</span>`);
+    else if (nc && !nc.ok)
+      out.push(`<span class="badge amber" title="${esc(nc.reason)}">⚠ next build won't ship</span>`);
+  }
+  return out.join(" ");
+}
+function versionRows(p) {
+  const s = PSTATUS[p.id]; if (!s || !s.version) return [];
+  const v = s.version, sh = s.ship, rows = [];
+  const bits = [];
+  if (v.built) bits.push(`${buildLink(v.built, esc(v.built.label || "last build"))} <span class="hint">last successful</span>`);
+  const nl = nextLabel(v);
+  if (nl) bits.push(`<b>${esc(nl)}</b> <span class="hint">next build</span>`);
+  const ov = v.origin_versions || {};
+  if (ov.parent && ov.branch && ov.parent !== ov.branch)
+    bits.push(`<span class="hint">origin/${esc(p.branch)} ${esc(ov.branch)} · ${esc(p.merge_from)} ${esc(ov.parent)}</span>`);
+  if (bits.length) rows.push(["Version", bits.join(" · ")]);
+  if (!sh) return rows;
+  const parts = [];
+  if (sh.live && !sh.live.missing)
+    parts.push(`<span class="success">live on ${esc(steamBranchLabel(sh.live.branch))}</span>: ${esc(sh.live.label || "?")} <span class="hint">· BuildID ${
+      esc(sh.live.build_id)}${sh.live.updated ? " · " + ago(sh.live.updated) : ""}</span>`);
+  else if (sh.live && sh.live.missing)
+    parts.push(`<span class="queued">no branch “${esc(steamBranchLabel(sh.live.branch))}” on Steam</span> <span class="hint">(has: ${
+      esc((sh.live.branches || []).map(steamBranchLabel).join(", ") || "none")})</span>`);
+  if (sh.latest) parts.push(`newest upload ${esc(sh.latest.label || "?")}${sh.latest.steam_build_id ? ` <span class="hint">· BuildID ${esc(sh.latest.steam_build_id)}</span>` : ""}${
+    sh.latest.pending ? ` <span class="hint">· in progress</span>` : ""}${sh.latest.from === "steam" ? ` <span class="hint">· from Steam's build list</span>` : ""}`);
+  else parts.push(`<span class="hint">nothing uploaded yet</span>`);
+  if (sh.remote === "steam") parts.push(`<span class="hint">${sh.remote_error ? "⚠ " + esc(sh.remote_error)
+    : sh.checked_at ? "Steam checked " + ago(sh.checked_at) : "checking Steam…"}</span>`);
+  else if (sh.remote_note) parts.push(`<span class="hint">${esc(sh.remote_note)}</span>`);
+  else if (sh.channel === "steam") parts.push(`<span class="hint">set a Steam App ID (Edit → Steam) to see what's live</span>`);
+  else parts.push(`<span class="hint">this server's distributes</span>`);
+  if (!sh.guard) parts.push(`<span class="hint">guard off</span>`);
+  else {
+    const bc = sh.built_check, nc = sh.next_check;
+    if (bc && !bc.ok && !bc.shipped) parts.push(`<span class="failed">⛔ ${esc(bc.reason)}</span>`);
+    if (nc && !nc.ok) parts.push(`<span class="queued">⚠ next build: ${esc(nc.reason)}</span>`);
+  }
+  rows.push([`${SHIP_ICON[sh.channel] || ""} ${esc(sh.label)}`, parts.join("<br>")]);
+  return rows;
 }
 function statusHtml(p) {
   const s = PSTATUS[p.id];
@@ -4513,6 +4618,7 @@ function statusHtml(p) {
   if (!s.last || s.last.state !== "success" || (s.last_success && s.last_success.id !== s.last.id))
     rows.push(["Last success", buildLine(s.last_success, "passed")]);
   if (s.last_log) rows.push(["Last deploy log", deployLogLine(s.last_log)]);
+  rows.push(...versionRows(p));
 
   const br = g.branch;
   if (br) rows.push([`origin/${esc(br.name)}`, `${shaHtml(br)} ${br.subject ? `<span class="subj">${esc(br.subject)}</span>` : ""}

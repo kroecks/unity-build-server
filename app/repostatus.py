@@ -12,6 +12,8 @@ working tree the build uses:
                and pushed, producing a different sha with identical content)
                counts as up to date: we compare with --no-merges and fall back
                to a tree comparison.
+  * version  — PlayerSettings.bundleVersion committed on origin/<branch> (and
+               on the auto-sync parent): the version the next build will get.
   * local    — the clone on the mini: commits on the local <branch> that were
                never pushed. The next build does `reset --hard origin/<branch>`,
                so those would be discarded — worth a warning after manual syncs.
@@ -82,6 +84,20 @@ async def _commit_info(cwd: str, sha: str) -> dict:
     full, ct, author, subject = (out.split("\x00") + ["", "", ""])[:4]
     return {"sha": full, "short": full[:8], "time": int(ct or 0),
             "author": author, "subject": subject[:140]}
+
+
+async def bundle_version(cwd: str, sha: str) -> str:
+    """PlayerSettings.bundleVersion as committed at sha ("" if unknown). The
+    ./ makes the path relative to the project folder, so a Unity project in a
+    subfolder of its repo works too."""
+    rc, out = await _git(cwd, "show", f"{sha}:./ProjectSettings/ProjectSettings.asset", timeout=15)
+    if rc != 0:
+        return ""
+    for ln in out.splitlines():
+        s = ln.strip()
+        if s.startswith("bundleVersion:"):
+            return s.split(":", 1)[1].strip().strip("'\"")
+    return ""
 
 
 async def _pending_commits(cwd: str, include: list[str], exclude: list[str], n: int = 5) -> list[dict]:
@@ -177,6 +193,15 @@ async def compute(local_path: str, branch: str, merge_from: str = "",
             if behind:
                 info["pending"] = await _pending_commits(cwd, [p_sha], [b_sha])
         res["parent"] = info
+
+    # 3b. The version a build would get: bundleVersion on origin. With an
+    # auto-sync parent the merge can bring a bump in from there, so report it too.
+    ver: dict = {}
+    if b_sha:
+        ver["branch"] = await bundle_version(cwd, b_sha)
+    if p_sha:
+        ver["parent"] = await bundle_version(cwd, p_sha)
+    res["version"] = ver
 
     # 4. Built vs. what a build would produce now (branch, plus parent if syncing).
     targets = [s for s in (b_sha, p_sha) if s]

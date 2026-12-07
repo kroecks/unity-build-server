@@ -67,6 +67,15 @@ SCHEMA = [
      "label": "Relabel device-only plugin frameworks in Simulator builds", "type": "bool", "default": True,
      "live": True},
 
+    # ---- steam --------------------------------------------------------------
+    {"key": "steam_webapi_key", "group": "Steam", "label": "Steamworks Web API key (publisher)", "type": "secret",
+     "live": True,
+     "help": "Optional. Steamworks → Users & Permissions → Manage Groups → your group → Web API key. With it, "
+             "Windows targets that have a Steam App ID show which build is live on Steam, and uploads are "
+             "checked against what Steam already has. Uploads themselves still go through your batch file."},
+    {"key": "steam_status_ttl_s", "group": "Steam", "label": "Re-check Steam after (s)", "type": "int",
+     "default": 300, "min": 30, "max": 86400, "live": True},
+
     # ---- android ------------------------------------------------------------
     {"key": "android_keystores", "group": "Android", "label": "Keystore passwords", "type": "keystores",
      "live": True, "default": {},

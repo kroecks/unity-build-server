@@ -402,13 +402,75 @@ it works, the Steam **BuildID** appears on the upload and on the build
   the server runs as, and enter the code. steamcmd caches the login and
   later uploads reuse it. If it asks again, the upload fails with a note
   saying so rather than hanging.
-- Your batch file can use `%UBS_STEAM_DESC%` (target, build number, version,
-  commit) as the build's description, plus `%UBS_BUILD_NUMBER%`,
-  `%UBS_BRANCH%` and `%UBS_COMMIT%`. For example, in your
-  `app_build_*.vdf` keep `"Desc" ""` and pass
+- Your batch file can use `%UBS_STEAM_DESC%` as the build's description:
+  `<target> b<build number> v<version> <commit>`, e.g.
+  `vm_win_release b57 v1.4.2 abcd1234`. Use it: it's how the card and the
+  ship guard tell which version a Steam BuildID is (see below). Also there:
+  `%UBS_BUILD_NUMBER%`, `%UBS_BRANCH%` and `%UBS_COMMIT%`. For example, in
+  your `app_build_*.vdf` keep `"Desc" ""` and pass
   `+run_app_build -desc "%UBS_STEAM_DESC%" …\scripts\app_build_1000.vdf`.
 
-API: `POST /build/{target}/steam/{build}` (token).
+API: `POST /build/{target}/steam/{build}` (token; `{"force": true}` skips
+the ship guard).
+
+### Versions, what's live, and the ship guard
+
+Every target card shows, collapsed:
+
+- **🏷 1.4.2 (57)**: the version (`bundleVersion`) and build number of its
+  last successful build.
+- **next 1.5.0 (58)**: what the next build will be: the `bundleVersion`
+  committed on origin (from the background git check; with an auto-merge
+  parent, the higher of the two) and the build number it will be given
+  (shared by every target with the same platform + bundle id).
+- **Where the app stands on its store**: Windows targets show Steam
+  (☁ default: 1.4.2 (57)), iOS targets show TestFlight (✈ TestFlight 1.4.2 (57)).
+  Opening the card adds a row with the details.
+- **⛔ last build can't ship** / **⚠ next build won't ship** when the
+  guard below would refuse it (hover for why).
+
+**What counts as shipped.** This server's own successful ☁ Steam uploads
+(by Steam App ID: targets with the same App ID count each other's) and
+🚀 Distributes (by bundle id), plus ones queued or running right now. For
+Steam, optionally also what Steam itself reports:
+
+- Put a **Steamworks Web API publisher key** in ⚙ Settings → Steam
+  (Steamworks → Users & Permissions → Manage Groups → your group → Web API
+  key), and the target's **Steam App ID** in Edit → Steam (and a **branch**
+  if you don't ship from default).
+- The server then reads `ISteamApps/GetAppBetas` (which BuildID is live on
+  each branch) and `GetAppBuilds` (recent builds and their descriptions)
+  every `steam_status_ttl_s` (300 s), and just before every upload. Steam's
+  BuildID isn't your version, so a BuildID is matched to a version through
+  this server's record of its uploads, or the `b<number> v<version>` in its
+  description: uploads from another machine are recognised if their batch
+  file passes `%UBS_STEAM_DESC%` too. Builds with other descriptions are
+  listed but can't be compared.
+- The card shows the build live on the branch, and the newest upload if
+  it isn't live yet (set builds live in Steamworks → Builds; the server
+  never does).
+- Without a key, the card and the guard use this server's uploads only.
+
+**The ship guard** (Edit → Ship guard, on by default, shareable in
+⚙ Project). ☁ Steam and 🚀 Distribute refuse a build when:
+
+- its build number isn't higher than every build already shipped
+  (the same build twice, or an older one), or
+- its version is older than one already shipped, or
+- with *require a new version for every upload*, its version is the same
+  as one already shipped (a new build number alone isn't enough).
+
+The dialog says why and offers **Upload anyway** (for a deliberate
+rollback). Auto-distribute skips a build the guard refuses and says so in
+the build's log. If Steam can't be reached, the check uses what's known
+locally rather than blocking. A build or version the server can't read
+(no build-info.json) is never blocked for that reason alone.
+
+API: `GET /api/projects/status` carries `version` and `ship` per target;
+`GET /api/projects/{target}/shipping[?refresh=1]` (token) shows everything
+the guard compares against, plus Steam's normalised branches and builds,
+for checking the setup. The guard's refusal is HTTP 409 with
+`X-UBS-Ship-Guard: 1`.
 
 ## Other build machines (Mac + PC)
 
