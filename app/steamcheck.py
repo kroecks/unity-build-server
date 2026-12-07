@@ -83,18 +83,25 @@ def summarize(items: List[dict]) -> str:
 # Valve KeyValues (.vdf)
 # --------------------------------------------------------------------------- #
 
-_TOKEN = re.compile(r'\s+|//[^\n]*|"((?:\\.|[^"\\])*)"|([{}])|([^\s{}"]+)')
+_TOKEN_ESC = re.compile(r'\s+|//[^\n]*|"((?:\\.|[^"\\])*)"|([{}])|([^\s{}"]+)')
+_TOKEN_RAW = re.compile(r'\s+|//[^\n]*|"([^"\n]*)"|([{}])|([^\s{}"]+)')
 
 
-def parse_vdf(text: str) -> list:
+def parse_vdf(text: str, escapes: bool = False) -> list:
     """KeyValues text → [(key, value)], value a str or a nested list. Keys
     may repeat (several FileMapping blocks), so it's a list, not a dict.
     Conditionals like [$WIN32] are dropped. Forgiving: stray tokens are
-    skipped rather than raising."""
+    skipped rather than raising.
+
+    Build scripts (.vdf files) have no escapes: "..\\content\\" is a path
+    ending in a backslash, as SteamPipe reads it. steamcmd's own printouts
+    (app_info_print) do escape quotes: pass escapes=True for those."""
     toks: List[Tuple[str, str]] = []           # (kind, text): s = string, { }
-    for m in _TOKEN.finditer(text or ""):
+    for m in (_TOKEN_ESC if escapes else _TOKEN_RAW).finditer(text or ""):
         if m.group(1) is not None:
-            s = m.group(1).replace('\\"', '"').replace("\\\\", "\\")
+            s = m.group(1)
+            if escapes:
+                s = s.replace('\\"', '"').replace("\\\\", "\\")
             toks.append(("s", s))
         elif m.group(2):
             toks.append((m.group(2), m.group(2)))
@@ -737,7 +744,7 @@ def parse_app_info(text: str, app_id: str) -> Optional[dict]:
             if depth == 0:
                 break
         i += 1
-    tree = parse_vdf(text[start + 1:i])
+    tree = parse_vdf(text[start + 1:i], escapes=True)
     out = {"name": str(kv_get(tree, "common", "name", default="") or ""),
            "type": str(kv_get(tree, "common", "type", default="") or ""), "branches": []}
     br = kv_get(tree, "depots", "branches", default=[])

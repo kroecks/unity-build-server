@@ -56,6 +56,29 @@ APP_INFO = '''AppID : 1000, change number : 2222/0, last change : Sun Dec  6 10:
 	}
 }
 '''
+SIMPLE_APP_BUILD = r'''"appbuild"
+{
+	"appid"	"4909790"
+	"desc" "Your build description here" // description for this build
+	"buildoutput" "..\output\" // build output folder for .log, .csm & .csd files, relative to location of this file
+	"contentroot" "..\content\" // root content folder, relative to location of this file
+	"setlive"	"" // branch to set live after successful build, non if empty
+	"preview" "0" // to enable preview builds
+	"local"	""	// set to flie path of local content server
+	"depots"
+	{
+		"4909791" // your DepotID
+		{
+			"FileMapping"
+			{
+				"LocalPath" "*" // all files from contentroot folder
+				"DepotPath" "." // mapped into the root of the depot
+				"recursive" "1" // include all subfolders
+			}
+		}
+	}
+}
+'''
 LOGIN_OK = ("Loading Steam API...OK\n"
             "Logging in user 'mybuilder' [U:1:12345] to Steam Public...OK\n"
             "Waiting for user info...OK\n")
@@ -127,7 +150,7 @@ class Vdf(unittest.TestCase):
         t = steamcheck.parse_vdf('''
             "DepotBuildConfig" {
               "DepotID" "1001" // comment
-              "FileMapping" { "LocalPath" "a\\\\*" "DepotPath" "." }
+              "FileMapping" { "LocalPath" "a\\*" "DepotPath" "." }
               "FileMapping" { "LocalPath" "b/*" "DepotPath" "b" }
               "Only" "win" [$WIN32]
               unquoted value
@@ -139,11 +162,38 @@ class Vdf(unittest.TestCase):
         self.assertEqual(steamcheck.kv_get(body, "Only"), "win")
         self.assertEqual(steamcheck.kv_get(body, "unquoted"), "value")
 
+    def test_trailing_backslash_paths_are_not_escapes(self):
+        # Valve's simple_app_build.vdf: "..\output\" ends in a backslash.
+        t = steamcheck.parse_vdf(SIMPLE_APP_BUILD)
+        body = steamcheck._unwrap(t, "AppBuild")
+        self.assertEqual(steamcheck.kv_get(body, "contentroot"), "..\\content\\")
+        self.assertEqual(steamcheck.kv_get(body, "buildoutput"), "..\\output\\")
+        self.assertEqual([k for k, _ in steamcheck.kv_get(body, "depots")], ["4909791"])
+        # steamcmd's printouts do escape quotes
+        e = steamcheck.parse_vdf('"a" { "d" "say \\"hi\\"" }', escapes=True)
+        self.assertEqual(steamcheck.kv_get(e, "a", "d"), 'say "hi"')
+
     def test_strip_wildcards_from_local_path(self):
         self.assertEqual(steamcheck._strip_wild("*"), "")
         self.assertEqual(steamcheck._strip_wild("./windows/*"), "windows")
         self.assertEqual(steamcheck._strip_wild("game/sub/*.dll"), os.path.join("game", "sub"))
         self.assertEqual(steamcheck._strip_wild("readme.txt"), "")
+
+
+class SimpleAppBuild(unittest.TestCase):
+    """The single-file layout (depot inline in simple_app_build.vdf), with
+    Windows paths, and the content folder being ContentBuilder\\content."""
+
+    def test_inline_depot_reading_contentroot_matches(self):
+        root = content_builder(script="#!/bin/bash\n./builder_linux/steamcmd.sh +login mybuilder pw "
+                                      "+run_app_build ..\\scripts\\simple_app_build.vdf +quit\n")
+        (root / "scripts/simple_app_build.vdf").write_text(SIMPLE_APP_BUILD)
+        rep = steamcheck.inspect(str(root / "content"), str(root / "run_build.sh"), "4909790")
+        lv = levels(rep)
+        self.assertNotIn("Depots", lv, rep["items"])
+        self.assertEqual(lv["Depot content"], ["ok"], rep["items"])
+        self.assertEqual(lv["AppID"], ["ok"])
+        self.assertNotIn("bad", sum(lv.values(), []), rep["items"])
 
 
 class Script(unittest.TestCase):
