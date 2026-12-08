@@ -187,6 +187,12 @@ class Project:
     # version twice. The upload dialog can override it.
     ship_guard: bool = True
     ship_require_new_version: bool = False
+    # When someone last saved this target's settings (PATCH /api/projects/…
+    # or a ⚙ Project save that changed what it inherits). An editor sends the
+    # value it opened with as if_edited_at and gets 409 if it moved since —
+    # two pages (this machine's and a paired one's) editing the same target.
+    # Builds, onboarding and counters don't touch it.
+    edited_at: float = 0.0
 
     @property
     def ready(self) -> bool:
@@ -364,6 +370,8 @@ class GroupStore:
                 g["devices"] = [str(x) for x in fields["devices"] or []]
             if "debug_defines" in fields:
                 g["debug_defines"] = ";".join(split_defines(str(fields["debug_defines"] or "")))
+            if "edited_at" in fields:
+                g["edited_at"] = float(fields["edited_at"] or 0.0)
             self._write(data)
             return g
 

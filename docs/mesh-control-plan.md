@@ -34,7 +34,19 @@ same device panel here:
   (`GET /api/builds?project_id=` — add `builds` to the proxy).
 - Screenshots already have `/api/peers/{node}/devices/{id}/screenshot`.
 
-### 2. Edit another machine's targets and projects (medium)
+### 2. Edit another machine's targets and projects — DONE
+Done: the peer section is Project → Branch → Target (`peerSection` /
+`peerProjectSection`); target cards have Edit / Duplicate…, projects ⚙ Project /
++ Target. The editors take a context (`LOCAL_CTX` / `peerCtx(node)` in ui.py)
+with `projects, groups, inheritable, devices, profiles, platformKinds,
+url(path), reload()`. The proxy has `PEER_PROXY_ROUTES` (method + path) for
+projects / groups / launch-profiles / settings/keystore, plus PUT. Concurrent
+edits: `edited_at` on targets and groups, `if_edited_at` on PATCH → 409.
+Also fixed: the overview read `/api/groups` as a list (it's `{"groups": …}`),
+so peer targets never had their projects. Not done: the folder browser
+(`/api/browse`) for paths on the peer.
+
+Original notes:
 - Proxy `projects` and `groups` (GET + PATCH; POST for `groups/{id}/projects`
   = + Target; DELETE for removing a target).
 - The editor (`projectCard` → Edit form, `renderGroupPanel`,
@@ -79,8 +91,8 @@ machine with every other is simpler and is what discovery already nudges you
 to do.
 
 ## Risks / decisions to make
-- **Concurrent edits:** two pages editing the same target. PATCH is
-  per-field already; add an `updated_at` check (409 on stale) before step 2.
+- **Concurrent edits:** two pages editing the same target. Done:
+  `edited_at` + `if_edited_at` → 409 (step 2).
 - **Token scope:** the proxy uses the token saved at pairing, i.e. full
   control of the peer from any browser that has *this* machine's token.
   That's the intent ("full control"), but worth stating in the README.

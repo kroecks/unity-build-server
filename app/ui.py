@@ -193,6 +193,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .peer-section .sec-head a { font-size:13px; white-space:nowrap; }
   .peer-section > .peer-busy, .peer-section > .tprog { margin:2px 0 8px; }
   .peer-card { padding:10px 12px; }
+  .peer-section .peer-proj { border-style:solid; border-color:#252a35; margin:8px 0; }
+  .peer-card .btn-row { margin-top:8px; }
+  .remote-note { color:#93c5fd; opacity:.9; margin-bottom:6px; }
   .peer-card .proj-name { font-weight:600; }
   .peer-card .pc-lines { font-size:13px; margin-top:6px; }
   .peer-card .pc-lines > div { margin-top:2px; }
@@ -1191,6 +1194,52 @@ let DEV_ERRORS = [];
 let DEVS_LOADED = false;
 
 const devById = id => DEVS.find(d => d.id === id);
+
+// Whose projects / targets an editor (Edit, ⚙ Project, + Target) works on:
+// this machine (LOCAL_CTX: the page's own lists) or a paired one (peerCtx:
+// its records, fetched when the editor opens and saved through
+// /api/peers/<id>/api/…, so secrets and paths stay on that machine).
+const LOCAL_CTX = {
+  node: "", remote: false, where: "this machine",
+  get projects() { return PROJS; }, get groups() { return GROUPS; },
+  get inheritable() { return INHERITABLE; }, get devices() { return DEVS; },
+  get devicesLoaded() { return DEVS_LOADED; }, get profiles() { return LAUNCH_PROFILES; },
+  get platformKinds() { return PLATFORM_KINDS; }, buildPlatforms: null,
+  url: path => path,
+  async reload() { await loadGroups(); await loadProjects(); renderDevices(); },
+};
+const ctxGroup = (ctx, id) => id ? ctx.groups.find(g => g.id === id) : undefined;
+const ctxDev = (ctx, id) => ctx.devices.find(d => d.id === id);
+// Section / card keys: a paired machine's ids are prefixed with its node id.
+const ctxKey = (ctx, id) => ctx.node ? `${ctx.node}:${id}` : id;
+async function peerCtx(node) {
+  const base = `/api/peers/${encodeURIComponent(node)}`;
+  const ctx = {
+    node, remote: true, where: "", projects: [], groups: [], inheritable: [], devices: [],
+    devicesLoaded: false, profiles: [], platformKinds: PLATFORM_KINDS, buildPlatforms: null,
+    url: path => base + path,
+    async fetch() {
+      const ov = (typeof PEER !== "undefined" && PEER.ov[node]) || {};
+      const [projs, gr, devs, lps] = await Promise.all([
+        api("GET", base + "/api/projects"), api("GET", base + "/api/groups"),
+        api("GET", base + "/api/devices").catch(() => null),
+        api("GET", base + "/api/launch-profiles").catch(() => null)]);
+      this.where = peerName(node);
+      this.projects = projs || []; this.groups = gr.groups || []; this.inheritable = gr.inheritable || [];
+      // Its devices: a fresh list, else the overview's (5 s old); without
+      // either the editor leaves the target's devices alone.
+      if (devs && devs.devices) {
+        this.devices = devs.devices; this.devicesLoaded = true;
+        this.platformKinds = devs.platform_kinds || PLATFORM_KINDS;
+      } else if ((ov.devices || []).length) { this.devices = ov.devices; this.devicesLoaded = true; }
+      this.profiles = (lps && lps.profiles) || ov.launch_profiles || [];
+      this.buildPlatforms = ov.build_platforms || null;
+    },
+    async reload() { await this.fetch(); await loadPeers(true); },
+  };
+  await ctx.fetch();
+  return ctx;
+}
 const platOf = p => (p.platform || "ios");
 function allowedKinds(p) {
   const every = PLATFORM_KINDS[platOf(p)] || [];
@@ -1198,10 +1247,10 @@ function allowedKinds(p) {
   return ks.length ? ks : every;
 }
 const compatible = (p, d) => d.platform === platOf(p) && allowedKinds(p).includes(d.kind);
-function defaultIds(p) {
+function defaultIds(p, devs = DEVS) {
   if ((p.deploy_devices || []).length) return p.deploy_devices;
   if (p.device_udid) {   // legacy single target
-    const d = DEVS.find(d => [d.id, d.transport, d.wifi_address, d.udid].includes(p.device_udid));
+    const d = devs.find(d => [d.id, d.transport, d.wifi_address, d.udid].includes(p.device_udid));
     return [d ? d.id : p.device_udid];
   }
   return [];
@@ -1703,8 +1752,8 @@ $("lpSave").onclick = async () => {
 };
 
 // <option>s for a launch-profile <select>. extra = leading [value, text] pairs.
-function lpOptions(selected, extra) {
-  return extra.concat(LAUNCH_PROFILES.map(x => [x.name, x.name]))
+function lpOptions(selected, extra, list = LAUNCH_PROFILES) {
+  return extra.concat(list.map(x => [x.name, x.name]))
     .map(([v, t]) => `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(t)}</option>`).join("");
 }
 
@@ -2503,8 +2552,8 @@ function renderAllChips() {
 // the same folder, so a dev and a release build cost one clone.
 const secOpen = k => { try { return localStorage.getItem("ubs_sec_" + k) !== "0"; } catch(e) { return true; } };
 const splitDefs = s => String(s || "").split(/[;,\s]+/).map(x => x.trim()).filter(Boolean);
-const debugDefsOf = p => splitDefs((groupById(p.group) || {}).debug_defines);
-const releaseClash = p => p.channel === "release" ? splitDefs(p.scripting_defines).filter(d => debugDefsOf(p).includes(d)) : [];
+const debugDefsOf = (p, ctx = LOCAL_CTX) => splitDefs((ctxGroup(ctx, p.group) || {}).debug_defines);
+const releaseClash = (p, ctx = LOCAL_CTX) => p.channel === "release" ? splitDefs(p.scripting_defines).filter(d => debugDefsOf(p, ctx).includes(d)) : [];
 const baseName = path => String(path || "").replace(/\/+$/, "").split("/").pop() || path;
 
 async function loadProjects() {
@@ -2515,8 +2564,9 @@ async function loadProjects() {
   // The ⚙ Project / + Target panels live inside a section; park them while the
   // sections are rebuilt, then put an open one back (with what was typed in it).
   const panels = [$("groupPanel"), $("branchPanel")];
-  const openPanel = panels.find(pn => pn.style.display !== "none");
-  $("groupBar").after(...panels);
+  const inPeer = pn => $("peerProjects").contains(pn) && pn.style.display !== "none";
+  const openPanel = panels.find(pn => pn.style.display !== "none" && !inPeer(pn));
+  $("groupBar").after(...panels.filter(pn => !inPeer(pn)));
   wrap.innerHTML = "";
   if (!projs.length) {
     wrap.innerHTML = '<div class="card meta">No projects yet. “+ New project” below clones a repo.</div>';
@@ -2675,19 +2725,20 @@ function renderGlances() {
 
 // Opens ⚙ Project or + Target inside the project's section. Tapping the same
 // button again closes it; a preset (Duplicate, + Target on a branch) reopens it.
-function openGroupPanel(kind, g, preset) {
+function openGroupPanel(kind, g, preset, ctx = LOCAL_CTX) {
   const pn = $(kind === "settings" ? "groupPanel" : "branchPanel");
   const other = $(kind === "settings" ? "branchPanel" : "groupPanel");
   other.style.display = "none";
-  if (pn.style.display !== "none" && pn.dataset.gid === g.id && !preset) { pn.style.display = "none"; return; }
-  const sec = document.querySelector(`[data-section="${g.id}"]`);
+  const key = ctxKey(ctx, g.id);
+  if (pn.style.display !== "none" && pn.dataset.gid === key && !preset) { pn.style.display = "none"; return; }
+  const sec = document.querySelector(`[data-section="${CSS.escape(key)}"]`);
   if (!sec) return;
   // Make sure the section is expanded so the panel is visible.
   const body = sec.querySelector(".sec-body");
   if (body.style.display === "none") sec.querySelector('[data-act="sec"]').click();
   sec.querySelector("[data-slot]").appendChild(pn);
-  pn.dataset.gid = g.id; pn.style.display = "block";
-  kind === "settings" ? renderGroupPanel(g) : renderTargetPanel(g, preset || {});
+  pn.dataset.gid = key; pn.style.display = "block";
+  kind === "settings" ? renderGroupPanel(g, ctx) : renderTargetPanel(g, preset || {}, ctx);
   pn.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
@@ -2805,12 +2856,12 @@ function stepsEditor(wrap, initial, addBtn) {
 
 // "from project" toggles on a target's inheritable fields. Returns a getter for
 // the target's inherit list. A ticked field shows the project's value, locked.
-function wireInherit(area, p, stepsEd) {
-  const g = groupById(p.group);
+function wireInherit(area, p, stepsEd, ctx = LOCAL_CTX) {
+  const g = ctxGroup(ctx, p.group);
   if (!g) return null;
   const st = g.settings || {};
   const inh = new Set((p.inherit || []).filter(k => k in st));
-  for (const spec of INHERITABLE) {
+  for (const spec of ctx.inheritable) {
     const k = spec.key;
     if (!(k in st)) continue;
     let el = null, anchor = null;
@@ -2841,13 +2892,15 @@ function wireInherit(area, p, stepsEd) {
 }
 
 // ---- ⚙ Project: shared settings, debug-only defines, device list ---------- //
-function renderGroupPanel(g) {
+function renderGroupPanel(g, ctx = LOCAL_CTX) {
   const pn = $("groupPanel");
   const st = JSON.parse(JSON.stringify(g.settings || {}));
-  const members = PROJS.filter(p => p.group === g.id);
+  const members = ctx.projects.filter(p => p.group === g.id);
   const PL = { ios: " (iOS)", android: " (Android / Quest)", windows: " (Windows)" };
   pn.innerHTML = `
     <div class="proj-head"><b>⚙ ${esc(g.name)} — project settings</b><button class="sec" data-g="close" style="padding:6px 10px">✕</button></div>
+    ${ctx.remote ? `<div class="meta remote-note">On <b>${esc(ctx.where)}</b>: saved there, through this machine. Its devices and launch profiles;
+      folder paths are on ${esc(ctx.where)}.</div>` : ""}
     <label>Name</label><input type="text" data-g="name" value="${esc(g.name)}">
     <div class="meta">${esc(g.repo_url)} · ${plural(members.length, "target")}: ${members.map(p => esc(p.name)).join(", ") || "—"}</div>
 
@@ -2887,7 +2940,7 @@ function renderGroupPanel(g) {
   const editors = {};
   const drawRows = () => {
     rowsW.innerHTML = "";
-    for (const spec of INHERITABLE) {
+    for (const spec of ctx.inheritable) {
       const k = spec.key, on = k in st;
       const row = document.createElement("div"); row.className = "gset-row";
       row.innerHTML = `<label class="inh"><input type="checkbox" ${on ? "checked" : ""}> shared · ${esc(spec.label)}<small class="hint">${PL[spec.platform] || ""}</small></label>
@@ -2901,7 +2954,7 @@ function renderGroupPanel(g) {
         v.innerHTML = `<label class="toggle" style="margin-top:2px"><input type="checkbox" ${st[k] ? "checked" : ""}> on</label>`;
         v.querySelector("input").onchange = (e) => { st[k] = e.target.checked; };
       } else if (spec.type === "profile") {
-        v.innerHTML = `<select>${lpOptions(st[k] || "", [["", "— none (plain launch) —"]])}</select>`;
+        v.innerHTML = `<select>${lpOptions(st[k] || "", [["", "— none (plain launch) —"]], ctx.profiles)}</select>`;
         v.querySelector("select").onchange = (e) => { st[k] = e.target.value; };
       } else if (spec.type === "steps") {
         v.innerHTML = `<div></div><button class="sec" style="margin-top:6px">+ Add step</button>`;
@@ -2919,8 +2972,8 @@ function renderGroupPanel(g) {
   drawRows();
   // Fill from a target: its values for every setting, all ticked shared.
   q("fillsel").onchange = (e) => {
-    const p = PROJS.find(x => x.id === e.target.value); if (!p) return;
-    for (const spec of INHERITABLE) {
+    const p = ctx.projects.find(x => x.id === e.target.value); if (!p) return;
+    for (const spec of ctx.inheritable) {
       const v = p[spec.key];
       if (spec.type === "bool") st[spec.key] = !!v;
       else if (spec.type === "steps") { if ((v || []).length) st[spec.key] = v; }
@@ -2930,7 +2983,7 @@ function renderGroupPanel(g) {
   };
   const devs = new Set(g.devices || []);
   const dw = q("devs");
-  for (const d of DEVS) {
+  for (const d of ctx.devices) {
     const l = document.createElement("label"); l.className = "pick";
     l.innerHTML = `<input type="checkbox" ${devs.has(d.id) ? "checked" : ""}><span class="${dotCls(d)}"></span>
       <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span></div>`;
@@ -2942,10 +2995,10 @@ function renderGroupPanel(g) {
     for (const [k, ed] of Object.entries(editors)) if (k in st) st[k] = ed.get();
     q("err").textContent = "";
     try {
-      await api("PATCH", `/api/groups/${g.id}`, { name: q("name").value, settings: st, devices: [...devs],
-                                                  debug_defines: q("debugdefs").value });
+      await api("PATCH", ctx.url(`/api/groups/${g.id}`), { name: q("name").value, settings: st, devices: [...devs],
+                                                  debug_defines: q("debugdefs").value, if_edited_at: g.edited_at || 0 });
       pn.style.display = "none";
-      await loadGroups(); await loadProjects(); renderDevices();
+      await ctx.reload();
     } catch(e) { q("err").textContent = "Save failed: " + e.message; }
   };
 }
@@ -2953,18 +3006,21 @@ function renderGroupPanel(g) {
 // ---- + Target: a new build configuration of the project's repo ------------ //
 // preset: {branch, base, platform, share, duplicate} — e.g. from Duplicate on a
 // target card, or "+ Target on <branch>".
-function cloneSizeText(p) {
+function cloneSizeText(p, ctx = LOCAL_CTX) {
+  if (ctx.remote) return "";     // the disk report is this machine's
   const it = (HD && HD.report && HD.report.items || []).find(i => i.id === "proj:clone:" + p.id);
   return it && it.bytes ? fmtBytes(it.bytes) : "";
 }
-function renderTargetPanel(g, preset) {
+function renderTargetPanel(g, preset, ctx = LOCAL_CTX) {
   const pn = $("branchPanel");
-  const members = PROJS.filter(p => p.group === g.id && !p.onboard_state);
+  const members = ctx.projects.filter(p => p.group === g.id && !p.onboard_state);
   const known = [...new Set(members.map(p => p.branch))].sort();
-  const base0 = preset.base ? PROJS.find(p => p.id === preset.base) : null;
+  const base0 = preset.base ? ctx.projects.find(p => p.id === preset.base) : null;
   pn.innerHTML = `
     <div class="proj-head"><b>${base0 ? `Duplicate ${esc(base0.name)}` : `Add a target to ${esc(g.name)}`}</b>
       <button class="sec" data-b="close" style="padding:6px 10px">✕</button></div>
+    ${ctx.remote ? `<div class="meta remote-note">On <b>${esc(ctx.where)}</b>: saved there, through this machine. Its devices and launch profiles;
+      folder paths are on ${esc(ctx.where)}.</div>` : ""}
     <div class="meta">A target is one build of this repo: a branch + platform with its own scripting defines,
       Addressables profile, CCD environment, devices and triggers. Targets of the same branch can build in the same
       folder — a dev and a release target cost one clone.</div>
@@ -2976,8 +3032,9 @@ function renderTargetPanel(g, preset) {
           </select>
           <input type="text" data-b="branchTxt" placeholder="or type a branch" style="flex:1"></div></div>
       <div><label>Platform</label><select data-b="platform">
-        <option value="ios">iOS</option><option value="android">Android / Quest</option>
-        <option value="windows">Windows (IL2CPP)</option></select></div>
+        ${[["ios", "iOS"], ["android", "Android / Quest"], ["windows", "Windows (IL2CPP)"]].map(([v, t]) =>
+          `<option value="${v}">${t}${ctx.buildPlatforms && !ctx.buildPlatforms.includes(v) ? ` — not on ${esc(ctx.where)}` : ""}</option>`).join("")}
+        </select></div>
     </div>
     <div class="row">
       <div style="flex:2"><label>Start as a copy of</label>
@@ -2996,12 +3053,12 @@ function renderTargetPanel(g, preset) {
     <div class="meta" data-b="err" style="white-space:pre-wrap"></div>`;
   const q = s => pn.querySelector(`[data-b="${s}"]`);
   const branch = () => q("branchTxt").value.trim() || q("branch").value;
-  const taken = n => PROJS.some(p => p.name.toLowerCase() === n.toLowerCase());
+  const taken = n => ctx.projects.some(p => p.name.toLowerCase() === n.toLowerCase());
   const autoName = () => {
     if (q("name").dataset.auto !== "1") return;
     const b = branch(); if (!b) { q("name").value = ""; return; }
     const plat = q("platform").value, ch = q("channel").value;
-    const bp = PROJS.find(p => p.id === q("base").value);
+    const bp = ctx.projects.find(p => p.id === q("base").value);
     if (bp && bp.branch === b && (bp.platform || "ios") === plat) {
       // A copy on the same branch: named after what it copies, e.g. game_ios -> game_ios_release.
       const stem = bp.name.replace(/_(dev|release)$/i, "") + (ch ? `_${ch}` : "");
@@ -3035,7 +3092,7 @@ function renderTargetPanel(g, preset) {
     if (folder && !same.some(p => p.id === folder)) folder = "";
     // Options are keyed by the first target of each folder.
     if (folder) { const f = same.find(p => p.id === folder); folder = byDir.get(f.local_path)[0].id; }
-    const sizes = members.map(cloneSizeText).filter(Boolean);
+    const sizes = members.map(m => cloneSizeText(m, ctx)).filter(Boolean);
     const w = q("folders"); w.innerHTML = "";
     const opt = (val, title, sub) => {
       const l = document.createElement("label"); l.className = "pick";
@@ -3045,7 +3102,7 @@ function renderTargetPanel(g, preset) {
       w.appendChild(l);
     };
     for (const ts of dirs.sort((x, y) => onBranch(y) - onBranch(x))) {
-      const p = ts[0], sz = cloneSizeText(p), brs = [...new Set(ts.map(t => t.branch))];
+      const p = ts[0], sz = cloneSizeText(p, ctx), brs = [...new Set(ts.map(t => t.branch))];
       const names = ts.map(t => esc(t.name)).join(", ");
       if (onBranch(ts))
         opt(p.id, `Same folder as ${names}`, `📁 ${esc(baseName(p.local_path))} — already on ${esc(b)}: no new clone, no branch switch.
@@ -3076,7 +3133,7 @@ function renderTargetPanel(g, preset) {
     else if (/(^|[^a-z])(win(dows)?|pc|desktop|steam)([^a-z]|$)/.test(b)) q("platform").value = "windows";
   };
   q("base").onchange = () => {
-    const bp = PROJS.find(p => p.id === q("base").value);
+    const bp = ctx.projects.find(p => p.id === q("base").value);
     q("dupwrap").style.display = bp ? "" : "none";
     if (bp) {
       q("platform").value = bp.platform || "ios";
@@ -3097,7 +3154,7 @@ function renderTargetPanel(g, preset) {
     const src = members[0], grp = q("remote");
     if (!src) { grp.innerHTML = "<option value='' disabled>type the branch →</option>"; return; }
     try {
-      const r = await api("GET", `/api/projects/${src.id}/branches`);
+      const r = await api("GET", ctx.url(`/api/projects/${src.id}/branches`));
       const others = (r.branches || []).filter(b => !known.includes(b));
       grp.innerHTML = others.length ? others.map(b => `<option value="${esc(b)}">${esc(b)}</option>`).join("")
                                     : "<option value='' disabled>(none)</option>";
@@ -3112,13 +3169,13 @@ function renderTargetPanel(g, preset) {
     if (!body.name || !body.branch) { q("err").textContent = "Pick a branch and a name."; return; }
     q("go").disabled = true; q("go").textContent = folder ? "Checking the branch…" : "Starting the clone…";
     try {
-      const made = await api("POST", `/api/groups/${g.id}/projects`, body);
+      const made = await api("POST", ctx.url(`/api/groups/${g.id}/projects`), body);
       const ch = q("channel").value;
-      if (made && made.id && ch !== (made.channel || "")) await api("PATCH", `/api/projects/${made.id}`, { channel: ch });
+      if (made && made.id && ch !== (made.channel || "")) await api("PATCH", ctx.url(`/api/projects/${made.id}`), { channel: ch });
       pn.style.display = "none";
-      if (made && made.id) try { localStorage.setItem("ubs_open_" + made.id, "1"); } catch(e) {}
-      await loadGroups(); await loadProjects();
-      const card = made && document.querySelector(`[data-card="${made.id}"]`);
+      if (made && made.id && !ctx.remote) try { localStorage.setItem("ubs_open_" + made.id, "1"); } catch(e) {}
+      await ctx.reload();
+      const card = made && document.querySelector(`[data-card="${CSS.escape(ctxKey(ctx, made.id))}"]`);
       if (card) card.scrollIntoView({ block: "center", behavior: "smooth" });
     } catch(e) {
       if (!force && /Unity/.test(e.message) && /force/.test(e.message) &&
@@ -3321,13 +3378,15 @@ function projectCard(p) {
   return el;
 }
 
-function toggleEdit(el, p) {
+function toggleEdit(el, p, ctx = LOCAL_CTX) {
   const area = el.querySelector(".editArea");
   if (area.style.display === "block") { area.style.display = "none"; return; }
   area.style.display = "block";
   const plat = p.platform || "ios";
-  const pg = groupById(p.group);
+  const pg = ctxGroup(ctx, p.group);
   area.innerHTML = `
+    ${ctx.remote ? `<div class="meta remote-note">On <b>${esc(ctx.where)}</b>: saved there, through this machine. Its devices and launch profiles;
+      folder paths are on ${esc(ctx.where)}.</div>` : ""}
     ${pg ? `<div class="meta">A target of <b>${esc(pg.name)}</b>. Settings marked “from project” use the project's
       shared value (⚙ Project changes it for every target); untick one to set it just here.</div>` : ""}
 
@@ -3384,13 +3443,13 @@ function toggleEdit(el, p) {
     <div data-only="android">
       <div class="toggle"><input type="checkbox" data-f="android_build_aab" ${p.android_build_aab?"checked":""}><label>Build AAB (Play Store) instead of APK — AABs can't be adb-installed</label></div>
       <div class="row">
-        <div><label>Keystore path <small class="hint">(on the build machine; blank = debug key)</small></label>
+        <div><label>Keystore path <small class="hint">(on ${ctx.remote ? esc(ctx.where) : "the build machine"}; blank = debug key)</small></label>
           <input type="text" data-f="keystore_path" value="${esc(p.keystore_path)}" placeholder="~/keys/game.keystore"></div>
         <div><label>Key alias</label><input type="text" data-f="keystore_alias" value="${esc(p.keystore_alias)}"></div>
       </div>
       <div data-kspw>
         <label style="margin-top:8px">Keystore passwords <span class="st-tag" data-ksstat>…</span>
-          <small class="hint">(kept in config.json on the build machine, not with the target; empty = keep what's stored)</small></label>
+          <small class="hint">(kept in config.json on ${ctx.remote ? esc(ctx.where) : "the build machine"}, not with the target; empty = keep what's stored)</small></label>
         <div class="ks-pw">
           <input type="password" data-ks="store_pass" autocomplete="new-password" placeholder="store password">
           <input type="password" data-ks="key_pass" autocomplete="new-password" placeholder="key password (= store)">
@@ -3411,11 +3470,11 @@ function toggleEdit(el, p) {
       <div class="meta">☁ Steam on a finished build hands it to your own SteamPipe ContentBuilder: the server empties the
         content folder below, extracts the build into it, then runs your upload batch file (the one that logs in and runs
         <code>steamcmd +run_app_build</code>) and saves its output as the run's log. The Steam account is whichever one that
-        batch file logs in as — use a different batch file per project for a different account. Run it once by hand on this
-        PC to get past Steam Guard. Pass <code>%UBS_STEAM_DESC%</code> (“&lt;target&gt; b57 v1.4.2 &lt;commit&gt;”) as the build
+        batch file logs in as — use a different batch file per project for a different account. Run it once by hand on
+        ${ctx.remote ? esc(ctx.where) : "this PC"} to get past Steam Guard. Pass <code>%UBS_STEAM_DESC%</code> (“&lt;target&gt; b57 v1.4.2 &lt;commit&gt;”) as the build
         description — <code>+run_app_build -desc "%UBS_STEAM_DESC%" …</code> — so Steam's build list says which version each
         BuildID is; <code>%UBS_BUILD_NUMBER%</code> is there too.</div>
-      <label>Content folder <small class="hint">(on this PC — what your depot .vdf's ContentRoot points at, e.g. …\\ContentBuilder\\content\\windows)</small></label>
+      <label>Content folder <small class="hint">(on ${ctx.remote ? esc(ctx.where) : "this PC"} — what your depot .vdf's ContentRoot points at, e.g. …\\ContentBuilder\\content\\windows)</small></label>
       <input type="text" data-f="steam_content_dir" value="${esc(p.steam_content_dir || "")}" placeholder="C:\\steamworks\\tools\\ContentBuilder\\content\\windows">
       <label>Upload batch file <small class="hint">(.bat / .cmd / .ps1 — run from its own folder)</small></label>
       <input type="text" data-f="steam_upload_script" value="${esc(p.steam_upload_script || "")}" placeholder="C:\\steamworks\\tools\\ContentBuilder\\run_build.bat">
@@ -3482,14 +3541,14 @@ function toggleEdit(el, p) {
     parts.push(platName); if (ch) parts.push(ch);
     const stem = parts.join("_");
     let n = stem, i = 2;
-    while (PROJS.some(o => o.id !== p.id && o.name.toLowerCase() === n.toLowerCase())) n = `${stem}_${i++}`;
+    while (ctx.projects.some(o => o.id !== p.id && o.name.toLowerCase() === n.toLowerCase())) n = `${stem}_${i++}`;
     area.querySelector('[data-f="name"]').value = n;
   };
 
   // ---- live check: a release target must not carry a debug-only define.
   const defNote = () => {
     const ch = area.querySelector('[data-f="channel"]').value;
-    const dbg = debugDefsOf(p);
+    const dbg = debugDefsOf(p, ctx);
     const hit = splitDefs(area.querySelector('[data-f="scripting_defines"]').value).filter(d => dbg.includes(d));
     const n = area.querySelector("[data-defnote]");
     n.style.color = hit.length && ch === "release" ? "#fca5a5" : hit.length ? "#fbbf24" : "";
@@ -3511,11 +3570,11 @@ function toggleEdit(el, p) {
   });
   // ---- device targeting: kinds for the selected platform, then the known
   // devices of those kinds as default-target checkboxes.
-  let kinds = new Set((p.target_kinds || []).length ? p.target_kinds : (PLATFORM_KINDS[plat] || []));
-  const targets = new Set(defaultIds(p).filter(id => devById(id)));
-  const legacy = defaultIds(p).find(id => !devById(id));   // device_udid not seen by a scan yet
+  let kinds = new Set((p.target_kinds || []).length ? p.target_kinds : (ctx.platformKinds[plat] || []));
+  const targets = new Set(defaultIds(p, ctx.devices).filter(id => ctxDev(ctx, id)));
+  const legacy = defaultIds(p, ctx.devices).find(id => !ctxDev(ctx, id));   // device_udid not seen by a scan yet
   const renderTargeting = () => {
-    const pl = platSel.value, every = PLATFORM_KINDS[pl] || [];
+    const pl = platSel.value, every = ctx.platformKinds[pl] || [];
     if (![...kinds].some(k => every.includes(k))) kinds = new Set(every);
     const kw = area.querySelector("[data-kinds]"); kw.innerHTML = "";
     for (const k of every) {
@@ -3529,7 +3588,7 @@ function toggleEdit(el, p) {
       kw.appendChild(l);
     }
     const tw = area.querySelector("[data-targets]"); tw.innerHTML = "";
-    const devs = DEVS.filter(d => d.platform === pl && kinds.has(d.kind));
+    const devs = ctx.devices.filter(d => d.platform === pl && kinds.has(d.kind));
     for (const id of [...targets]) if (!devs.some(d => d.id === id)) targets.delete(id);
     if (!devs.length) tw.innerHTML = '<div class="meta">No matching devices known yet — connect one and ↻ Scan.</div>';
     for (const d of devs) {
@@ -3548,8 +3607,8 @@ function toggleEdit(el, p) {
   };
   platSel.onchange = () => { applyPlat(); renderTargeting(); }; applyPlat(); renderTargeting();
   area._getTargeting = () => {
-    if (!DEVS_LOADED) return {};   // inventory not loaded yet: don't touch targets
-    const every = PLATFORM_KINDS[platSel.value] || [];
+    if (!ctx.devicesLoaded) return {};   // inventory not loaded yet: don't touch targets
+    const every = ctx.platformKinds[platSel.value] || [];
     const tk = every.filter(k => kinds.has(k));
     return {
       target_kinds: tk.length === every.length ? [] : tk,   // all kinds = [] (follows the platform)
@@ -3564,24 +3623,24 @@ function toggleEdit(el, p) {
   const stepsEd = stepsEditor(stepsWrap, p.pre_build_steps || [], area.querySelector('[data-s="addstep"]'));
   area._getSteps = () => stepsEd.get();  // save handler reads this
   // ---- launch defaults (Android). Not data-f fields: read via _getLaunch.
-  let lpDefault = lpByName(p.default_launch_profile) ? p.default_launch_profile : "";
+  let lpDefault = ctx.profiles.some(x => x.name === p.default_launch_profile) ? p.default_launch_profile : "";
   const lpOver = { ...(p.default_launches || {}) };      // target id -> profile ("" = no args)
   const LP_INHERIT = "__ubs_inherit__";
   const lpSel = area.querySelector("[data-lp-default]");
-  lpSel.innerHTML = lpOptions(lpDefault, [["", "— none (plain launch) —"]]);
+  lpSel.innerHTML = lpOptions(lpDefault, [["", "— none (plain launch) —"]], ctx.profiles);
   lpSel.onchange = () => { lpDefault = lpSel.value; renderLpTargets(); };
-  const curTargets = () => (area._getTargeting ? area._getTargeting().deploy_devices : null) || defaultIds(p);
+  const curTargets = () => (area._getTargeting ? area._getTargeting().deploy_devices : null) || defaultIds(p, ctx.devices);
   const renderLpTargets = () => {
     const w = area.querySelector("[data-lp-targets]"); w.innerHTML = "";
     const ids = curTargets();
     if (!ids.length) { w.innerHTML = '<div class="meta">No default targets.</div>'; return; }
     for (const id of ids) {
-      const d = devById(id);
+      const d = ctxDev(ctx, id);
       const row = document.createElement("div"); row.className = "row"; row.style.alignItems = "center"; row.style.marginTop = "4px";
       const cur = id in lpOver ? lpOver[id] : LP_INHERIT;
       row.innerHTML = `<div class="meta" style="flex:1">${esc(d ? d.name : id)}</div>
         <select style="flex:2">${lpOptions(cur, [[LP_INHERIT, `same as default${lpDefault ? " (" + lpDefault + ")" : ""}`],
-                                                ["", "no arguments"]])}</select>`;
+                                                ["", "no arguments"]], ctx.profiles)}</select>`;
       const sel = row.querySelector("select");
       sel.onchange = () => { if (sel.value === LP_INHERIT) delete lpOver[id]; else lpOver[id] = sel.value; };
       w.appendChild(row);
@@ -3604,7 +3663,7 @@ function toggleEdit(el, p) {
     const sel = area.querySelector(`#branchSel-${p.id}`);
     sel.innerHTML = '<option>loading…</option>';
     try {
-      const r = await api("GET", `/api/projects/${p.id}/branches`);
+      const r = await api("GET", ctx.url(`/api/projects/${p.id}/branches`));
       const cur = p.branch;
       const names = r.branches && r.branches.length ? r.branches : [cur];
       sel.innerHTML = "";
@@ -3622,13 +3681,16 @@ function toggleEdit(el, p) {
     Object.assign(fields, area._getTargeting());
     Object.assign(fields, area._getLaunch());
     if (area._getInherit) fields.inherit = area._getInherit();
+    fields.if_edited_at = p.edited_at || 0;     // 409 if it was saved elsewhere since this opened
     try {
-      await api("PATCH", `/api/projects/${p.id}`, fields); await loadProjects();
-      if (fields.name !== p.name) { loadAllBuilds(true); if (typeof lnRenderPlans === "function") lnRenderPlans(); }
+      await api("PATCH", ctx.url(`/api/projects/${p.id}`), fields);
+      area.style.display = "none";
+      await ctx.reload();
+      if (fields.name !== p.name && !ctx.remote) { loadAllBuilds(true); if (typeof lnRenderPlans === "function") lnRenderPlans(); }
     }
     catch(e){ alert("Save failed: " + e.message); }
   };
-  area._getInherit = wireInherit(area, p, stepsEd);
+  area._getInherit = wireInherit(area, p, stepsEd, ctx);
   // ---- keystore passwords: stored in config.json's android_keystores under
   // the keystore path, set from here without visiting ⚙ Settings.
   (() => {
@@ -3639,11 +3701,11 @@ function toggleEdit(el, p) {
       const ok = st.store_pass_set;
       stat.className = "st-tag" + (ok ? " set" : "");
       stat.textContent = !st.path ? "debug key" : !ok ? "not set" : st.own ? "set" : "using “default”";
-      msg.textContent = st.path && !st.file_exists ? `⚠ No file at ${st.path} on the build machine (upload one under ⚙ Settings → Android).` : "";
+      msg.textContent = st.path && !st.file_exists ? `⚠ No file at ${st.path} on ${ctx.remote ? ctx.where : "the build machine"} (upload one under ⚙ Settings → Android).` : "";
       box.querySelectorAll("input,button").forEach(el => el.disabled = !st.path);
     };
     const refresh = async () => {
-      try { show(await api("GET", `/api/settings/keystore?path=${encodeURIComponent(pathEl.value.trim())}`)); }
+      try { show(await api("GET", ctx.url(`/api/settings/keystore?path=${encodeURIComponent(pathEl.value.trim())}`))); }
       catch(e) { stat.textContent = "token needed"; box.querySelectorAll("input,button").forEach(el => el.disabled = true); }
     };
     let t; pathEl.addEventListener("input", () => { clearTimeout(t); t = setTimeout(refresh, 400); });
@@ -3652,7 +3714,7 @@ function toggleEdit(el, p) {
       if (!sp.value && !kp.value) { msg.textContent = "Type a password first."; return; }
       msg.innerHTML = '<span class="spin"></span> saving…';
       try {
-        const st = await api("PUT", "/api/settings/keystore", { path: pathEl.value.trim(), store_pass: sp.value, key_pass: kp.value });
+        const st = await api("PUT", ctx.url("/api/settings/keystore"), { path: pathEl.value.trim(), store_pass: sp.value, key_pass: kp.value });
         sp.value = ""; kp.value = ""; show(st);
         msg.textContent = `✓ Saved for ${st.path}` + (st.path !== (p.keystore_path || "") ? " — also Save the target so it uses this path." : "");
       } catch(e) { msg.textContent = "✕ " + e.message; }
@@ -3660,13 +3722,13 @@ function toggleEdit(el, p) {
     refresh();
   })();
   area.querySelector('[data-s="verify"]').onclick = async () => {
-    try { await api("POST", `/api/projects/${p.id}/verify`); await loadProjects(); }
+    try { await api("POST", ctx.url(`/api/projects/${p.id}/verify`)); area.style.display = "none"; await ctx.reload(); }
     catch(e){ alert("Verify failed: " + e.message); }
   };
   area.querySelector('[data-s="del"]').onclick = async () => {
-    if (!confirm(`Remove the target ${p.name} from the service? (clone files are kept)`
+    if (!confirm(`Remove the target ${p.name} from ${ctx.remote ? ctx.where : "the service"}? (clone files are kept)`
         + ((p.shares_folder_with || []).length ? `\n\nIts folder stays: ${p.shares_folder_with.join(", ")} build in it too.` : ""))) return;
-    try { await api("DELETE", `/api/projects/${p.id}`); await loadProjects(); }
+    try { await api("DELETE", ctx.url(`/api/projects/${p.id}`)); area.style.display = "none"; await ctx.reload(); }
     catch(e){ alert("Remove failed: " + e.message); }
   };
 }
@@ -6543,10 +6605,11 @@ async function refreshHost(){
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshHost(); });
 })();
 // ---- Other build machines (app/peers.py) --------------------------------- //
-// Paired machines' targets, under this machine's. Their status comes through
-// this server (/api/peers/<id>/overview); Build / Cancel go through it too,
-// with the token it saved when the machines were paired. Logs, artifacts and
-// everything else open on the other machine's own page.
+// Paired machines' projects and targets, under this machine's, in the same
+// Project → Branch → Target shape. Their status comes through this server
+// (/api/peers/<id>/overview); Build / Cancel, Edit, ⚙ Project and + Target go
+// through it too (/api/peers/<id>/api/…), with the token it saved when the
+// machines were paired. Logs, artifacts and Install open on its own page.
 const PEER = { list: null, ov: {}, msg: {} };
 const OS_LABEL = { macos: "Mac", windows: "Windows", linux: "Linux" };
 const repoKey = u => String(u || "").trim().toLowerCase().replace(/\.git$/, "").replace(/\/+$/, "");
@@ -6576,14 +6639,28 @@ async function loadPeers(force) {
   renderCurFloat();
 }
 
+// A machine's section with an editor open in it (Edit, ⚙ Project, + Target)
+// isn't rebuilt by the 5 s refresh, so what's typed stays put; it catches up
+// once the editor is closed or saved.
+const peerEditing = sec => [...sec.querySelectorAll(".editArea, #groupPanel, #branchPanel")]
+  .some(x => x.style.display === "block");
+
 function renderPeers() {
   const wrap = $("peerProjects");
   if (!wrap || !PEER.list) return;
   const g = CUR_GROUP ? groupById(CUR_GROUP) : null;
   const want = g ? repoKey(g.repo_url) : "";
-  const open = new Set([...wrap.querySelectorAll(".peer-card[data-open]")].map(e => e.dataset.key));
+  const frozen = new Map([...wrap.querySelectorAll(":scope > .peer-section")]
+    .filter(peerEditing).map(e => [e.dataset.node, e]));
+  // The shared ⚙ Project / + Target panels go back to their parking spot
+  // unless they're open in a kept section.
+  for (const pn of [$("groupPanel"), $("branchPanel")])
+    if (wrap.contains(pn) && ![...frozen.values()].some(sec => sec.contains(pn))) {
+      pn.style.display = "none"; $("groupBar").after(pn);
+    }
   wrap.innerHTML = "";
   for (const p of PEER.list.paired || []) {
+    if (frozen.has(p.node_id)) { wrap.appendChild(frozen.get(p.node_id)); continue; }
     const ov = PEER.ov[p.node_id] || { online: p.online, error: p.error, projects: [], groups: [], queued: [] };
     let projs = ov.projects || [];
     // One project picked: show the other machine's targets of the same repo.
@@ -6600,9 +6677,29 @@ function renderPeers() {
   }
 }
 
+// Fetch a paired machine's full records (targets, projects, devices, launch
+// profiles) for an editor, with the button saying so meanwhile.
+async function withPeerCtx(node, btn, fn) {
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = "Loading…";
+  try { fn(await peerCtx(node)); }
+  catch(e) { alert(`Couldn't load ${peerName(node)}'s settings: ${e.message}`); }
+  finally { btn.disabled = false; btn.textContent = label; }
+}
+// ⚙ Project / + Target on a paired machine's project. Tapping the open one again closes it.
+function openPeerGroupPanel(node, gid, kind, preset, btn) {
+  const pn = $(kind === "settings" ? "groupPanel" : "branchPanel");
+  if (!preset && pn.style.display === "block" && pn.dataset.gid === `${node}:${gid}`) { pn.style.display = "none"; return; }
+  withPeerCtx(node, btn, ctx => {
+    const g = ctxGroup(ctx, gid);
+    if (!g) { alert(`That project is no longer on ${ctx.where}.`); loadPeers(true); return; }
+    openGroupPanel(kind, g, preset, ctx);
+  });
+}
+
 function peerSection(p, ov, projs) {
   const key = "peer_" + p.node_id;
-  const sec = document.createElement("div"); sec.className = "proj-section peer-section";
+  const sec = document.createElement("div"); sec.className = "proj-section peer-section"; sec.dataset.node = p.node_id;
   const os = OS_LABEL[ov.os || p.os] || ov.os || p.os || "";
   const state = ov.online === false ? `<span class="dot-off">○ offline</span>`
     : ov.error ? `<span class="dot-warn">● ${esc(ov.error.includes("token") ? "pair again" : "problem")}</span>`
@@ -6613,34 +6710,28 @@ function peerSection(p, ov, projs) {
   const green = built.filter(t => t.status.last.state === "success").length;
   const health = built.length ? ` <span class="badge ${green === built.length ? "ok" : green ? "amber" : "bad"}"
     title="Targets whose last build succeeded, of the ${built.length} with a build">✓ ${green}/${built.length} succeeding</span>` : "";
+  // Its projects (groups): the ones with targets here, plus (unfiltered) empty ones.
+  const groups = (ov.groups || []).filter(g => !CUR_GROUP || projs.some(t => t.group === g.id));
+  const nProj = groups.length;
   sec.innerHTML = `
     <div class="sec-head">
       <button class="sec collapser" data-act="sec" aria-expanded="true">
         <span class="caret">▸</span> 🖥 ${esc(ov.name || p.name)}
-        <span class="hint" style="font-weight:400">${os ? esc(os) + " · " : ""}${plural(projs.length, "target")}</span>${health}</button>
+        <span class="hint" style="font-weight:400">${os ? esc(os) + " · " : ""}${nProj ? plural(nProj, "project") + " · " : ""}${plural(projs.length, "target")}</span>${health}</button>
       <span class="hint">${state} · <a href="${peerUrl(ov.url || p.url, "/")}" target="_blank" rel="noopener"
-        title="Everything else (Edit, Install, devices, logs) on that machine's own page">Open its page ↗</a></span>
+        title="Logs, Install, devices and Settings on that machine's own page">Open its page ↗</a></span>
     </div>
     ${busy}
     ${ov.error ? `<div class="meta" style="color:#fbbf24">${esc(ov.error)}</div>` : ""}
     <div class="sec-body"></div>`;
   const body = sec.querySelector(".sec-body");
-  const gname = id => ((ov.groups || []).find(x => x.id === id) || {}).name;
-  const byGroup = new Map();
-  for (const t of projs) {
-    const n = gname(t.group) || "Other targets";
-    if (!byGroup.has(n)) byGroup.set(n, []);
-    byGroup.get(n).push(t);
-  }
-  for (const [name, ts] of byGroup) {
-    if (byGroup.size > 1 || name !== "Other targets") {
-      const h = document.createElement("div"); h.className = "branch-head"; h.innerHTML = `<b>${esc(name)}</b>`;
-      body.appendChild(h);
-    }
-    for (const t of ts) body.appendChild(peerCard(p, ov, t));
-  }
-  if (!projs.length && !ov.error && ov.online)
-    body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No targets on ${esc(ov.name || p.name)} yet.</div>`;
+  const canEdit = !!ov.online && !ov.error;
+  for (const g of groups) body.appendChild(peerProjectSection(p, ov, g, projs.filter(t => t.group === g.id), canEdit));
+  const known = new Set(groups.map(g => g.id));
+  const loose = projs.filter(t => !known.has(t.group));
+  if (loose.length) body.appendChild(peerProjectSection(p, ov, null, loose, canEdit));
+  if (!projs.length && !nProj && !ov.error && ov.online)
+    body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No projects on ${esc(ov.name || p.name)} yet.</div>`;
   const tog = sec.querySelector('[data-act="sec"]');
   const setOpen = o => { body.style.display = o ? "" : "none"; tog.setAttribute("aria-expanded", o ? "true" : "false"); };
   tog.onclick = () => {
@@ -6649,6 +6740,61 @@ function peerSection(p, ov, projs) {
     setOpen(o);
   };
   setOpen(secOpen(key));
+  return sec;
+}
+
+// One of a paired machine's projects, laid out like this machine's
+// (projectSection): header with ⚙ Project / + Target, then its branches and
+// their targets. g = null: its targets outside any project.
+function peerProjectSection(p, ov, g, items, canEdit) {
+  const node = p.node_id, key = `peer_${node}_${g ? g.id : "_loose"}`;
+  const sec = document.createElement("div"); sec.className = "proj-section peer-proj";
+  sec.dataset.section = `${node}:${g ? g.id : "_loose"}`;
+  const branches = [...new Set(items.map(t => t.branch || "?"))]
+    .sort((a, b) => (b === "main") - (a === "main") || a.localeCompare(b));
+  const nb = branches.length;
+  const dis = canEdit ? "" : `disabled title="${esc(ov.name || p.name)} isn't answering"`;
+  sec.innerHTML = `
+    <div class="sec-head">
+      <button class="sec collapser" data-act="sec" aria-expanded="true">
+        <span class="caret">▸</span> ${esc(g ? g.name : "Other targets")}
+        <span class="hint" style="font-weight:400">${plural(items.length, "target")}${nb ? ` · ${nb} branch${nb === 1 ? "" : "es"}` : ""}</span></button>
+      ${g ? `<span class="sec-tools">
+        <button class="sec" data-act="gset" ${dis || `title="${esc(g.name)}'s shared settings, debug-only defines and devices on ${esc(ov.name || p.name)}"`}>⚙ Project</button>
+        <button class="sec" data-act="addt" ${dis || `title="Another build of this repo on ${esc(ov.name || p.name)}"`}>+ Target</button>
+      </span>` : ""}
+    </div>
+    <div class="meta sec-repo">${g ? esc(g.repo_url) : "Adopted folders without a remote"}</div>
+    <div data-slot></div>
+    <div class="sec-body"></div>`;
+  const body = sec.querySelector(".sec-body");
+  for (const b of branches) {
+    const ts = items.filter(t => (t.branch || "?") === b);
+    const merges = [...new Set(ts.map(t => t.merge_from).filter(Boolean))];
+    const br = document.createElement("div"); br.className = "branch";
+    br.innerHTML = `<div class="branch-head">⎇ <span class="bname">${esc(b)}</span>
+        ${merges.length ? `<span class="hint" title="Before building, merges these branches into ${esc(b)}">⤵ merges ${merges.map(esc).join(", ")}</span>` : ""}
+        <span class="hint">${plural(ts.length, "target")}</span>
+        ${g ? `<button class="sec" data-addb ${dis || `title="Another configuration of ${esc(b)} on ${esc(ov.name || p.name)}"`}>+ Target on ${esc(b)}</button>` : ""}</div>`;
+    for (const t of ts) br.appendChild(peerCard(p, ov, t, canEdit && !!g));
+    const add = br.querySelector("[data-addb]");
+    if (add) add.onclick = () => openPeerGroupPanel(node, g.id, "target", { branch: b }, add);
+    body.appendChild(br);
+  }
+  if (!items.length) body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No targets yet — + Target adds one.</div>`;
+  const tog = sec.querySelector('[data-act="sec"]');
+  const setOpen = o => { body.style.display = o ? "" : "none"; tog.setAttribute("aria-expanded", o ? "true" : "false"); };
+  tog.onclick = () => {
+    const o = body.style.display === "none";
+    try { localStorage.setItem("ubs_sec_" + key, o ? "1" : "0"); } catch(e) {}
+    setOpen(o);
+  };
+  setOpen(secOpen(key));
+  if (g) {
+    const gs = sec.querySelector('[data-act="gset"]'), at = sec.querySelector('[data-act="addt"]');
+    gs.onclick = () => openPeerGroupPanel(node, g.id, "settings", undefined, gs);
+    at.onclick = () => openPeerGroupPanel(node, g.id, "target", undefined, at);
+  }
   return sec;
 }
 
@@ -6678,12 +6824,12 @@ function peerBuildLine(base, b, label) {
     dlLinks(b, u => String(base || "").replace(/\/+$/, "") + u)}</div>`;
 }
 
-function peerCard(p, ov, t) {
+function peerCard(p, ov, t, inGroup) {
   const s = t.status || {};
   const base = ov.url || p.url;
   const queued = (ov.queued || []).filter(b => b.project_id === t.id);
   const run = s.running;
-  const el = document.createElement("div"); el.className = "card peer-card";
+  const el = document.createElement("div"); el.className = "card peer-card"; el.dataset.card = `${p.node_id}:${t.id}`;
   const lines = [];
   // The machine's /status has the running build with its average: a live bar.
   const live = run && ov.current && ov.current.id === run.id ? ov.current : null;
@@ -6710,7 +6856,13 @@ function peerCard(p, ov, t) {
       <span class="badge">⎇ ${esc(t.branch || "")}</span>${t.channel === "release" ? ` <span class="badge ok">RELEASE</span>`
       : t.channel === "dev" ? ` <span class="badge amber">DEV</span>` : ""}</div>
     <div class="pc-lines">${lines.join("")}</div>
-    ${msg ? `<div class="meta" style="color:${msg.ok ? "#86efac" : "#fca5a5"}">${esc(msg.text)}</div>` : ""}`;
+    ${msg ? `<div class="meta" style="color:${msg.ok ? "#86efac" : "#fca5a5"}">${esc(msg.text)}</div>` : ""}
+    <div class="btn-row">
+      <button class="sec" data-act="edit" ${!ov.online || ov.error ? "disabled" : t.onboard_state ? `disabled title="Still being set up on that machine"`
+        : `title="This target's settings on ${esc(ov.name || p.name)}, saved there"`}>Edit</button>
+      ${inGroup ? `<button class="sec" data-act="dup" ${t.onboard_state ? "disabled" : ""} title="A new target on ${esc(ov.name || p.name)} starting as a copy of this one">Duplicate…</button>` : ""}
+    </div>
+    <div class="editArea" style="display:none"></div>`;
   const act = async (what, fn) => {
     const btns = el.querySelectorAll("button"); btns.forEach(b => b.disabled = true);
     const k = p.node_id + "/" + t.id;
@@ -6723,6 +6875,17 @@ function peerCard(p, ov, t) {
     const b = await api("POST", `/api/peers/${encodeURIComponent(p.node_id)}/build/${encodeURIComponent(t.id)}`, {});
     return b.state === "queued" && ov.current ? "Queued behind the build running there." : "Build started.";
   });
+  const ed = el.querySelector('[data-act="edit"]'), area = el.querySelector(".editArea");
+  ed.onclick = () => {
+    if (area.style.display === "block") { area.style.display = "none"; renderPeers(); return; }
+    withPeerCtx(p.node_id, ed, ctx => {
+      const full = ctx.projects.find(x => x.id === t.id);
+      if (!full) { alert(`${t.name} is no longer on ${ctx.where}.`); loadPeers(true); return; }
+      toggleEdit(el, full, ctx);
+    });
+  };
+  const dup = el.querySelector('[data-act="dup"]');
+  if (dup) dup.onclick = () => openPeerGroupPanel(p.node_id, t.group, "target", { base: t.id, branch: t.branch }, dup);
   const c = el.querySelector('[data-act="cancel"]');
   if (c) c.onclick = () => {
     const id = run ? run.id : queued[queued.length - 1].id;

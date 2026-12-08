@@ -392,6 +392,9 @@ class PeerHub:
             d = {k: pr.get(k) for k in keep}
             d["status"] = status.get(pr.get("id"))
             out["projects"].append(d)
+        # /api/groups answers {"groups": [...], "inheritable": [...]}.
+        if isinstance(groups, dict):
+            groups = groups.get("groups")
         out["groups"] = [{"id": g.get("id"), "name": g.get("name"), "repo_url": g.get("repo_url")}
                          for g in (groups if isinstance(groups, list) else []) if isinstance(g, dict)]
         live = live if isinstance(live, dict) else {}

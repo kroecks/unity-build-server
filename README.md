@@ -584,10 +584,25 @@ for checking the setup. The guard's refusal is HTTP 409 with
 ## Other build machines (Mac + PC)
 
 Each build machine is its own server with its own projects. Pair them and each
-one's page shows the other's targets too, under its own, with their build status
-(building with a live-log link, queued, last build, last success, ⤓ artifact)
-and **Build** / **Cancel** buttons. Everything else (Edit, Install, devices, the
-Launch tab, full logs) is on that machine's own page: **Open its page ↗**.
+one's page shows the other's projects too, under its own, laid out the same way
+(Project → Branch → Target), with their build status (building with a live-log
+link, queued, last build, last success, ⤓ artifact) and **Build** / **Cancel**
+buttons.
+
+**Editing another machine's projects.** Its targets have **Edit** and
+**Duplicate…**, and its projects **⚙ Project** and **+ Target**, as on this
+machine. They open the same editors, filled from that machine's own records
+(its targets, its devices, its launch profiles), and save there through this
+server. Saving needs this machine's token. Secrets stay on their machine: a
+keystore password typed into another machine's target is written to *its*
+`config.json`, and folder paths (keystore, Steam content folder, batch file)
+are paths on that machine. While an editor is open, that machine's section
+stops refreshing so nothing you type is lost. It catches up once you save or
+close. If the target or project was saved somewhere else since you opened it
+(another page, or that machine's own), **Save** refuses (409) instead of
+overwriting; reopen it to see the current values. Install, device panels, the
+Launch tab, full logs and Settings are still on that machine's own page:
+**Open its page ↗**.
 Picking one project in the project menu also shows the other machine's targets
 of the same repo, so a game's iOS target on the Mac and its Windows target on
 the PC appear together.
@@ -611,6 +626,16 @@ emulators / Windows clients with + Sim / Emu. Tapping one of its devices opens
 that machine's page for the full device panel. This goes through
 `/api/peers/{id}/api/devices…` and `/api/peers/{id}/api/virtual…` (reads with
 no token, changes with this machine's).
+
+**What passes through.** `/api/peers/{id}/api/…` forwards only an explicit
+list (`PEER_PROXY_PREFIXES` and `PEER_PROXY_ROUTES` in `app/server.py`):
+devices and virtual devices; `projects` (list, edit, remove, re-verify,
+branches); `groups` (list, edit, add a target); `launch-profiles` (read); and
+`settings/keystore` (whose reads need the token too). Clone / adopt, merges and
+⚙ Settings don't pass. The token saved at pairing means anyone with *this*
+machine's token can change the paired machine's targets. That's the intent
+(one page runs every machine), so give both machines a token you'd trust with
+both.
 
 Each machine's header shows **✓ X/Y succeeding** (targets whose last build
 succeeded, of those with one); each target shows its last 10 builds' success

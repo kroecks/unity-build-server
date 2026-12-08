@@ -306,11 +306,75 @@ class TwoServers(unittest.TestCase):
         st, r = _req("GET", f"{self.url['mac']}/api/peers/{pc}/api/virtual")
         self.assertEqual(st, 200, r)
         self.assertIn("windows", r["options"])
-        # Only the device families pass.
-        st, _ = _req("GET", f"{self.url['mac']}/api/peers/{pc}/api/projects")
-        self.assertEqual(st, 404)
-        st, _ = self.mac("POST", f"/api/peers/{pc}/api/settings", {})
-        self.assertEqual(st, 404)
+        # Only the listed families / routes pass.
+        for method, path in (("POST", "settings"), ("GET", "settings"), ("PUT", "settings"),
+                             ("POST", "projects/clone"), ("POST", "projects/adopt"),
+                             ("POST", "projects/x/merge"), ("PUT", "launch-profiles"),
+                             ("DELETE", "groups/x"), ("GET", "config-files")):
+            st, _ = self.mac(method, f"/api/peers/{pc}/api/{path}", {} if method != "GET" else None)
+            self.assertEqual(st, 404, (method, path))
+
+    def test_3c_edit_targets_and_projects_through_the_paired_machine(self):
+        """The Builds tab's editor on a paired machine's section: its targets
+        and projects (groups), read and saved through the Mac."""
+        self.pair()
+        pc, base = self.pid["pc"], f"/api/peers/{self.pid['pc']}/api"
+        # A project (group) on the PC: an adopted clone with a remote.
+        d = self.tmp / "pc" / "grouped"
+        (d / "ProjectSettings").mkdir(parents=True)
+        (d / "ProjectSettings/ProjectVersion.txt").write_text("m_EditorVersion: 2022.3.40f1\n")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True)
+        subprocess.run(["git", "-C", str(d), "remote", "add", "origin", "http://git.example/team/grouped.git"], check=True)
+        st, t = _req("POST", self.url["pc"] + "/api/projects/adopt", self.tok["pc"],
+                     {"name": "Grouped", "local_path": str(d), "platform": "android"})
+        self.assertEqual(st, 200, t)
+        self.assertTrue(t["group"], t)
+        # Reads need no token here.
+        st, projs = _req("GET", f"{self.url['mac']}{base}/projects")
+        self.assertEqual(st, 200, projs)
+        t = next(x for x in projs if x["id"] == t["id"])
+        st, gr = _req("GET", f"{self.url['mac']}{base}/groups")
+        self.assertEqual(st, 200, gr)
+        self.assertIn(t["group"], [g["id"] for g in gr["groups"]])
+        self.assertTrue(gr["inheritable"])
+        # The overview names its projects, so the Builds tab can nest targets under them.
+        st, ov = _req("GET", f"{self.url['mac']}/api/peers/{pc}/overview")
+        self.assertIn(t["group"], [g["id"] for g in ov["groups"]])
+        st, _ = _req("GET", f"{self.url['mac']}{base}/launch-profiles")
+        self.assertEqual(st, 200)
+        # Changes need the Mac's token, and land on the PC.
+        st, _ = self.mac("PATCH", f"{base}/projects/{t['id']}", {"scripting_defines": "A"}, token="")
+        self.assertEqual(st, 401)
+        st, r = self.mac("PATCH", f"{base}/projects/{t['id']}",
+                         {"scripting_defines": "PC_DEV", "if_edited_at": t["edited_at"]})
+        self.assertEqual(st, 200, r)
+        self.assertGreater(r["edited_at"], 0)
+        st, r2 = _req("GET", self.url["pc"] + "/api/projects")
+        self.assertEqual(next(x for x in r2 if x["id"] == t["id"])["scripting_defines"], "PC_DEV")
+        # A second editor that opened before that save is refused, not overwritten.
+        st, r3 = self.mac("PATCH", f"{base}/projects/{t['id']}",
+                          {"scripting_defines": "STALE", "if_edited_at": t["edited_at"]})
+        self.assertEqual(st, 409, r3)
+        self.assertIn("changed elsewhere", r3["detail"])
+        # ⚙ Project, with the same check.
+        g = next(x for x in gr["groups"] if x["id"] == t["group"])
+        st, g2 = self.mac("PATCH", f"{base}/groups/{g['id']}",
+                          {"debug_defines": "CHEATS", "if_edited_at": g.get("edited_at", 0)})
+        self.assertEqual(st, 200, g2)
+        self.assertEqual(g2["debug_defines"], "CHEATS")
+        st, _ = self.mac("PATCH", f"{base}/groups/{g['id']}",
+                         {"debug_defines": "X", "if_edited_at": g.get("edited_at", 0)})
+        self.assertEqual(st, 409)
+        # Keystore status reads are token-gated here too (it is on the PC).
+        st, _ = _req("GET", f"{self.url['mac']}{base}/settings/keystore?path=x")
+        self.assertEqual(st, 401)
+        st, ks = self.mac("GET", f"{base}/settings/keystore?path=x")
+        self.assertEqual(st, 200, ks)
+        # Remove the target through the Mac.
+        st, _ = self.mac("DELETE", f"{base}/projects/{t['id']}")
+        self.assertEqual(st, 200)
+        st, r2 = _req("GET", self.url["pc"] + "/api/projects")
+        self.assertNotIn(t["id"], [x["id"] for x in r2])
 
     def test_4_new_token_is_handed_over(self):
         self.pair()

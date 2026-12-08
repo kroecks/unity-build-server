@@ -3034,27 +3034,64 @@ async def api_peer_cancel(node_id: str, build_id: str, x_build_token: str = Head
     return res
 
 
-# A paired machine's device and Windows-client / simulator APIs, through this
-# server, so the Devices section can show and manage another machine's devices
-# (host dropdown) without the browser talking to it. Only these API families
-# pass; reads need no token here (like this server's own lists), changes do.
+# A paired machine's APIs, through this server, so this page can show and
+# change another machine's devices (Devices host dropdown) and its projects /
+# targets (the editor on its section of the Builds tab) without the browser
+# talking to it. Only these families pass; reads need no token here (like
+# this server's own lists), changes do.
 PEER_PROXY_PREFIXES = ("devices", "virtual")
+# Finer-grained: (methods, path pattern, read needs the token too). Kept
+# explicit so a new endpoint isn't remotely reachable by accident.
+_SEG = r"[^/]+"
+PEER_PROXY_ROUTES = (
+    # Targets: list, edit, re-verify, remove, list origin's branches.
+    ({"GET"}, rf"projects", False),
+    ({"PATCH", "DELETE"}, rf"projects/{_SEG}", False),
+    ({"POST"}, rf"projects/{_SEG}/verify", False),
+    ({"GET"}, rf"projects/{_SEG}/branches", False),
+    # Projects (groups): list, ⚙ Project, + Target.
+    ({"GET"}, rf"groups", False),
+    ({"PATCH"}, rf"groups/{_SEG}", False),
+    ({"POST"}, rf"groups/{_SEG}/projects", False),
+    # Its launch profiles (a target's default launch picks from them).
+    ({"GET"}, rf"launch-profiles", False),
+    # A keystore's password status / passwords: written to ITS config.json.
+    ({"GET", "PUT"}, rf"settings/keystore", True),
+)
 
 
-@app.api_route("/api/peers/{node_id}/api/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
+def _peer_proxy_route(method: str, path: str):
+    """(allowed, read needs the token)."""
+    if path.split("/", 1)[0] in PEER_PROXY_PREFIXES:
+        return True, False
+    for methods, pat, gated in PEER_PROXY_ROUTES:
+        if method in methods and re.fullmatch(pat, path):
+            return True, gated
+    return False, False
+
+
+@app.api_route("/api/peers/{node_id}/api/{path:path}", methods=["GET", "POST", "PATCH", "PUT", "DELETE"])
 async def api_peer_proxy(node_id: str, path: str, request: Request, x_build_token: str = Header(default="")):
     first = path.split("/", 1)[0]
-    if first not in PEER_PROXY_PREFIXES or ".." in path.split("/"):
+    ok, gated = _peer_proxy_route(request.method, path)
+    if not ok or ".." in path.split("/"):
         raise HTTPException(status_code=404, detail="not available through a paired machine")
     if path.endswith("/screenshot"):
         raise HTTPException(status_code=404, detail="use /api/peers/{node}/devices/{id}/screenshot")
-    if request.method != "GET":
+    if request.method != "GET" or gated:
         _check_token(x_build_token)
-    body = await _json_body(request) if request.method in ("POST", "PATCH") else None
+    body = await _json_body(request) if request.method in ("POST", "PATCH", "PUT") else None
     q = request.url.query
     target = "/api/" + "/".join(urllib.parse.quote(seg, safe="") for seg in path.split("/")) + (f"?{q}" if q else "")
-    # Creating a simulator or a scan can take a while on the other machine.
-    timeout = 120 if first == "virtual" and request.method != "GET" else 30
+    # Creating a simulator or a scan can take a while on the other machine;
+    # + Target may fetch the branch to compare Unity versions (up to 5 min).
+    timeout = 30
+    if first == "virtual" and request.method != "GET":
+        timeout = 120
+    elif first == "groups" and request.method == "POST":
+        timeout = 330
+    elif path.endswith(("/verify", "/branches")):
+        timeout = 120
     try:
         res = await PEERS.call(node_id, request.method, target, body, timeout=timeout)
     except peersmod.PeerError as e:
@@ -3423,6 +3460,8 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
     cur = reg.get(project_id)
     if not cur:
         raise HTTPException(status_code=404, detail="no such project")
+    _check_not_stale(body, cur.edited_at, f"{cur.name}'s settings")
+    fields["edited_at"] = time.time()
     if "name" in fields:
         # Only the label changes: builds, logs, output dirs, webhooks and
         # launch plans are keyed by id, and the clone keeps its folder.
@@ -3457,7 +3496,8 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
 # What "duplicate" leaves out: identity, where it lives, lifecycle, legacy.
 _DUP_SKIP = {"id", "name", "repo_url", "branch", "local_path", "unity_version", "platform",
              "build_script_installed", "onboard_state", "onboard_error", "onboard_started_at",
-             "group", "device_udid", "launch_profiles", "keep_awake_after_deploy", "keep_awake_minutes"}
+             "group", "device_udid", "launch_profiles", "keep_awake_after_deploy", "keep_awake_minutes",
+             "edited_at"}
 # Only copied between targets of the same platform.
 _DUP_SAME_PLATFORM = {"target_kinds", "deploy_devices", "default_launches", "scripting_defines",
                       "remote_build_path", "development_team", "auto_distribute", "android_build_aab",
@@ -3498,6 +3538,22 @@ def _assign_group(project_id: str, group_id: str = "", base_id: str = "",
     return reg.update(project_id, **upd)
 
 
+def _check_not_stale(body: dict, edited_at: float, what: str) -> None:
+    """409 when the editor's copy (if_edited_at, the edited_at it opened
+    with) is older than what's stored: someone saved it in between, here or
+    from a paired machine's page. No if_edited_at = no check (scripts)."""
+    seen = body.get("if_edited_at") if isinstance(body, dict) else None
+    if seen is None:
+        return
+    try:
+        seen = float(seen)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="if_edited_at must be a number")
+    if abs(float(edited_at or 0.0) - seen) > 1e-6:
+        raise HTTPException(status_code=409, detail=f"{what} were changed elsewhere since you opened them "
+                                                    f"(another page or machine). Reopen to see the current values.")
+
+
 def _group_public(g: dict) -> dict:
     members = [p for p in reg.list() if p.group == g["id"]]
     return {**g, "projects": [p.id for p in members]}
@@ -3522,7 +3578,8 @@ async def api_group_edit(group_id: str, request: Request, x_build_token: str = H
     if not g:
         raise HTTPException(status_code=404, detail="no such group")
     body = await _json_body(request)
-    fields = {}
+    _check_not_stale(body, g.get("edited_at") or 0.0, f"{g.get('name')}'s project settings")
+    fields = {"edited_at": time.time()}
     if "name" in body:
         fields["name"] = body["name"]
     if "settings" in body:
@@ -3554,7 +3611,9 @@ async def api_group_edit(group_id: str, request: Request, x_build_token: str = H
                                          json.dumps(own, sort_keys=True) ==
                                          json.dumps(g["settings"][k], sort_keys=True)):
                         inh.append(k)
-                reg.update(p["id"], inherit=[k for k in INHERITABLE_KEYS if k in inh])
+                if set(inh) != set(p.get("inherit") or []):
+                    reg.update(p["id"], inherit=[k for k in INHERITABLE_KEYS if k in inh],
+                               edited_at=fields["edited_at"])
     return _group_public(g)
 
 
