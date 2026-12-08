@@ -55,7 +55,7 @@ H = {"x-build-token": "tok"}
 class Platforms(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.c = TestClient(server.app)
+        cls.c = TestClient(server.app, headers=H)
         cls.ids = {}
         for plat in ("ios", "android", "windows"):
             d = HOME / f"game_{plat}"
@@ -311,7 +311,7 @@ class Wishlist(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.c = TestClient(server.app)
+        cls.c = TestClient(server.app, headers=H)
         d = HOME / "game_quest"
         (d / "ProjectSettings").mkdir(parents=True)
         (d / "ProjectSettings/ProjectVersion.txt").write_text("m_EditorVersion: 2022.3.40f1\n")
@@ -471,6 +471,128 @@ class CrossMachinePlayback(unittest.TestCase):
         self.assertEqual(len(tl["entries"]), 1)
         self.assertEqual(len(tl["remote_problems"]), 1)
         self.assertIn("PC", tl["remote_problems"][0])
+
+
+@unittest.skipIf(server is None, "server deps missing")
+class AccessGate(unittest.TestCase):
+    """Reads need the token too: the header, or the session cookie a browser
+    gets once it has shown it. The sign-in page is all a stranger sees."""
+
+    def setUp(self):
+        self.anon = TestClient(server.app)
+
+    def test_reads_refused_without_token(self):
+        for path in ("/api/projects", "/status", "/api/devices", "/api/builds", "/api/peers", "/api/jobs",
+                     "/api/groups", "/api/projects/status", "/api/hostdisk"):
+            r = self.anon.get(path)
+            self.assertEqual(r.status_code, 401, path)
+            self.assertEqual(r.headers.get("X-UBS-Auth"), "session", path)
+
+    def test_public_paths(self):
+        self.assertEqual(self.anon.get("/api/server/status").status_code, 200)
+        self.assertEqual(self.anon.get("/api/node/info").status_code, 200)
+        self.assertEqual(self.anon.get("/api/session").json()["authed"], False)
+
+    def test_index_is_sign_in_page_until_signed_in(self):
+        page = self.anon.get("/").text
+        self.assertIn("Sign in", page)
+        self.assertNotIn("peerProjects", page)       # none of the app
+        self.assertEqual(self.anon.post("/api/session", headers={"x-build-token": "nope"}).status_code, 401)
+        r = self.anon.post("/api/session", headers=H)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(server.SESSION_COOKIE, r.cookies)
+        self.assertIn("HttpOnly", r.headers["set-cookie"])
+        # Now the cookie alone opens the app and its reads…
+        self.assertIn("peerProjects", self.anon.get("/").text)
+        self.assertEqual(self.anon.get("/api/projects").status_code, 200)
+        # …but never a write: those still want the header.
+        self.assertEqual(self.anon.post("/api/builds/delete", json={"ids": []}).status_code, 401)
+        self.anon.delete("/api/session")
+        self.anon.cookies.clear()
+        self.assertEqual(self.anon.get("/api/projects").status_code, 401)
+
+    def test_header_sets_cookie(self):
+        r = self.anon.get("/api/projects", headers=H)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(server.SESSION_COOKIE, r.cookies)
+
+    def test_changed_token_signs_cookies_out(self):
+        self.anon.post("/api/session", headers=H)
+        old = server.BUILD_TOKEN
+        try:
+            server.BUILD_TOKEN = "another"
+            self.assertEqual(self.anon.get("/api/projects").status_code, 401)
+        finally:
+            server.BUILD_TOKEN = old
+
+    def test_setup_mode(self):
+        old = server.BUILD_TOKEN
+        try:
+            server.BUILD_TOKEN = ""
+            self.assertIn("window.UBS_SETUP = true", self.anon.get("/").text)
+            self.assertEqual(self.anon.get("/api/projects").status_code, 401)
+            self.assertEqual(self.anon.get("/api/projects").headers.get("X-UBS-Auth"), "setup")
+            self.assertEqual(self.anon.get("/api/settings").status_code, 200)
+        finally:
+            server.BUILD_TOKEN = old
+
+
+@unittest.skipIf(server is None, "server deps missing")
+class BackgroundDeletes(unittest.TestCase):
+    """Trim / delete answer at once; the files go in a job (GET /api/jobs)."""
+
+    def setUp(self):
+        self.c = TestClient(server.app, headers=H)
+        self.c.__enter__()
+
+    def tearDown(self):
+        self.c.__exit__(None, None, None)
+
+    def make(self, bid, state, age):
+        out = server.OUTPUT_ROOT / bid
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "big.bin").write_bytes(b"x" * 1024)
+        b = server.Build(id=bid, project_id="pj_bg", project_name="bg", source="phone", deploy=False,
+                         state=state, output_dir=str(out))
+        b.created_at = time.time() - age
+        server.HISTORY.appendleft(b)
+        return b, out
+
+    def wait(self, job_id):
+        for _ in range(100):
+            j = self.c.get(f"/api/jobs/{job_id}").json()
+            if j["state"] != "running":
+                return j
+            time.sleep(0.05)
+        self.fail("job never finished")
+
+    def test_trim_runs_as_job(self):
+        _, old = self.make("bg_old", "success", 300)
+        _, bad = self.make("bg_bad", "failed", 100)
+        _, cur = self.make("bg_cur", "success", 10)
+        r = self.c.post("/api/builds/delete", json={"keep_current": True, "project_id": "pj_bg", "background": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["removed"], 2)
+        self.assertEqual(d["job"]["kind"], "trim")
+        # Gone from the history straight away…
+        ids = {b.id for b in server.HISTORY}
+        self.assertNotIn("bg_old", ids); self.assertNotIn("bg_bad", ids); self.assertIn("bg_cur", ids)
+        j = self.wait(d["job"]["id"])
+        self.assertEqual(j["state"], "success", j)
+        self.assertEqual(j["result"]["removed"], 2)
+        # …and the files once the job is done.
+        self.assertFalse(old.exists()); self.assertFalse(bad.exists()); self.assertTrue(cur.exists())
+        self.assertTrue(any(x["id"] == j["id"] for x in self.c.get("/api/jobs").json()["jobs"]))
+        server.HISTORY.remove(server.find_build("bg_cur"))
+
+    def test_single_delete_background(self):
+        _, out = self.make("bg_one", "success", 5)
+        r = self.c.delete("/api/builds/bg_one?background=1")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(server.find_build("bg_one"))
+        self.assertEqual(self.wait(r.json()["job"]["id"])["state"], "success")
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

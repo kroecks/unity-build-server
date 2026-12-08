@@ -624,8 +624,9 @@ a machine dropdown: pick it to list *its* devices on this page, rename or
 forget them, pair a WiFi headset to it, and create its simulators /
 emulators / Windows clients with + Sim / Emu. Tapping one of its devices opens
 that machine's page for the full device panel. This goes through
-`/api/peers/{id}/api/devices…` and `/api/peers/{id}/api/virtual…` (reads with
-no token, changes with this machine's).
+`/api/peers/{id}/api/devices…` and `/api/peers/{id}/api/virtual…` (the page
+signs in to this machine; the request to the other machine carries the token
+saved when they were paired).
 
 **What passes through.** `/api/peers/{id}/api/…` forwards only an explicit
 list (`PEER_PROXY_PREFIXES` and `PEER_PROXY_ROUTES` in `app/server.py`):
@@ -1190,8 +1191,10 @@ All of these are on the ⚙ Settings tab (the full list, with defaults, is
   for a pristine tree.
 - **iOS is two stages**: Unity emits an Xcode project, `xcodebuild` compiles and
   signs, `xcrun devicectl` installs to the device (Xcode 15+).
-- **Security**: bind to the LAN IP, token on all mutating endpoints, HMAC on the
-  webhook, the directory browser is sandboxed to `browse_root`, deletes only
+- **Security**: bind to the LAN IP, the token on every endpoint (reads too:
+  the `x-build-token` header, or the HttpOnly session cookie a browser gets
+  when it signs in — a browser without one only sees the sign-in page), only
+  the header for anything that changes state, HMAC on the webhook, the directory browser is sandboxed to `browse_root`, deletes only
   ever touch clones under `builds_root`, and no request input is passed through
   a shell string.
 - **Must be logged in**: signing needs keychain access, so this runs as a

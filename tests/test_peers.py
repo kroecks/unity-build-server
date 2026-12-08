@@ -136,7 +136,15 @@ def _free_port() -> int:
     return port
 
 
-def _req(method, url, token="", body=None):
+# The running test servers ({"url": {name: url}, "tok": {name: token}}), so a
+# request that names no token reads as that server's own (reads need it too).
+_SERVERS: dict = {}
+
+
+def _req(method, url, token=None, body=None):
+    if token is None:
+        token = next((_SERVERS["tok"][n] for n, u in _SERVERS.get("url", {}).items()
+                      if url.startswith(u)), "")
     data = json.dumps(body).encode() if body is not None else None
     h = {"content-type": "application/json"}
     if token:
@@ -197,6 +205,7 @@ class TwoServers(unittest.TestCase):
                 [sys.executable, "-m", "uvicorn", "app.server:app", "--host", "127.0.0.1", "--port", str(port)],
                 cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT))
             cls.url[name] = f"http://127.0.0.1:{port}"
+            _SERVERS.update(url=cls.url, tok=cls.tok)
         for name in ("mac", "pc"):
             for _ in range(150):
                 try:
@@ -366,7 +375,7 @@ class TwoServers(unittest.TestCase):
                          {"debug_defines": "X", "if_edited_at": g.get("edited_at", 0)})
         self.assertEqual(st, 409)
         # Keystore status reads are token-gated here too (it is on the PC).
-        st, _ = _req("GET", f"{self.url['mac']}{base}/settings/keystore?path=x")
+        st, _ = _req("GET", f"{self.url['mac']}{base}/settings/keystore?path=x", "")
         self.assertEqual(st, 401)
         st, ks = self.mac("GET", f"{base}/settings/keystore?path=x")
         self.assertEqual(st, 200, ks)
@@ -409,7 +418,7 @@ class TwoServers(unittest.TestCase):
         return run_id
 
     def _raw(self, path, headers=None):
-        r = urllib.request.Request(self.url["mac"] + path, headers=headers or {})
+        r = urllib.request.Request(self.url["mac"] + path, headers={"x-build-token": self.tok["mac"], **(headers or {})})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(r, timeout=20) as resp:
@@ -474,6 +483,15 @@ class TwoServers(unittest.TestCase):
         st, h, b = self._raw(f"{base}/{run_id}/zip")
         self.assertEqual(st, 200)
         self.assertEqual(b[:2], b"PK")
+
+    def test_7b_reads_need_the_token(self):
+        # Without it, nothing about the machine or its peers is readable…
+        for path in ("/api/peers", "/api/projects", f"/api/peers/{self.pid['pc']}/overview"):
+            st, _ = _req("GET", self.url["mac"] + path, "")
+            self.assertEqual(st, 401, path)
+        # …except who it is, which pairing reads first.
+        st, info = _req("GET", self.url["mac"] + "/api/node/info", "")
+        self.assertEqual(st, 200)
 
     def test_8_peer_runs_of_an_unpaired_or_offline_machine(self):
         st, r = _req("GET", f"{self.url['mac']}/api/peers/nosuchpeer/launch-runs")

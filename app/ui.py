@@ -171,6 +171,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .proj-toggle { flex:1; min-width:0; text-align:left; padding:2px 0; white-space:nowrap;
                  overflow:hidden; text-overflow:ellipsis; }
   .build-btn { padding:8px 16px; flex:0 0 auto; }
+  /* Background jobs (deletions) — app/jobs.py */
+  #jobsBar { display:flex; flex-direction:column; gap:6px; margin-bottom:10px; }
+  #jobsBar:empty { display:none; }
+  .job { background:#1a1d24; border:1px solid #2a2f3a; border-radius:10px; padding:8px 10px; font-size:14px; }
+  .job.job-failed { border-color:#7f1d1d; }
+  .job-head { display:flex; align-items:center; gap:8px; }
+  .job-head .job-title { font-weight:600; flex:1; min-width:0; }
+  .job-head button { padding:2px 8px; font-size:13px; background:transparent; opacity:.7; }
+  .job-bar { height:4px; background:#2a2f3a; border-radius:4px; margin-top:6px; overflow:hidden; }
+  .job-bar > div { height:100%; background:#60a5fa; transition:width .4s; }
+  /* ⚙ Edit / ⧉ Duplicate next to a target's Build: same height, icon only. */
+  .head-btns { display:flex; gap:6px; flex:0 0 auto; align-items:center; }
+  button.icon-btn { padding:8px 11px; flex:0 0 auto; font-size:15px; line-height:1.2; min-width:38px; }
+  .peer-card .pc-btns button.icon-btn { padding:7px 10px; }
   .sum-badges { margin-top:6px; display:flex; flex-wrap:wrap; gap:4px; }
   .sum-badges [data-sumbadges] { display:contents; }
   /* repo status block on a project card */
@@ -523,6 +537,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button class="sec" id="tokenNagGo" style="margin-left:6px">Enter it in ⚙ Settings</button>
   </div>
 
+  <div id="jobsBar" aria-live="polite"></div>
+
   <div class="logbar" style="margin-top:4px">
     <h2 style="margin:0"><button class="sec collapser" id="devToggle" aria-expanded="false" aria-controls="devSection">
       <span class="caret">▸</span> Devices <span class="hint" id="devSummary"></span></button></h2>
@@ -834,6 +850,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <input id="token" type="password" placeholder="token" autocomplete="off">
       <button class="sec" id="tokenShow" style="flex:0 0 auto">Show</button>
       <button id="tokenApply" style="flex:0 0 auto">Use</button>
+      <button class="sec" id="signOut" style="flex:0 0 auto" title="Forget the token on this device and show the sign-in page">Sign out</button>
     </div>
     <div class="meta" id="tokenMsg"></div>
   </div>
@@ -1108,6 +1125,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <script>
 const $ = id => document.getElementById(id);
+// Signed out underneath the page (the token was changed, or this browser's
+// session cookie was dropped): the server refuses reads with X-UBS-Auth:
+// session. Go back to / , which shows the sign-in page, instead of rendering
+// a page full of errors. (A refused write keeps its old meaning: wrong token
+// in this browser → the "Access token needed" nag.)
+(() => {
+  const real = window.fetch.bind(window);
+  let gone = false;
+  window.fetch = async (...args) => {
+    const r = await real(...args);
+    if (r.status === 401 && !gone && !window.UBS_SETUP && r.headers.get("X-UBS-Auth") === "session") {
+      gone = true; location.replace("/");
+    }
+    return r;
+  };
+})();
 const token = () => $("token").value;
 $("token").value = localStorage.getItem("ubs_token") || "";
 $("token").addEventListener("change", e => localStorage.setItem("ubs_token", e.target.value));
@@ -1133,9 +1166,20 @@ $("tokenApply").onclick = async () => {
   } catch(e) { $("tokenMsg").style.color = "#fca5a5"; $("tokenMsg").textContent = "✕ " + e.message; tokenNag(true); }
 };
 $("token").addEventListener("keydown", e => { if (e.key === "Enter") $("tokenApply").click(); });
+$("signOut").onclick = async () => {
+  if (!confirm("Sign this browser out? It will need the access token again.")) return;
+  try { localStorage.removeItem("ubs_token"); } catch(e) {}
+  try { await fetch("/api/session", { method: "DELETE" }); } catch(e) {}
+  location.replace("/");
+};
 if (!$("token").value) setTimeout(() => tokenNag(true), 0);
 
 const hdr = () => ({ "x-build-token": token(), "content-type": "application/json" });
+// The session cookie follows the token: after this browser's token changes,
+// get a cookie for the new one before the next plain fetch() needs it.
+async function renewSession() {
+  try { await fetch("/api/session", { method: "POST", headers: { "x-build-token": token() } }); } catch(e) {}
+}
 
 // A thin bar at the top (and a progress cursor) while a request you started
 // is taking a moment; background polling doesn't trigger it.
@@ -1165,6 +1209,72 @@ async function api(method, url, body) {
     return await r.json();
   } finally { if (busy) busyEnd(); }
 }
+// ---- background jobs (app/jobs.py) ---------------------------------------- //
+// Deleting builds, Trim to current, freeing disk and removing a clone run on
+// the server as jobs: the request answers at once, the work carries on even if
+// this page closes, and every open page shows it in the bar under the header.
+// jobWatch(job, onDone): follow a job this page just started; onDone(job) runs
+// here when it ends (if the page is still open).
+const JOBS = { list: [], mine: new Map(), t: 0 };
+const JOB_SHOW_DONE_S = 600;               // finished jobs stay in the bar this long
+const jobDismissed = (() => { try { return new Set(JSON.parse(localStorage.getItem("ubs_jobs_hidden") || "[]")); } catch(e) { return new Set(); } })();
+function jobWatch(job, onDone) {
+  if (!job) return;
+  if (onDone) JOBS.mine.set(job.id, onDone);
+  JOBS.list = [job, ...JOBS.list.filter(j => j.id !== job.id)];
+  renderJobs(); pollJobsSoon(700);
+}
+function pollJobsSoon(ms) {
+  clearTimeout(JOBS.t);
+  JOBS.t = setTimeout(() => document.hidden ? pollJobsSoon(ms) : loadJobs(), ms);
+}
+async function loadJobs() {
+  let r = null;
+  try { const res = await fetch("/api/jobs"); if (res.ok) r = await res.json(); } catch(e) {}
+  if (!r) { pollJobsSoon(15000); return; }
+  const was = new Map(JOBS.list.map(j => [j.id, j.state]));
+  JOBS.list = r.jobs || [];
+  for (const j of JOBS.list) if (j.state !== "running" && was.get(j.id) === "running") jobEnded(j);
+  renderJobs();
+  pollJobsSoon(JOBS.list.some(j => j.state === "running") ? 1500 : 15000);
+}
+function jobEnded(j) {
+  const cb = JOBS.mine.get(j.id);
+  JOBS.mine.delete(j.id);
+  // Whatever page started it, the lists it touched are stale now.
+  if (["trim", "builds-delete"].includes(j.kind)) {
+    try { loadAllBuilds(true); } catch(e) {}
+    try { refreshStatus(); } catch(e) {}
+  }
+  if (["disk-clean", "clear-logs", "trim", "builds-delete", "project-delete"].includes(j.kind)) { try { hdLoad(); } catch(e) {} }
+  if (cb) { try { cb(j); } catch(e) { console.error(e); } }
+}
+function renderJobs() {
+  const bar = $("jobsBar"); if (!bar) return;
+  const now = Date.now() / 1000;
+  const show = JOBS.list.filter(j => j.state === "running"
+    || (!jobDismissed.has(j.id) && now - (j.finished_at || now) < JOB_SHOW_DONE_S));
+  bar.innerHTML = show.map(j => {
+    const icon = j.state === "running" ? `<span class="spin"></span>` : j.state === "success" ? `<span class="success">✓</span>` : `<span class="failed">✕</span>`;
+    const pct = j.total ? Math.round(100 * j.done / j.total) : null;
+    const text = j.state === "failed" ? `Failed: ${j.error}` : j.message || "";
+    const when = j.state === "running" ? fmtDur(j.elapsed || 0) + (j.total ? ` · ${j.done}/${j.total}` : "")
+      : ago(j.finished_at);
+    return `<div class="job job-${esc(j.state)}" data-job="${esc(j.id)}">
+      <div class="job-head">${icon}<span class="job-title">${esc(j.title)}</span><span class="hint">${esc(when)}</span>
+        ${j.state !== "running" ? `<button data-job-hide title="Hide">✕</button>` : ""}</div>
+      ${text ? `<div class="meta" style="word-break:normal">${esc(text)}</div>` : ""}
+      ${j.state === "running" && pct != null ? `<div class="job-bar"><div style="width:${pct}%"></div></div>` : ""}</div>`;
+  }).join("");
+  bar.querySelectorAll("[data-job-hide]").forEach(b => b.onclick = () => {
+    jobDismissed.add(b.closest("[data-job]").dataset.job);
+    try { localStorage.setItem("ubs_jobs_hidden", JSON.stringify([...jobDismissed].slice(-50))); } catch(e) {}
+    renderJobs();
+  });
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadJobs(); });
+setTimeout(loadJobs, 0);
+
 // ☁ Steam / 🚀 Distribute: the server refuses (409) a build that wouldn't
 // move the app forward on its store. Say why and offer to send it anyway.
 async function shipPost(url) {
@@ -2665,6 +2775,15 @@ function glanceTargets(g) {
                  id: t.id, name: t.name, s: t.status || null });
     }
   }
+  return glanceMark(out);
+}
+// A paired machine's own targets in one of its projects (its section's glance).
+function peerGlanceTargets(p, ov, items) {
+  if (!ov || !ov.online || ov.error) return [];
+  return glanceMark(items.filter(t => !t.onboard_state && !t.host_block).map(t => ({
+    node: p.node_id, machine: ov.name || p.name, base: ov.url || p.url, id: t.id, name: t.name, s: t.status || null })));
+}
+function glanceMark(out) {
   for (const t of out) {
     const s = t.s || {};
     const built = s.git && s.git.built;
@@ -2683,16 +2802,25 @@ function glanceLogLink(t, b) {
 }
 function renderGlance(el, g) {
   if (!el) return;
-  const ts = glanceTargets(g);
-  if (!ts.length) { el.innerHTML = ""; return; }
+  renderGlanceTargets(el, glanceTargets(g));
+}
+// The badge, the ▶ Build button for what isn't up to date, and the failures,
+// for any set of targets: this machine's project (with the same repo's targets
+// on paired machines) or one of a paired machine's projects. Builds on another
+// machine go through /api/peers/<id>/build/… like its cards' Build button.
+function renderGlanceTargets(el, ts) {
+  if (!ts.length) { el.innerHTML = ""; el.dataset.sig = ""; return; }
   const known = ts.filter(t => t.s);
   const ok = ts.filter(t => t.ok).length, busy = ts.filter(t => t.busy), need = ts.filter(t => t.need);
   const failed = ts.filter(t => t.failed && !t.busy);
-  const where = t => t.node ? ` <span class="hint">on ${esc(t.machine)}</span>` : "";
+  // All on one paired machine (its own section): say so once, not per line.
+  const oneRemote = ts.every(t => t.node && t.node === ts[0].node);
+  const where = t => t.node && !oneRemote ? ` <span class="hint">on ${esc(t.machine)}</span>` : "";
+  const scope = oneRemote ? ` on ${ts[0].machine}` : ts.some(t => t.node) ? " (here and on paired machines)" : "";
   const parts = [`<span class="badge ${ok === ts.length ? "ok" : ok ? "amber" : "bad"}"
-      title="Targets with a successful build of what's on origin, of ${ts.length}${ts.some(t => t.node) ? " (here and on paired machines)" : ""}">✓ ${ok}/${ts.length} up to date</span>`];
+      title="Targets with a successful build of what's on origin, of ${ts.length}${esc(scope)}">✓ ${ok}/${ts.length} up to date</span>`];
   if (busy.length) parts.push(`<span class="badge run">● ${busy.length} building / queued</span>`);
-  if (need.length) parts.push(`<button class="sec" data-glance-build title="Build: ${esc(need.map(t => t.name + (t.node ? " (" + t.machine + ")" : "")).join(", "))}">▶ Build ${
+  if (need.length) parts.push(`<button class="sec" data-glance-build title="Build${esc(oneRemote ? scope : "")}: ${esc(need.map(t => t.name + (t.node && !oneRemote ? " (" + t.machine + ")" : "")).join(", "))}">▶ Build ${
       need.length === 1 ? esc(need[0].name) : plural(need.length, "target")}</button>`);
   if (!need.length && !busy.length && !failed.length && known.length === ts.length)
     parts.push(`<span class="hint">nothing to do</span>`);
@@ -2704,7 +2832,7 @@ function renderGlance(el, g) {
   el.innerHTML = `<div class="glance-row">${parts.join(" ")}</div>${fails}`;
   const btn = el.querySelector("[data-glance-build]");
   if (btn) btn.onclick = async () => {
-    if (need.length > 1 && !confirm(`Build ${need.length} targets?\n\n${need.map(t => "• " + t.name + (t.node ? "  (on " + t.machine + ")" : "")).join("\n")}`)) return;
+    if (need.length > 1 && !confirm(`Build ${need.length} targets${oneRemote ? scope : ""}?\n\n${need.map(t => "• " + t.name + (t.node ? "  (on " + t.machine + ")" : "")).join("\n")}`)) return;
     btn.disabled = true; btn.textContent = "Starting…";
     const errs = [];
     for (const t of need) {
@@ -3229,7 +3357,7 @@ function onboardingCard(p) {
   el.querySelector('[data-act="cancel"]').onclick = async () => {
     if (!confirm(`Stop onboarding ${p.name} and remove it from the service?`)) return;
     const del = confirm("Also delete the downloaded files?\n\nOK = delete them\nCancel = keep them (onboarding again with the same name and URL reuses them)");
-    try { await api("DELETE", `/api/projects/${p.id}?delete_files=${del}`); await loadProjects(); }
+    try { jobWatch((await api("DELETE", `/api/projects/${p.id}?delete_files=${del}&background=1`)).job); await loadProjects(); }
     catch(e){ alert("Remove failed: " + e.message); }
   };
   return el;
@@ -3309,8 +3437,12 @@ function projectCard(p) {
     <div class="proj-head">
       <button class="sec collapser proj-toggle" data-act="toggle" aria-expanded="false" title="Show / hide details">
         <span class="caret">▸</span> <span class="proj-name">${esc(p.name)}</span></button>
-      <button data-act="build" class="build-btn" ${needs.length || releaseClash(p).length || p.host_block ?"disabled":""}
-        ${p.host_block ? `title="${esc(p.host_block)}"` : releaseClash(p).length ? `title="Release target with debug-only defines: ${esc(releaseClash(p).join(", "))}"` : ""}>Build${needs.length?" (configure first)":""}</button>
+      <span class="head-btns">
+        <button class="sec icon-btn" data-act="edit" title="Edit this target's settings" aria-label="Edit">⚙</button>
+        ${groupById(p.group) ? `<button class="sec icon-btn" data-act="dup" title="Duplicate: a new target starting as a copy of this one (e.g. a release build next to this dev one)" aria-label="Duplicate">⧉</button>` : ""}
+        <button data-act="build" class="build-btn" ${needs.length || releaseClash(p).length || p.host_block ?"disabled":""}
+          ${p.host_block ? `title="${esc(p.host_block)}"` : releaseClash(p).length ? `title="Release target with debug-only defines: ${esc(releaseClash(p).join(", "))}"` : ""}>Build${needs.length?" (configure first)":""}</button>
+      </span>
     </div>
     <div class="sum-badges">${platBadge} <span data-sumbadges="${p.id}">${summaryBadges(p)}</span></div>
     <div data-tprog="${p.id}">${targetProgHtml(p.id)}</div>
@@ -3320,15 +3452,13 @@ function projectCard(p) {
       isAndroid(p) ? " · " + (p.android_build_aab ? "AAB" : "APK")
                    + (p.keystore_path ? " · release-signed" : " · debug-signed") : ""}</div>
     <div class="meta">${esc(p.local_path)}</div>
-    ${needs.length ? `<div class="meta" style="color:#fbbf24">Needs: ${needs.join(", ")} — tap Edit</div>` : ""}
+    ${needs.length ? `<div class="meta" style="color:#fbbf24">Needs: ${needs.join(", ")} — tap ⚙ Edit</div>` : ""}
     ${p.host_block ? `<div class="meta" style="color:#fbbf24">${esc(p.host_block)}</div>` : ""}
     <div data-chips="${p.id}" style="margin-top:6px">${chipsHtml(p)}</div>
     <div class="st" data-status="${p.id}">${statusHtml(p)}</div>
     <div class="btn-row">
       ${onDevices(p) ? `<button class="sec" data-act="buildto" ${needs.length || p.host_block ?"disabled":""} title="Build and install to devices you pick">Build to…</button>` : ""}
-      <button class="sec" data-act="edit">Edit</button>
       ${p.merge_from && p.merge_from !== p.branch ? `<button class="sec" data-act="merge" title="Merge origin/${esc(p.merge_from)} into ${esc(p.branch)} here, resolving any conflicts on the page">⤵ Merge…</button>` : ""}
-      ${groupById(p.group) ? `<button class="sec" data-act="dup" title="A new target starting as a copy of this one (e.g. a release build next to this dev one)">Duplicate…</button>` : ""}
     </div>
     ${!isAndroid(p) && allowedKinds(p).includes("ios-sim") ? `<div class="btn-row">
       <button class="sec" data-act="buildsim" ${p.bundle_id ? "" : "disabled"}
@@ -3355,7 +3485,12 @@ function projectCard(p) {
     const ids = pick && (Array.isArray(pick) ? pick : pick.ids);
     if (ids && ids.length) startBuild(p, ids, Array.isArray(pick) ? null : pick);
   };
-  el.querySelector('[data-act="edit"]').onclick = () => toggleEdit(el, p);
+  // The editor lives in the card's details: open them first if they're folded.
+  el.querySelector('[data-act="edit"]').onclick = () => {
+    if (body.style.display === "none") setOpen(true);
+    toggleEdit(el, p);
+    if (el.querySelector(".editArea").style.display === "block") el.querySelector(".editArea").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
   const mb = el.querySelector('[data-act="merge"]');
   if (mb) mb.onclick = () => openMerge(p);
   const dup = el.querySelector('[data-act="dup"]');
@@ -4480,7 +4615,7 @@ function renderBuildInfo(b, loading) {
   });
   on("del", async () => {
     if (!confirm("Delete this build and its output?")) return;
-    try { await api("DELETE", `/api/builds/${b.id}`); closeBuildInfo(); loadAllBuilds(true); }
+    try { jobWatch((await api("DELETE", `/api/builds/${b.id}?background=1`)).job); closeBuildInfo(); loadAllBuilds(true); }
     catch(e){ alert("Delete failed: " + e.message); }
   });
 }
@@ -4714,9 +4849,7 @@ async function hdRemoveUnused(group, btn) {
       + "Nothing uses them; each comes back on demand (a build reinstalls an editor or module it needs; "
       + "runtimes and system images can be re-downloaded).")) return;
   btn.disabled = true; btn.textContent = "Removing…";
-  try { hdResults((await api("POST", "/api/hostdisk/clean", { ids: ru.map(i => i.id) })).results); }
-  catch(e) { alert("Failed: " + e.message); }
-  hdLoad();
+  hdStart("/api/hostdisk/clean", { ids: ru.map(i => i.id) });
 }
 function hdFind(id) {
   for (const it of (HD && HD.report && HD.report.items) || []) {
@@ -4735,6 +4868,18 @@ async function hdScan(force) {
   try { HD = await api("POST", "/api/hostdisk/scan" + (force ? "?force=1" : "")); }
   catch(e) { alert("Scan failed: " + e.message); return; }
   hdRender(); hdLoad();
+}
+// Disk clean-ups run as background jobs; their results pop up here when they
+// end, if this page is still open (the jobs bar has the one-line outcome either way).
+async function hdStart(url, body, after) {
+  try {
+    const r = await api("POST", url, { ...body, background: true });
+    jobWatch(r.job, j => {
+      if (j.state === "success" && j.result) hdResults(j.result.results || []);
+      else if (j.state === "failed") alert("Failed: " + j.error);
+      if (after) after(); hdLoad();
+    });
+  } catch(e) { alert("Failed: " + e.message); if (after) after(); hdLoad(); }
 }
 function hdResults(rs) {
   const ok = rs.filter(r => r.ok), bad = rs.filter(r => !r.ok);
@@ -4756,9 +4901,7 @@ async function hdAct(id, btn) {
   if (a.risk === "careful") q += "\n\n⚠ This can't be re-downloaded automatically.";
   if (!confirm(q)) return;
   btn.disabled = true; btn.textContent = "Working…";
-  try { hdResults((await api("POST", "/api/hostdisk/clean", { ids: [id], force })).results); }
-  catch(e) { alert("Failed: " + e.message); }
-  hdLoad();
+  hdStart("/api/hostdisk/clean", { ids: [id], force });
 }
 // From the load bar: jump to the Storage panel, scanning first if there's
 // nothing (or only a pre-restart report) to show.
@@ -4775,10 +4918,8 @@ $("clearLogs").onclick = async () => {
   if (!confirm(`Clear ${what}?\n\nBuild logs (keeps each project's newest build and newest success, and anything running), `
       + `finished Launch runs (keeps the newest and any running), finished onboarding logs, ${days ? "" : "the server's output log, "}Unity editor / Hub logs, crash reports, simulator and Gradle daemon logs.`)) return;
   const b = $("clearLogs"); b.disabled = true; b.textContent = "Clearing…";
-  try { hdResults((await api("POST", "/api/hostdisk/clear-logs", { older_than_days: days })).results); }
-  catch(e) { alert("Clear logs failed: " + e.message); }
-  b.disabled = false; b.textContent = "Clear logs";
-  hdLoad();
+  await hdStart("/api/hostdisk/clear-logs", { older_than_days: days },
+                () => { b.disabled = false; b.textContent = "Clear logs"; });
 };
 hdLoad();
 
@@ -4794,8 +4935,8 @@ $("batchDelete").onclick = async () => {
   if (!selected.size) return;
   if (!confirm(`Delete ${selected.size} build(s)? Output and logs are removed.`)) return;
   try {
-    const r = await api("POST", "/api/builds/delete", { ids: [...selected] });
-    alert(`Deleted ${r.removed} of ${r.requested}.` + (r.locked ? ` Skipped ${r.locked} locked.` : ""));
+    const r = await api("POST", "/api/builds/delete", { ids: [...selected], background: true });
+    jobWatch(r.job);                       // the files go in the background; the bar above shows it
     selectModeOn = false; selected.clear(); $("batchBar").style.display = "none";
     loadAllBuilds(true);
   } catch(e){ alert("Batch delete failed: " + e.message); }
@@ -4807,9 +4948,10 @@ $("cleanupOld").onclick = async () => {
     + "• the deployment logs of finished launch runs (except those of builds that are kept)\n\n"
     + "Locked 🔒 builds and anything still running are kept.")) return;
   try {
-    const r = await api("POST", "/api/builds/delete", { keep_current: true, clear_launch_runs: true });
-    alert(`Deleted ${r.removed} build(s) and ${r.runs_removed || 0} deployment log run(s).`
-      + (r.locked ? ` Kept ${r.locked} locked.` : ""));
+    // The builds leave the list at once; their files are deleted by a background
+    // job (the bar above), which keeps going if you leave the page.
+    const r = await api("POST", "/api/builds/delete", { keep_current: true, clear_launch_runs: true, background: true });
+    jobWatch(r.job);
     loadAllBuilds(true);
   } catch(e){ alert("Cleanup failed: " + e.message); }
 };
@@ -4866,7 +5008,7 @@ function historyRow(b, active) {
   const del = el.querySelector('[data-a="del"]');
   if (del) del.onclick = async () => {
     if (!confirm("Delete this build and its output?")) return;
-    try { await api("DELETE", `/api/builds/${b.id}`); refreshStatus(); }
+    try { jobWatch((await api("DELETE", `/api/builds/${b.id}?background=1`)).job); refreshStatus(); }
     catch(e){ alert("Delete failed: " + e.message); }
   };
   return el;
@@ -6681,7 +6823,7 @@ function renderPeers() {
 // profiles) for an editor, with the button saying so meanwhile.
 async function withPeerCtx(node, btn, fn) {
   const label = btn.textContent;
-  btn.disabled = true; btn.textContent = "Loading…";
+  btn.disabled = true; btn.textContent = btn.classList.contains("icon-btn") ? "…" : "Loading…";
   try { fn(await peerCtx(node)); }
   catch(e) { alert(`Couldn't load ${peerName(node)}'s settings: ${e.message}`); }
   finally { btn.disabled = false; btn.textContent = label; }
@@ -6765,8 +6907,10 @@ function peerProjectSection(p, ov, g, items, canEdit) {
       </span>` : ""}
     </div>
     <div class="meta sec-repo">${g ? esc(g.repo_url) : "Adopted folders without a remote"}</div>
+    <div class="sec-glance" data-peer-glance></div>
     <div data-slot></div>
     <div class="sec-body"></div>`;
+  renderGlanceTargets(sec.querySelector("[data-peer-glance]"), peerGlanceTargets(p, ov, items));
   const body = sec.querySelector(".sec-body");
   for (const b of branches) {
     const ts = items.filter(t => (t.branch || "?") === b);
@@ -6849,6 +6993,9 @@ function peerCard(p, ov, t, inGroup) {
       <span class="proj-name">${esc(t.name)}</span>
       <span class="pc-btns">
         ${run || queued.length ? `<button class="danger" data-act="cancel" title="Cancel ${run ? "the running build" : "the queued build"} on that machine">Cancel</button>` : ""}
+        <button class="sec icon-btn" data-act="edit" aria-label="Edit" ${!ov.online || ov.error ? `disabled title="That machine isn't answering"` : t.onboard_state ? `disabled title="Still being set up on that machine"`
+          : `title="Edit this target's settings on ${esc(ov.name || p.name)}, saved there"`}>⚙</button>
+        ${inGroup ? `<button class="sec icon-btn" data-act="dup" aria-label="Duplicate" ${t.onboard_state ? "disabled" : ""} title="Duplicate: a new target on ${esc(ov.name || p.name)} starting as a copy of this one">⧉</button>` : ""}
         <button data-act="build" ${why ? `disabled title="${esc(why)}"` : `title="Build it on ${esc(ov.name || p.name)}, as its own Build button does"`}>Build</button>
       </span>
     </div>
@@ -6857,11 +7004,6 @@ function peerCard(p, ov, t, inGroup) {
       : t.channel === "dev" ? ` <span class="badge amber">DEV</span>` : ""}</div>
     <div class="pc-lines">${lines.join("")}</div>
     ${msg ? `<div class="meta" style="color:${msg.ok ? "#86efac" : "#fca5a5"}">${esc(msg.text)}</div>` : ""}
-    <div class="btn-row">
-      <button class="sec" data-act="edit" ${!ov.online || ov.error ? "disabled" : t.onboard_state ? `disabled title="Still being set up on that machine"`
-        : `title="This target's settings on ${esc(ov.name || p.name)}, saved there"`}>Edit</button>
-      ${inGroup ? `<button class="sec" data-act="dup" ${t.onboard_state ? "disabled" : ""} title="A new target on ${esc(ov.name || p.name)} starting as a copy of this one">Duplicate…</button>` : ""}
-    </div>
     <div class="editArea" style="display:none"></div>`;
   const act = async (what, fn) => {
     const btns = el.querySelectorAll("button"); btns.forEach(b => b.disabled = true);
@@ -7601,6 +7743,7 @@ $("stSave").onclick = async () => {
     const r = await api("PUT", "/api/settings", ch);
     if (ch.build_token && ch.build_token.set) {        // keep this browser signed in
       $("token").value = ch.build_token.set; localStorage.setItem("ubs_token", ch.build_token.set);
+      await renewSession();
     }
     const live = r.changed.filter(k => !r.restart_pending.includes(k)).length;
     $("stMsg").textContent = `✓ Saved${live ? ` · ${live} applied now` : ""}${r.restart_pending.length ? " · some need a restart (above)" : ""}`;
@@ -7710,7 +7853,7 @@ $("cfSave").onclick = async () => {
     if (d.restart_pending !== undefined) {                    // config.json: refresh the form above
       try {
         const tok = JSON.parse(d.content).build_token;
-        if (tok && tok !== token()) { $("token").value = tok; localStorage.setItem("ubs_token", tok); }
+        if (tok && tok !== token()) { $("token").value = tok; localStorage.setItem("ubs_token", tok); await renewSession(); }
       } catch(e) {}
       ST.data = await api("GET", "/api/settings"); stRender(); stBanner();
     }
@@ -7729,6 +7872,7 @@ $("setupSave").onclick = async () => {
   try {
     await api("PUT", "/api/settings", { build_token: { set: t } });
     $("token").value = t; localStorage.setItem("ubs_token", t);
+    await renewSession();
     $("setupCard").style.display = "none";
     $("setupMsg").textContent = "";
     window.UBS_SETUP = false;
@@ -7748,6 +7892,80 @@ async function stCheckSetup() {
   } catch(e) {}
 }
 stCheckSetup();
+</script>
+</body>
+</html>
+"""
+# Served at / to a browser that isn't signed in (see _AuthGate in server.py).
+# Says nothing about the machine beyond the fact that it's a build server:
+# no name, projects, devices or builds until the token is shown.
+LOGIN_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Unity Build · sign in</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 -apple-system,system-ui,sans-serif;
+         background:#0f1115; color:#e6e8eb; padding:16px; max-width:420px; margin:12vh auto 0; }
+  .card { background:#1a1d24; border:1px solid #2a2f3a; border-radius:12px; padding:18px; }
+  h1 { font-size:18px; margin:0 0 6px; }
+  .meta { font-size:13px; opacity:.7; }
+  label { font-size:13px; opacity:.8; display:block; margin:14px 0 4px; }
+  input { width:100%; background:#05070a; color:#e6e8eb; border:1px solid #2a2f3a;
+          border-radius:8px; padding:10px 12px; font-size:15px; }
+  .row { display:flex; gap:8px; margin-top:12px; }
+  button { border:0; border-radius:10px; padding:10px 16px; font-size:15px; background:#2563eb; color:#fff; flex:1; }
+  button.sec { background:#2a2f3a; flex:0 0 auto; }
+  button:disabled { opacity:.5; }
+  #msg { margin-top:10px; font-size:14px; min-height:1.2em; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Unity build server</h1>
+  <div class="meta">Enter this server's access token to see its projects, devices and builds.
+    It's under ⚙ Settings → Access on a browser that's already signed in, or in config.json (<code>build_token</code>).</div>
+  <form id="f">
+    <label for="tok">Access token</label>
+    <input id="tok" type="password" autocomplete="current-password" autofocus>
+    <div class="row">
+      <button type="submit" id="go">Sign in</button>
+      <button type="button" class="sec" id="show">Show</button>
+    </div>
+  </form>
+  <div id="msg"></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+async function signIn(t, quiet) {
+  $("go").disabled = true;
+  if (!quiet) { $("msg").style.color = ""; $("msg").textContent = "Checking…"; }
+  try {
+    const r = await fetch("/api/session", { method: "POST", headers: { "x-build-token": t } });
+    if (r.status === 401) { const e = new Error("This server doesn't accept that token."); e.rejected = true; throw e; }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    try { localStorage.setItem("ubs_token", t); } catch(e) {}
+    location.reload();
+    return "ok";
+  } catch(e) {
+    if (!quiet) { $("msg").style.color = "#fca5a5"; $("msg").textContent = "✕ " + e.message; }
+    return e.rejected ? "rejected" : "error";
+  } finally { $("go").disabled = false; }
+}
+$("f").onsubmit = ev => { ev.preventDefault(); const t = $("tok").value.trim(); if (t) signIn(t, false); };
+$("show").onclick = () => { const i = $("tok"); i.type = i.type === "password" ? "text" : "password";
+  $("show").textContent = i.type === "password" ? "Show" : "Hide"; };
+// A browser that saved the token before sign-in existed signs straight back in.
+(async () => {
+  let saved = ""; try { saved = localStorage.getItem("ubs_token") || ""; } catch(e) {}
+  // Forget it only when the server says it's wrong, not when it's unreachable.
+  if (saved && (await signIn(saved, true)) === "rejected") {
+    try { localStorage.removeItem("ubs_token"); } catch(e) {}
+  }
+})();
 </script>
 </body>
 </html>

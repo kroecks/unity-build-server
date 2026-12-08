@@ -384,7 +384,7 @@ class ServerCheck(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.c = TestClient(server.app)
+        cls.c = TestClient(server.app, headers=cls.H)
         cls.c.__enter__()
         home = Path(os.environ["UBS_CONFIG"]).parent / "home"
         d = home / "steamgame"

@@ -771,17 +771,29 @@ class LaunchRuns:
     def clear(self, keep: set = frozenset()) -> int:
         """Delete every finished run's directory except the ids in keep.
         Active runs are never touched. Returns how many were removed."""
-        n = 0
+        dirs = self.clear_begin(keep)
+        for p in dirs:
+            shutil.rmtree(p, ignore_errors=True)
+        return len(dirs)
+
+    def clear_begin(self, keep: set = frozenset()) -> list:
+        """The quick half of clear(), on the event loop: pick the finished runs
+        to delete and drop their run.json so they leave every list at once.
+        Returns their directories for the caller to remove (in a thread)."""
         try:
             dirs = [p for p in self.dir.iterdir() if p.is_dir()]
         except OSError:
-            return 0
+            return []
+        out = []
         for p in dirs:
             if p.name in self.active or p.name in keep:
                 continue
-            shutil.rmtree(p, ignore_errors=True)
-            n += 1
-        return n
+            try:
+                (p / "run.json").unlink()
+            except OSError:
+                pass
+            out.append(p)
+        return out
 
     # ---- the per-run driver ----------------------------------------------- #
     async def _drive(self, run: dict) -> None:

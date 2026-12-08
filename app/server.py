@@ -23,6 +23,8 @@ Endpoints
   POST /build/{id}            enqueue a build (token-gated)
   POST /webhook/gitea         enqueue by matching repo URL (HMAC-verified)
   GET  /status                queue + running + history
+  POST /api/session           sign a browser in (token → session cookie)
+  GET  /api/jobs              background deletions (trim, delete, disk clean)
   GET  /logs/{build_id}       SSE live log (resumes via Last-Event-ID)
   GET  /api/host              CPU / memory / disk of the build machine
   GET  /logs/{build_id}/raw   full log text
@@ -57,7 +59,8 @@ Endpoints
   DELETE /api/virtual/{id}    delete a simulator / emulator and its data (token)
   GET  /api/devices/{id}/screenshot   PNG of a booted simulator / emulator
 
-Security unchanged from before: bind to the LAN IP, token on /build, HMAC on
+Security: bind to the LAN IP, the token on every request (header, or the
+session cookie for reads; see _AuthGate), HMAC on
 the webhook, no request input is ever passed through a shell string.
 """
 
@@ -105,8 +108,9 @@ from . import winlocal
 from . import notify as notifymod
 from . import mergeresolve
 from . import symbols as symbolsmod
+from . import jobs as jobsmod
 from .hostos import proc as hproc, Sig
-from .ui import INDEX_HTML
+from .ui import INDEX_HTML, LOGIN_HTML
 
 # --------------------------------------------------------------------------- #
 # Config
@@ -1836,6 +1840,116 @@ def _check_token(token: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Read access. Every request needs the token now, reads included: either the
+# x-build-token header (API callers, paired machines, the page's own api()
+# calls) or the session cookie a browser gets once it has shown the token.
+# The cookie is what lets <img>, <video>, EventSource, download links and the
+# page's plain fetch() calls through without each one carrying a header.
+# Writes still check the header themselves (_check_token), so the cookie alone
+# can never start, change or delete anything.
+# --------------------------------------------------------------------------- #
+
+SESSION_COOKIE = "ubs_session"
+SESSION_MAX_AGE = 365 * 86400
+# Answer without a token: the sign-in page, the first-run check, who this
+# machine is (pairing), signing in itself, and the signed Gitea webhook.
+_PUBLIC_PATHS = {"/", "/api/server/status", "/api/node/info", "/api/session", "/webhook/gitea",
+                 "/favicon.ico"}
+# With no token chosen yet (first run), the setup screen may also save settings.
+_SETUP_PATHS = {"/api/settings"}
+
+
+def _session_value() -> str:
+    """The cookie's value: derived from the token, so changing the token signs
+    every browser out, and the cookie never holds the token itself."""
+    return hmac.new(BUILD_TOKEN.encode(), b"ubs-session-v1", hashlib.sha256).hexdigest() if BUILD_TOKEN else ""
+
+
+def _header_ok(token: str) -> bool:
+    return bool(BUILD_TOKEN) and bool(token) and hmac.compare_digest(token, BUILD_TOKEN)
+
+
+def _session_ok(cookie: str) -> bool:
+    want = _session_value()
+    return bool(want) and bool(cookie) and hmac.compare_digest(cookie, want)
+
+
+def _cookie_header(value: str, max_age: int) -> str:
+    return f"{SESSION_COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax"
+
+
+def request_authed(request: Request) -> bool:
+    return (_header_ok(request.headers.get("x-build-token", ""))
+            or _session_ok(request.cookies.get(SESSION_COOKIE, "")))
+
+
+class _AuthGate:
+    """Pure ASGI (not BaseHTTPMiddleware) so SSE log streams and large file
+    downloads pass straight through once allowed."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        from starlette.requests import HTTPConnection
+        conn = HTTPConnection(scope)
+        path = scope.get("path", "")
+        header_ok = _header_ok(conn.headers.get("x-build-token", ""))
+        cookie = conn.cookies.get(SESSION_COOKIE, "")
+        allowed = (header_ok or _session_ok(cookie) or path in _PUBLIC_PATHS
+                   or (not BUILD_TOKEN and path in _SETUP_PATHS))
+        if not allowed:
+            setup = not BUILD_TOKEN
+            resp = JSONResponse(
+                status_code=401,
+                content={"detail": "this server has no access token yet; set one first" if setup
+                         else "sign in with this server's access token"},
+                # Tells the page this was the read gate (sign in again), not a
+                # write refused for a wrong token in this browser.
+                headers={"X-UBS-Auth": "setup" if setup else "session"})
+            return await resp(scope, receive, send)
+        if header_ok and cookie != _session_value():
+            # A browser that just showed the token (or a new one) gets the cookie.
+            fresh = _cookie_header(_session_value(), SESSION_MAX_AGE)
+
+            async def send_with_cookie(message):
+                if message["type"] == "http.response.start":
+                    from starlette.datastructures import MutableHeaders
+                    MutableHeaders(scope=message).append("set-cookie", fresh)
+                await send(message)
+            return await self.inner(scope, receive, send_with_cookie)
+        return await self.inner(scope, receive, send)
+
+
+app.add_middleware(_AuthGate)
+
+
+@app.post("/api/session")
+async def api_session_start(x_build_token: str = Header(default="")):
+    """Sign this browser in: checks the token and sets the session cookie."""
+    _check_token(x_build_token)
+    resp = JSONResponse({"ok": True})
+    resp.headers.append("set-cookie", _cookie_header(_session_value(), SESSION_MAX_AGE))
+    return resp
+
+
+@app.get("/api/session")
+async def api_session_get(request: Request):
+    """Is this browser signed in? (No token needed to ask.)"""
+    return {"authed": request_authed(request), "needs_setup": not BUILD_TOKEN}
+
+
+@app.delete("/api/session")
+async def api_session_end():
+    """Sign this browser out (drops the cookie; the page forgets its token itself)."""
+    resp = JSONResponse({"ok": True})
+    resp.headers.append("set-cookie", _cookie_header("", 0))
+    return resp
+
+
+# --------------------------------------------------------------------------- #
 # Launch plans & runs (the Launch tab) — see app/launchruns.py
 # --------------------------------------------------------------------------- #
 
@@ -2997,7 +3111,8 @@ async def api_peers_forget(node_id: str, x_build_token: str = Header(default="")
 @app.get("/api/peers/{node_id}/overview")
 async def api_peer_overview(node_id: str):
     """A paired machine's targets with their build status, and its running and
-    queued builds. Readable without a token, like this server's own lists.
+    queued builds. Needs this server's token (header or session cookie), like
+    this server's own lists.
     An unreachable machine is an answer ({"online": false, "error": …}), not an error."""
     try:
         return await PEERS.overview(node_id)
@@ -3246,8 +3361,15 @@ async def api_peer_launch_run_entry_stop(node_id: str, run_id: str, idx: int,
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index() -> str:
-    return INDEX_HTML
+async def index(request: Request) -> str:
+    """The app for a signed-in browser (or the first-run setup screen when no
+    token exists yet); otherwise only the sign-in page, which shows nothing
+    about this machine's projects, devices or builds."""
+    if not BUILD_TOKEN:
+        return INDEX_HTML.replace("<script>", "<script>window.UBS_SETUP = true;\n", 1)
+    if request_authed(request):
+        return INDEX_HTML
+    return LOGIN_HTML
 
 
 # --------------------------------------------------------------------------- #
@@ -3353,6 +3475,34 @@ def _remove_clone_dir(p: Path) -> None:
     root = BUILDS_ROOT.resolve()
     if p != root and root in p.parents and p.exists():
         shutil.rmtree(p, ignore_errors=True)
+
+
+def _stage_clone_removal(p: Path) -> Optional[Path]:
+    """The quick half of deleting a clone: rename it aside (same folder, so
+    it's instant) so the path is free for a new clone at once. Returns the
+    renamed folder for a background rmtree, or None if there's nothing to do.
+    Same rule as _remove_clone_dir: only ever a folder under builds_root."""
+    p = Path(p).resolve()
+    root = BUILDS_ROOT.resolve()
+    if p == root or root not in p.parents or not p.exists():
+        return None
+    aside = p.with_name(f".{p.name}.deleting-{uuid.uuid4().hex[:8]}")
+    try:
+        p.rename(aside)
+        return aside
+    except OSError:
+        return p          # can't rename (in use on Windows?): delete it where it is
+
+
+@app.on_event("startup")
+async def _sweep_staged_clones() -> None:
+    """Finish deleting clones a restart interrupted (see _stage_clone_removal)."""
+    try:
+        left = [d for d in BUILDS_ROOT.glob(".*.deleting-*") if d.is_dir()]
+    except OSError:
+        return
+    for d in left:
+        asyncio.get_running_loop().run_in_executor(None, shutil.rmtree, d, True)
 
 
 def _check_platform(p: str) -> str:
@@ -3826,7 +3976,10 @@ async def api_verify(project_id: str, x_build_token: str = Header(default="")):
 
 @app.delete("/api/projects/{project_id}")
 async def api_delete(project_id: str, delete_files: bool = Query(default=False),
+                     background: bool = Query(default=False),
                      x_build_token: str = Header(default="")):
+    """background=1 with delete_files: the target goes at once; its clone is
+    moved aside and deleted by a background job (the answer carries "job")."""
     _check_token(x_build_token)
     proj = reg.get(project_id)
     if not proj:
@@ -3841,11 +3994,21 @@ async def api_delete(project_id: str, delete_files: bool = Query(default=False),
         except (asyncio.CancelledError, Exception):
             pass
     kept = ""
+    job = None
     if delete_files and proj.local_path:
         sharers = folder_sharers(proj)
         if sharers:
             # A shared clone stays while another project builds in it.
             kept = "files kept — " + ", ".join(o.name for o in sharers) + (" still uses" if len(sharers) == 1 else " still use") + " this folder"
+        elif background:
+            doomed = _stage_clone_removal(Path(proj.local_path))
+            if doomed is not None:
+                async def work(job: jobsmod.Job) -> dict:
+                    job.progress(message=f"Deleting {proj.local_path}…")
+                    await asyncio.to_thread(shutil.rmtree, doomed, True)
+                    job.progress(message=f"Deleted the clone of {proj.name}.")
+                    return {"removed": True}
+                job = JOBS.start("project-delete", f"Delete {proj.name}'s files", work)
         else:
             # Only delete clones we made under builds_root — never an adopted path elsewhere.
             _remove_clone_dir(Path(proj.local_path))
@@ -3854,7 +4017,7 @@ async def api_delete(project_id: str, delete_files: bool = Query(default=False),
         _onboard_log(project_id).unlink()
     except OSError:
         pass
-    return {"removed": True, "note": kept}
+    return {"removed": True, "note": kept, **({"job": job.public()} if job else {})}
 
 
 # --------------------------------------------------------------------------- #
@@ -5408,10 +5571,30 @@ async def api_hostdisk_clean(request: Request, x_build_token: str = Header(defau
     ids = [str(i) for i in (body.get("ids") or [])][:200]
     if not ids:
         raise HTTPException(status_code=400, detail="no ids")
-    results = await asyncio.to_thread(hostdisk.clean, ids, bool(body.get("force")),
-                                      float(body.get("older_than_days") or 0))
+    force, days = bool(body.get("force")), float(body.get("older_than_days") or 0)
+    if body.get("background"):
+        # {"background": true}: answer with {"job": …}; the results arrive as the job's result.
+        async def work(job: jobsmod.Job) -> dict:
+            job.progress(0, len(ids), f"Removing {len(ids)} item(s)…")
+            results = await asyncio.to_thread(hostdisk.clean, ids, force, days)
+            hostdisk.start_scan()
+            job.progress(len(ids), message=_disk_summary(results))
+            return {"results": results}
+        job = JOBS.start("disk-clean", f"Free disk space ({len(ids)} item{'s' if len(ids) != 1 else ''})", work)
+        return {"job": job.public()}
+    results = await asyncio.to_thread(hostdisk.clean, ids, force, days)
     hostdisk.start_scan()
     return {"results": results}
+
+
+def _disk_summary(results: list) -> str:
+    """One line for a finished disk job (the page shows the details)."""
+    ok = [r for r in results if isinstance(r, dict) and r.get("ok")]
+    bad = len(results) - len(ok)
+    freed = sum(max(int(r.get("freed") or 0), int(r.get("estimate") or 0)) for r in ok)
+    msg = f"Freed about {freed / 1e9:.1f} GB." if freed >= 1e8 else (
+        f"Freed about {freed / 1e6:.0f} MB." if ok else "Nothing was removed.")
+    return msg + (f" {bad} not done." if bad else "")
 
 
 @app.post("/api/hostdisk/clear-logs")
@@ -5422,7 +5605,17 @@ async def api_hostdisk_clear_logs(request: Request, x_build_token: str = Header(
     Gradle daemon logs. Body: {"older_than_days": N} to keep recent ones."""
     _check_token(x_build_token)
     body = await _json_body(request)
-    results = await asyncio.to_thread(hostdisk.clear_logs, float(body.get("older_than_days") or 0))
+    days = float(body.get("older_than_days") or 0)
+    if body.get("background"):
+        async def work(job: jobsmod.Job) -> dict:
+            job.progress(message="Clearing logs…")
+            results = await asyncio.to_thread(hostdisk.clear_logs, days)
+            hostdisk.start_scan()
+            job.progress(message=_disk_summary(results))
+            return {"results": results}
+        job = JOBS.start("clear-logs", "Clear logs" + (f" older than {days:g} days" if days else ""), work)
+        return {"job": job.public()}
+    results = await asyncio.to_thread(hostdisk.clear_logs, days)
     hostdisk.start_scan()
     return {"results": results}
 
@@ -6362,23 +6555,88 @@ async def steam_upload(project_id: str, build_id: str, request: Request, force: 
     return JSONResponse(nb.public())
 
 
+# --------------------------------------------------------------------------- #
+# Background jobs (app/jobs.py): deletions that outlive the page that asked.
+# --------------------------------------------------------------------------- #
+
+JOBS = jobsmod.Jobs()
+
+
+@app.get("/api/jobs")
+async def api_jobs():
+    """Running background jobs and the last few finished ones (newest first)."""
+    return {"jobs": JOBS.list()}
+
+
+@app.get("/api/jobs/{job_id}")
+async def api_job(job_id: str):
+    j = JOBS.get(job_id)
+    if not j:
+        raise HTTPException(status_code=404, detail="no such job (finished long ago, or the server restarted)")
+    return j.public()
+
+
 def _delete_one_build(b: "Build") -> bool:
     """Remove a build's output dir (only under OUTPUT_ROOT), its log, and its
     history entry. Never deletes a build that's currently running or queued."""
+    files = _detach_build(b)
+    if files is None:
+        return False
+    _remove_build_files(files)
+    return True
+
+
+def _detach_build(b: "Build") -> Optional[tuple]:
+    """The quick half of deleting a build, on the event loop: take it out of
+    the history (it disappears from every list at once) and return what's
+    left on disk for _remove_build_files. None for an in-flight build."""
     if (CURRENT and CURRENT.id == b.id) or any(q.id == b.id for q in QUEUE):
-        return False   # don't delete an in-flight build
-    if b.output_dir:
-        p = Path(b.output_dir).resolve()
-        if str(p).startswith(str(OUTPUT_ROOT.resolve())) and p.exists():
-            shutil.rmtree(p, ignore_errors=True)
-    if b.log_path.exists():
-        try: b.log_path.unlink()
-        except OSError: pass
+        return None   # don't delete an in-flight build
     try:
         HISTORY.remove(b)
     except ValueError:
         pass
-    return True
+    out = None
+    if b.output_dir:
+        p = Path(b.output_dir).resolve()
+        if str(p).startswith(str(OUTPUT_ROOT.resolve())):
+            out = p
+    return (out, b.log_path)
+
+
+def _remove_build_files(files: tuple) -> None:
+    """The slow half (run it in a thread): the output folder and the log."""
+    out, log = files
+    if out is not None and out.exists():
+        shutil.rmtree(out, ignore_errors=True)
+    try:
+        if log.exists():
+            log.unlink()
+    except OSError:
+        pass
+
+
+def _builds_delete_job(title: str, kind: str, detached: list, run_dirs: list, summary: dict):
+    """Background job deleting the files of builds already taken out of the
+    history (and launch-run folders already hidden): see app/jobs.py."""
+    async def work(job: jobsmod.Job) -> dict:
+        total = len(detached) + len(run_dirs)
+        job.progress(0, total, f"Deleting {len(detached)} build(s)…" if detached else "Deleting deployment logs…")
+        for i, files in enumerate(detached, 1):
+            await asyncio.to_thread(_remove_build_files, files)
+            job.progress(i)
+        for j, d in enumerate(run_dirs, 1):
+            await asyncio.to_thread(shutil.rmtree, d, True)
+            job.progress(len(detached) + j)
+        bits = [f"deleted {summary['removed']} build(s)"]
+        if run_dirs:
+            bits.append(f"{len(run_dirs)} deployment log run(s)")
+        msg = " and ".join(bits)
+        if summary.get("locked"):
+            msg += f"; kept {summary['locked']} locked"
+        job.progress(message=msg[0].upper() + msg[1:] + ".")
+        return summary
+    return JOBS.start(kind, title, work)
 
 
 @app.get("/api/builds")
@@ -6537,16 +6795,25 @@ async def label_build(build_id: str, request: Request, x_build_token: str = Head
 
 
 @app.delete("/api/builds/{build_id}")
-async def delete_build(build_id: str, x_build_token: str = Header(default="")):
+async def delete_build(build_id: str, x_build_token: str = Header(default=""),
+                       background: bool = Query(default=False)):
+    """background=1: answer at once with {"removed": true, "job": {...}} and
+    delete the files in a background job (GET /api/jobs)."""
     _check_token(x_build_token)
     b = find_build(build_id)
     if not b:
         raise HTTPException(status_code=404, detail="no such build")
     if b.locked:
         raise HTTPException(status_code=409, detail="build is locked; unlock it first")
-    if not _delete_one_build(b):
+    files = _detach_build(b)
+    if files is None:
         raise HTTPException(status_code=409, detail="build is running or queued; cancel it first")
     save_history()
+    if background:
+        job = _builds_delete_job(f"Delete build: {b.project_name}", "builds-delete", [files], [],
+                                 {"removed": 1, "requested": 1, "locked": 0, "runs_removed": 0})
+        return {"removed": True, "job": job.public()}
+    await asyncio.to_thread(_remove_build_files, files)
     return {"removed": True}
 
 
@@ -6558,9 +6825,13 @@ async def batch_delete_builds(request: Request, x_build_token: str = Header(defa
     build and every install run), {"older_than_days": N} or {"keep_newest": N}; optionally scoped
     with {"project_id": "..."}. Add {"clear_launch_runs": true} to also delete
     the deployment logs of finished launch runs (except those attached to a
-    build that's kept). In-flight and locked builds are always skipped."""
+    build that's kept). In-flight and locked builds are always skipped.
+    {"background": true}: the builds leave the history at once and the answer
+    carries {"job": {...}}; their files are deleted by that background job
+    (GET /api/jobs), so closing the page doesn't cut it short."""
     _check_token(x_build_token)
     body = await request.json()
+    background = bool(body.get("background"))
     ids = set(body.get("ids") or [])
     older_than = body.get("older_than_days")
     keep_newest = body.get("keep_newest")
@@ -6600,15 +6871,21 @@ async def batch_delete_builds(request: Request, x_build_token: str = Header(defa
 
     locked = [b for b in to_delete if b.locked]
     to_delete = [b for b in to_delete if not b.locked]
-    removed = 0
-    for b in to_delete:
-        if _delete_one_build(b):
-            removed += 1
+    detached = [f for f in (_detach_build(b) for b in to_delete) if f is not None]
     save_history()
-    runs_removed = 0
+    run_dirs = []
     if clear_runs:
         # Keep the device logs a surviving build links to ("Device logs").
         keep = {b.log_run for b in HISTORY if b.log_run}
-        runs_removed = LAUNCH_RUNS.clear(keep)
-    return {"removed": removed, "requested": len(to_delete), "locked": len(locked),
-            "runs_removed": runs_removed}
+        run_dirs = LAUNCH_RUNS.clear_begin(keep)
+    summary = {"removed": len(detached), "requested": len(to_delete), "locked": len(locked),
+               "runs_removed": len(run_dirs)}
+    if background:
+        title = "Trim to current" if keep_current else f"Delete {len(detached)} build(s)"
+        job = _builds_delete_job(title, "trim" if keep_current else "builds-delete", detached, run_dirs, summary)
+        return {**summary, "job": job.public()}
+    for f in detached:
+        await asyncio.to_thread(_remove_build_files, f)
+    for d in run_dirs:
+        await asyncio.to_thread(shutil.rmtree, d, True)
+    return summary
