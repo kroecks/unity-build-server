@@ -342,6 +342,7 @@ class PeerHub:
         out = {"node_id": node_id, "name": p.get("name") or node_id, "url": p.get("url", ""),
                "os": p.get("os", ""), "online": False, "error": "", "projects": [], "groups": [],
                "current": None, "queued": [], "waits": [], "now": None, "devices": [], "devices_error": "",
+               "launch_profiles": [],
                "fetched_at": time.time()}
 
         async def devices():
@@ -351,14 +352,22 @@ class PeerHub:
                 return await self.call(node_id, "GET", "/api/devices", timeout=DEVICES_TIMEOUT_S)
             except PeerError as e:
                 return e
+        async def profiles():
+            # Its launch profiles, so a plan here can copy one. Optional: a
+            # failure here leaves the list empty rather than the machine offline.
+            try:
+                return await self.call(node_id, "GET", "/api/launch-profiles")
+            except PeerError as e:
+                return e
         try:
-            info, projs, status, live, groups, devs = await asyncio.gather(
+            info, projs, status, live, groups, devs, lps = await asyncio.gather(
                 self.call(node_id, "GET", "/api/node/info", auth=False),
                 self.call(node_id, "GET", "/api/projects"),
                 self.call(node_id, "GET", "/api/projects/status"),
                 self.call(node_id, "GET", "/status"),
                 self.call(node_id, "GET", "/api/groups"),
                 devices(),
+                profiles(),
             )
         except PeerError as e:
             out["error"] = str(e)
@@ -392,6 +401,11 @@ class PeerHub:
         # times are on its clock; "now" lets the page convert.
         out["waits"] = [w for w in (live.get("waits") or []) if isinstance(w, dict)]
         out["now"] = live.get("now")
+        if isinstance(lps, dict):
+            out["launch_profiles"] = [
+                {"name": str(x.get("name") or ""), "args": str(x.get("args") or ""),
+                 "keep_awake_minutes": x.get("keep_awake_minutes") or 0}
+                for x in lps.get("profiles") or [] if isinstance(x, dict) and x.get("name")]
         if isinstance(devs, PeerError):
             out["devices_error"] = str(devs)
         elif isinstance(devs, dict):
@@ -400,6 +414,25 @@ class PeerHub:
             if devs.get("errors"):
                 out["devices_error"] = "; ".join(str(x) for x in devs["errors"])[:500]
         return out
+
+    async def clock_offset(self, node_id: str, samples: int = 3) -> dict:
+        """How far the peer's wall clock is ahead of this one, in seconds
+        (their time - ours), for lining up its logs and videos with ours.
+        Of a few round trips the quickest is kept: its mid-point is the best
+        guess of when the peer read its clock. Raises PeerError."""
+        best = None
+        for _ in range(max(1, samples)):
+            t0 = time.time()
+            info = await self.call(node_id, "GET", "/api/node/info", auth=False, timeout=5)
+            t1 = time.time()
+            their = info.get("time") if isinstance(info, dict) else None
+            if not isinstance(their, (int, float)):
+                raise PeerError(f"{self.get(node_id).get('name') or node_id} doesn't report its clock "
+                                f"(update it)", 502)
+            rtt = t1 - t0
+            if best is None or rtt < best["rtt"]:
+                best = {"offset": round(their - (t0 + t1) / 2, 4), "rtt": round(rtt, 4), "measured_at": t1}
+        return best
 
     def forget_cache(self, node_id: str) -> None:
         self._cache.pop(node_id, None)

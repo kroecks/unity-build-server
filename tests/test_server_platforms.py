@@ -7,6 +7,7 @@ target, and that a Windows build is a download, never a device install.
 Runs the real FastAPI app against a throwaway config and project folders.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -406,6 +407,71 @@ class Wishlist(unittest.TestCase):
             waits.append({"key": "k1", "build_id": "b2", "deadline": 2000, "link": "#build=b2"})
             asyncio.run(n.tick(1006))
             self.assertEqual(len(sent), 2)
+
+@unittest.skipIf(server is None, "server deps missing")
+class CrossMachinePlayback(unittest.TestCase):
+    """_merge_peer_timelines: a peer's part of a run, moved onto this clock."""
+
+    def _merge(self, remote, peer_tl, measured=None):
+        calls = []
+
+        async def call(node, method, path, body=None, timeout=5.0, auth=True):
+            calls.append(path)
+            if node == "down":
+                raise server.peersmod.PeerError("down: unreachable", 504)
+            return json.loads(json.dumps(peer_tl))
+
+        async def clock_offset(node, samples=3):
+            return measured
+
+        tl = {"t0": 1000.0, "t1": 1100.0, "live": False, "record_screens": False,
+              "entries": [{"idx": 0, "device_name": "Quest", "node": "me", "src_idx": 0}]}
+        old = server.PEERS.call, server.PEERS.clock_offset
+        server.PEERS.call, server.PEERS.clock_offset = call, clock_offset
+        try:
+            asyncio.run(server._merge_peer_timelines(tl, remote))
+        finally:
+            server.PEERS.call, server.PEERS.clock_offset = old
+        return tl, calls
+
+    PEER_TL = {"t0": 1010.0, "t1": 1200.0, "live": True, "record_screens": True, "entries": [
+        {"idx": 0, "device_name": "PC client", "launched_at": 1012.0, "ended_at": None,
+         "recordings": [{"n": 0, "started_at": 1012.5, "ended_at": 1150.0}],
+         "markers": [{"t": 1020.0, "t_end": 1021.0, "kind": "error"}],
+         "clock": [[1012.0, 0], [1100.0, 5000]]}]}
+
+    def test_peer_entries_are_shifted_and_renumbered(self):
+        remote = [{"node": "pc", "name": "PC", "run_id": "r1", "clock": {"offset": 2.0, "rtt": 0.01}}]
+        tl, calls = self._merge(remote, self.PEER_TL)
+        self.assertEqual(calls, ["/api/launch-runs/r1/timeline"])
+        self.assertEqual(len(tl["entries"]), 2)
+        e = tl["entries"][1]
+        self.assertEqual((e["idx"], e["src_idx"], e["node"], e["node_name"], e["run_id"]), (1000, 0, "pc", "PC", "r1"))
+        self.assertEqual(e["launched_at"], 1010.0)            # PC clock 2 s ahead
+        self.assertIsNone(e["ended_at"])
+        self.assertEqual((e["recordings"][0]["started_at"], e["recordings"][0]["ended_at"]), (1010.5, 1148.0))
+        self.assertEqual((e["markers"][0]["t"], e["markers"][0]["t_end"]), (1018.0, 1019.0))
+        self.assertEqual(e["clock"], [[1010.0, 0], [1098.0, 5000]])
+        self.assertEqual((tl["t0"], tl["t1"]), (1000.0, 1198.0))
+        self.assertTrue(tl["live"] and tl["record_screens"])
+        self.assertEqual([m["name"] for m in tl["machines"]][1:], ["PC"])
+        self.assertNotIn("remote_problems", tl)
+
+    def test_older_run_measures_the_clock_now(self):
+        remote = [{"node": "pc", "name": "PC", "run_id": "r1"}]
+        tl, _ = self._merge(remote, self.PEER_TL, measured={"offset": -1.0, "rtt": 0.02})
+        e = tl["entries"][1]
+        self.assertEqual(e["launched_at"], 1013.0)
+        self.assertTrue(e["clock_late"])
+
+    def test_unreachable_machine_is_reported_not_fatal(self):
+        remote = [{"node": "down", "name": "PC", "run_id": "r1", "clock": {"offset": 0}},
+                  {"node": "pc", "name": "Other", "run_id": "", "clock": {"offset": 0}}]   # never started
+        tl, _ = self._merge(remote, self.PEER_TL)
+        self.assertEqual(len(tl["entries"]), 1)
+        self.assertEqual(len(tl["remote_problems"]), 1)
+        self.assertIn("PC", tl["remote_problems"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

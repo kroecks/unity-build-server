@@ -51,9 +51,11 @@ saved by the service in `config/projects.json` — still no script editing.
   artifact to the devices you tick, without rebuilding.
 
 A running build shows a progress bar (elapsed vs. that target's average) on its
-target's row, and while the build list and log are scrolled out of view a
-**current build** bar floats at the bottom of the Builds tab; tap it for the
-live log.
+target's row, and a **current build** bar stays at the bottom of the page on
+every tab for as long as it runs; tap it for the live log (it switches to
+Builds). A paired machine's running build (and its queue) shows under that
+machine's header in the Builds tab, with its progress bar, even with its
+targets collapsed.
 
 ### Deploy logs (on by default)
 
@@ -723,6 +725,14 @@ whole set of them at once, and keeps their logs.
   launch-profile dropdown. "Latest" is resolved live, so the badge shows the
   build that will actually be installed. A device that's offline, has no
   build, or is busy in another run is flagged and skipped.
+- **Another machine's launch profiles**: with a machine paired, the launch
+  dropdowns in a plan also list its profiles, under **From <machine>**.
+  Picking one copies it into this machine's profiles (as `<name> (<machine>)`
+  if a different profile here already has that name; an identical one is
+  reused) and selects the copy, so the plan still works when that machine is
+  off. The copy remembers where it came from: in **Launch profiles** it shows
+  *changed there* with an **Update from <machine>** button when the original
+  has changed (then **Save profiles**), and **Forget source** stops tracking it.
 - **Run settings**: auto-stop timeout (required, 1 min – 12 h), install first
   or launch only, capture logs, and stop the apps at the end.
 - **Plans**: **Save** keeps the manifest as a named plan. Saved plans are
@@ -846,6 +856,16 @@ active the server notes every 0.5 s how far each device log has grown
 Runs from before this change fall back to logcat's own timestamps on Android,
 and to approximate times on iOS (spread between launch and the log's last
 write). The log tab's tooltip says which.
+
+**Runs across machines.** A run that includes a paired machine's devices
+plays back as one: those devices get their own tiles and lanes (labelled with
+the machine), their videos, logs and live screens stream through this server,
+and their times are shifted onto this machine's clock. When the run starts,
+the server measures how far each other machine's clock is off (a few
+`/api/node/info` round trips, the quickest kept); the header shows it, e.g.
+"lined up: pc clock +0.12 s (±0.01)". Runs from before this measure it when
+opened. Playback works from either machine's page; a machine that can't be
+reached is named in the header and its devices are left out.
 
 ## Builds survive server restarts
 

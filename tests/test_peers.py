@@ -503,6 +503,78 @@ class TwoServers(unittest.TestCase):
             "parent": {"node_id": self.pid["mac"], "run_id": "r"}})
         self.assertEqual(st, 400)
 
+    def test_84_copy_a_peers_launch_profile(self):
+        self.pair()
+        pc = self.pid["pc"]
+        st, _ = _req("PUT", self.url["pc"] + "/api/launch-profiles", self.tok["pc"], {"profiles": [
+            {"name": "host", "args": "-host -port 7777", "keep_awake_minutes": 5},
+            {"name": "client", "args": "-client"}]})
+        self.assertEqual(st, 200)
+        # The Mac has its own "host" (different args) and the same "client".
+        st, _ = self.mac("PUT", "/api/launch-profiles", {"profiles": [
+            {"name": "host", "args": "-mine"}, {"name": "client", "args": "-client"}]})
+        self.assertEqual(st, 200)
+        # The overview lists the PC's profiles (after its cache expires).
+        for _ in range(60):
+            st, ov = _req("GET", f"{self.url['mac']}/api/peers/{pc}/overview")
+            if any(x["name"] == "host" for x in ov.get("launch_profiles", [])):
+                break
+            time.sleep(0.5)
+        self.assertIn({"name": "host", "args": "-host -port 7777", "keep_awake_minutes": 5}, ov["launch_profiles"])
+        # Same name, different args: copied under a new name, remembering where from.
+        st, r = self.mac("POST", "/api/launch-profiles/import", {"node_id": pc, "name": "host"})
+        self.assertEqual(st, 200, r)
+        self.assertTrue(r["created"])
+        lp = r["profile"]
+        self.assertEqual((lp["name"], lp["args"], lp["keep_awake_minutes"]), ("host (pc)", "-host -port 7777", 5))
+        self.assertEqual((lp["source"]["node_id"], lp["source"]["node"], lp["source"]["name"]), (pc, "pc", "host"))
+        # Again: the same copy, even after it changed on the PC (updating is the page's call).
+        _req("PUT", self.url["pc"] + "/api/launch-profiles", self.tok["pc"], {"profiles": [
+            {"name": "host", "args": "-host -port 8888"}, {"name": "client", "args": "-client"}]})
+        st, r = self.mac("POST", "/api/launch-profiles/import", {"node_id": pc, "name": "host"})
+        self.assertFalse(r["created"])
+        self.assertEqual((r["profile"]["name"], r["profile"]["args"]), ("host (pc)", "-host -port 7777"))
+        # Same name and args: the existing profile, now with its source.
+        st, r = self.mac("POST", "/api/launch-profiles/import", {"node_id": pc, "name": "client"})
+        self.assertFalse(r["created"])
+        self.assertEqual(r["profile"]["name"], "client")
+        self.assertEqual(r["profile"]["source"]["node_id"], pc)
+        # Saving the whole list from the page keeps the sources.
+        st, mine = self.mac("GET", "/api/launch-profiles")
+        st, r = self.mac("PUT", "/api/launch-profiles", {"profiles": mine["profiles"]})
+        self.assertEqual(st, 200, r)
+        self.assertEqual({x["name"]: (x.get("source") or {}).get("name") for x in r["profiles"]},
+                         {"host": None, "client": "client", "host (pc)": "host"})
+        # Unknown profile / unpaired machine.
+        st, r = self.mac("POST", "/api/launch-profiles/import", {"node_id": pc, "name": "nope"})
+        self.assertEqual(st, 404, r)
+        st, r = self.mac("POST", "/api/launch-profiles/import", {"node_id": "nobody", "name": "host"})
+        self.assertEqual(st, 404, r)
+        self.mac("PUT", "/api/launch-profiles", {"profiles": []})
+        _req("PUT", self.url["pc"] + "/api/launch-profiles", self.tok["pc"], {"profiles": []})
+
+    def test_85_cross_machine_playback_timeline(self):
+        self.pair()
+        pc, quest = self.pid["pc"], self._quest()
+        st, run = self.mac("POST", "/api/launch-runs", {"plan": {"name": "Playback", "install": False, "entries": [
+            {"node": pc, "device": quest, "project_id": self.project, "args": "-client"}]}})
+        self.assertEqual(st, 200, run)
+        rem = run["remote"][0]
+        # The clocks' offset was measured when it started (same host here: ~0).
+        self.assertLess(abs(rem["clock"]["offset"]), 1.0)
+        self.assertGreaterEqual(rem["clock"]["rtt"], 0)
+        st, tl = self.mac("GET", f"/api/launch-runs/{run['id']}/timeline")
+        self.assertEqual(st, 200, tl)
+        self.assertEqual(len(tl["entries"]), 1)
+        e = tl["entries"][0]
+        self.assertEqual((e["node"], e["run_id"], e["src_idx"], e["node_name"]), (pc, rem["run_id"], 0, "pc"))
+        self.assertEqual([m["node"] for m in tl["machines"]], [self.pid["mac"], pc])
+        # The PC's device screen through the Mac (an error from the fake device passes through, not a 500).
+        st, _ = self.mac("GET", f"/api/peers/{pc}/devices/{quest}/screenshot")
+        self.assertNotEqual(st, 500)
+        self.mac("POST", f"/api/launch-runs/{run['id']}/stop")
+        self._wait("mac", f"/api/launch-runs/{run['id']}", lambda r: r["state"] == "done")
+
     def test_99_forget_is_both_ways(self):
         self.pair()
         st, r = self.mac("DELETE", f"/api/peers/{self.pid['pc']}")

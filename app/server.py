@@ -40,6 +40,7 @@ Endpoints
   GET  /api/launch-runs/{id}/recordings/{n}/{seg}   one screen recording (mp4)
   GET  /api/launch-runs/{id}/timeline  recordings + log markers per device (playback)
   GET  /api/peers/{node}/launch-runs[/{id}[/timeline|/zip|/logs/{n}[/raw]|/recordings/{n}/{seg}]]
+  GET  /api/peers/{node}/devices/{id}/screenshot
                               a paired machine's runs, read through this server
                               (logs stream, videos keep their byte ranges)
   GET  /api/peers/{node}/launch-plans   its saved plans
@@ -81,7 +82,7 @@ from fastapi import FastAPI, Request, HTTPException, Header, Query
 from fastapi.responses import (HTMLResponse, JSONResponse, StreamingResponse,
                                PlainTextResponse, FileResponse)
 
-from .registry import (Registry, Project, RegistryWriteError, LaunchProfiles, clean_profile,
+from .registry import (Registry, Project, RegistryWriteError, LaunchProfiles, clean_profile, clean_profile_source,
                        GroupStore, INHERITABLE, INHERITABLE_KEYS, norm_repo_url, repo_display_name,
                        migrate_per_target, split_defines, CHANNELS)
 from . import onboarding
@@ -1704,7 +1705,8 @@ def _clean_profiles(lps) -> list:
             raise HTTPException(status_code=400, detail=f"duplicate launch profile name: {name}")
         seen.add(name)
         clean.append(clean_profile({"name": name, "args": _clean_launch_args(x.get("args")),
-                                    "keep_awake_minutes": _clean_awake(x.get("keep_awake_minutes"))}))
+                                    "keep_awake_minutes": _clean_awake(x.get("keep_awake_minutes")),
+                                    "source": x.get("source")}))
     return clean
 
 
@@ -2174,6 +2176,12 @@ async def _start_on_peer(plan: dict, node: str, entries: list, run_id: str) -> d
     else:
         body = {"plan": _peer_sub_plan(plan, entries),
                 "parent": {"node_id": PEERS.node_id, "name": PEERS.name, "run_id": run_id}}
+        # The clocks' offset, measured now: Playback lines the peer's logs and
+        # videos up with this machine's by it.
+        try:
+            rec["clock"] = await PEERS.clock_offset(node)
+        except peersmod.PeerError:
+            pass
         try:
             # The peer scans its devices and may take them over from an
             # earlier run (waits for it to stop) before it answers.
@@ -2513,9 +2521,85 @@ async def api_launch_run_timeline(run_id: str):
     recording segments and its log's markers + offset<->time clock."""
     _run_or_404(run_id)
     try:
-        return await asyncio.to_thread(LAUNCH_RUNS.timeline, run_id)
+        tl = await asyncio.to_thread(LAUNCH_RUNS.timeline, run_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="no such launch run")
+    for e in tl["entries"]:
+        e.update(node=PEERS.node_id, node_name=PEERS.name, run_id=run_id, src_idx=e["idx"])
+    remote = (LAUNCH_RUNS.get(run_id) or {}).get("remote") or []
+    if remote:
+        await _merge_peer_timelines(tl, remote)
+    return tl
+
+
+def _shift_timeline_entry(e: dict, d: float) -> None:
+    """Move a peer's timeline entry onto this machine's clock (d = -offset)."""
+    def sh(v):
+        return round(v + d, 3) if isinstance(v, (int, float)) else v
+    for k in ("launched_at", "ended_at"):
+        e[k] = sh(e.get(k))
+    for g in e.get("recordings") or []:
+        g["started_at"], g["ended_at"] = sh(g.get("started_at")), sh(g.get("ended_at"))
+    for m in e.get("markers") or []:
+        m["t"], m["t_end"] = sh(m.get("t")), sh(m.get("t_end"))
+    e["clock"] = [[sh(p[0]), p[1]] for p in e.get("clock") or [] if isinstance(p, (list, tuple)) and len(p) == 2]
+
+
+async def _merge_peer_timelines(tl: dict, remote: list) -> None:
+    """Cross-machine Playback: the other machines' parts of a run, on this
+    machine's clock. Each peer's times are shifted by the clock offset measured
+    when the run started (measured now for runs from before that). Entries get
+    a fresh idx (unique on this timeline); node / run_id / src_idx say where
+    their logs and videos are. A machine that can't be reached is listed in
+    tl["remote_problems"] and left out."""
+    problems, used = [], {e["idx"] for e in tl["entries"]}
+
+    async def one(r):
+        node, rid = r.get("node") or "", r.get("run_id") or ""
+        if not node or not rid:
+            return None
+        clock = r.get("clock") or {}
+        try:
+            ptl = await PEERS.call(node, "GET", _peer_run_path(rid, "/timeline"), timeout=30)
+            if not isinstance(clock.get("offset"), (int, float)):
+                clock = {**await PEERS.clock_offset(node), "late": True}
+        except peersmod.PeerError as e:
+            problems.append(f"{r.get('name') or _peer_name(node)}: {e}")
+            return None
+        return r, ptl, clock
+
+    for got in await asyncio.gather(*[one(r) for r in remote]):
+        if not got:
+            continue
+        r, ptl, clock = got
+        node = r["node"]
+        d = -float(clock.get("offset") or 0)
+        for e in ptl.get("entries") or []:
+            if not isinstance(e, dict):
+                continue
+            _shift_timeline_entry(e, d)
+            src = e.get("idx", 0)
+            idx = src
+            while idx in used:
+                idx += 1000
+            used.add(idx)
+            e.update(idx=idx, src_idx=src, node=node, node_name=r.get("name") or _peer_name(node),
+                     run_id=r["run_id"], clock_offset=clock.get("offset"),
+                     clock_late=bool(clock.get("late")))
+            tl["entries"].append(e)
+        for k in ("t0", "t1"):
+            v = ptl.get(k)
+            if isinstance(v, (int, float)):
+                tl[k] = min(tl[k], v + d) if k == "t0" else max(tl[k], v + d)
+        tl["live"] = bool(tl["live"] or ptl.get("live"))
+        tl["record_screens"] = bool(tl.get("record_screens") or ptl.get("record_screens"))
+    tl.setdefault("machines", [])
+    tl["machines"] = [{"node": PEERS.node_id, "name": PEERS.name, "offset": 0}] + [
+        {"node": r.get("node"), "name": r.get("name") or _peer_name(r.get("node") or ""),
+         "offset": (r.get("clock") or {}).get("offset"), "rtt": (r.get("clock") or {}).get("rtt")}
+        for r in remote if r.get("run_id")]
+    if problems:
+        tl["remote_problems"] = problems
 
 
 @app.get("/api/launch-runs/{run_id}/zip")
@@ -3013,6 +3097,13 @@ async def api_peer_launch_run_log_stream(node_id: str, run_id: str, idx: int, re
 async def api_peer_launch_run_recording(node_id: str, run_id: str, idx: int, seg: int, request: Request):
     """A screen recording on the peer, with HTTP ranges so the player can seek."""
     return await _peer_stream(node_id, _peer_run_path(run_id, f"/recordings/{idx}/{seg}"), request, timeout=30)
+
+
+@app.get("/api/peers/{node_id}/devices/{dev_id}/screenshot")
+async def api_peer_device_screenshot(node_id: str, dev_id: str, request: Request):
+    """A paired machine's device screen (Playback's live view of its devices)."""
+    return await _peer_stream(node_id, f"/api/devices/{urllib.parse.quote(dev_id, safe='')}/screenshot",
+                              request, timeout=30)
 
 
 @app.get("/api/peers/{node_id}/launch-runs/{run_id}/zip")
@@ -3518,6 +3609,66 @@ async def api_set_launch_profiles(request: Request, x_build_token: str = Header(
         if st.get("default_launch_profile") and st["default_launch_profile"] not in names:
             GROUPS.update(g["id"], settings={**st, "default_launch_profile": ""})
     return {"profiles": profiles}
+
+
+def _import_peer_profile(shared: list, peer_lp: dict, node_id: str, node_name: str) -> tuple:
+    """Where a paired machine's profile lands in this machine's list.
+    Returns (local profile, created). Already copied from there = that copy
+    (left as it is: updating is the page's call). Same name and settings here =
+    that profile, now remembering where it also lives. Same name, different
+    settings = a new "<name> (<machine>)"."""
+    name = peer_lp["name"]
+    for x in shared:
+        src = x.get("source") or {}
+        if src.get("node_id") == node_id and src.get("name") == name:
+            return x, False
+    src = clean_profile_source({**peer_lp, "node_id": node_id, "node": node_name, "copied_at": time.time()})
+    same = lambda x: x["args"] == peer_lp["args"] and x["keep_awake_minutes"] == peer_lp["keep_awake_minutes"]
+    have = next((x for x in shared if x["name"] == name), None)
+    if have and same(have):
+        if not have.get("source"):
+            have["source"] = src
+        return have, False
+    taken = {x["name"] for x in shared}
+    new_name, n = name, 1
+    while new_name in taken:
+        n += 1
+        new_name = f"{name} ({node_name or 'other machine'})" + (f" {n - 1}" if n > 2 else "")
+        new_name = new_name[:80]
+    lp = clean_profile({**peer_lp, "name": new_name, "source": src})
+    shared.append(lp)
+    return lp, True
+
+
+@app.post("/api/launch-profiles/import")
+async def api_import_launch_profile(request: Request, x_build_token: str = Header(default="")):
+    """Copy a paired machine's launch profile into this machine's library:
+    {"node_id", "name"}. The profile is read from that machine now, so a
+    plan here keeps working (its own copy) when that machine is off later.
+    Returns {"profile": the local profile, "created", "profiles": the library}."""
+    _check_token(x_build_token)
+    body = await _json_body(request)
+    node_id, name = str(body.get("node_id") or ""), str(body.get("name") or "")
+    if not node_id or not name:
+        raise HTTPException(status_code=400, detail="node_id and name are required")
+    try:
+        peer = PEERS.get(node_id)
+        r = await PEERS.call(node_id, "GET", "/api/launch-profiles")
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+    theirs = next((x for x in (r or {}).get("profiles") or [] if isinstance(x, dict) and x.get("name") == name), None)
+    if not theirs:
+        raise HTTPException(status_code=404, detail=f"{peer.get('name') or 'that machine'} has no launch profile named {name!r}")
+    theirs = clean_profile({"name": name, "args": _clean_launch_args(theirs.get("args")),
+                            "keep_awake_minutes": _clean_awake(theirs.get("keep_awake_minutes"))})
+    with LAUNCH_PROFILES._lock:
+        shared = LAUNCH_PROFILES.all()
+        lp, created = _import_peer_profile(shared, theirs, node_id, str(peer.get("name") or ""))
+        try:
+            LAUNCH_PROFILES._write(shared)
+        except RegistryWriteError as e:
+            raise HTTPException(status_code=500, detail=str(e))
+    return {"profile": lp, "created": created, "profiles": shared}
 
 
 @app.get("/api/projects/{project_id}/branches")

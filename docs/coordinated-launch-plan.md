@@ -8,7 +8,8 @@ run card and in one Playback.
 **Status:** phases 1 and 2 built: a plan can include a paired machine's
 devices, one tap starts every machine's part, Stop and +15 min reach them all,
 and the Launch tab lists both machines' plans and runs, with one card per
-session grouped by machine. Phases 3 and 4 are planned. The single-machine pieces it builds on exist:
+session grouped by machine. Phase 4 is built too: one Playback covers every
+machine's devices. Phase 3 is planned. The single-machine pieces it builds on exist:
 launch plans and runs (`app/launchruns.py`), Windows clients on the PC
 (`app/winlocal.py`), pairing and forwarding between machines (`app/peers.py`).
 
@@ -104,7 +105,7 @@ breaks others. Two settings would cover this:
 | 1 | Peer devices in the overview; proxy endpoints for a peer's runs, logs and videos (**done**) | S | — |
 | 2 | `node` on plan entries, machine selector in the picker, split start, stop / extend forwarding, merged run card (**done**) | M–L | 1 |
 | 3 | *Start together* (ready → go barrier) and a per-entry start delay | M | 2 |
-| 4 | Cross-machine Playback (clock offset, proxied video) | M | 2 |
+| 4 | Cross-machine Playback (clock offset, proxied video) (**done**) | M | 2 |
 
 Phases 1 and 2 already give "one tap starts Android on the Mac and two
 clients on the PC". Phases 3 and 4 make the session start in step and play
@@ -128,10 +129,29 @@ back as one.
 - An entry on another machine carries launch arguments, not a launch profile
   name: profiles belong to the machine that saved them, so the picker turns a
   chosen profile into its arguments.
+- The picker also lists the paired machines' launch profiles (from the
+  overview). Choosing one copies it here first (`POST
+  /api/launch-profiles/import`, with a `source` record of where it came from),
+  so a plan never depends on the other machine's profile list at launch time.
 - Entries on another machine launch that target's latest successful build there
   (the picker doesn't list the other machine's individual builds).
 - The coordinator's run waits, up to 60 s after stopping, for the other parts
   to finish stopping, so its card shows how they ended.
 - A run started by another machine can't itself include a third machine's
   devices.
-- Playback still covers one machine per run until phase 4.
+
+## As built (phase 4)
+
+- `_start_on_peer` measures the clock offset (`PeerHub.clock_offset`: three
+  `/api/node/info` round trips, the quickest kept) and saves it on the run's
+  `remote[]` record as `clock: {offset, rtt, measured_at}`. Runs without one
+  are measured when Playback opens (`clock_late`).
+- `GET /api/launch-runs/{id}/timeline` merges each peer part's timeline:
+  times shifted by −offset, entries renumbered (`idx` unique on the timeline)
+  with `node`, `node_name`, `run_id`, `src_idx` saying where the logs and
+  videos are. `machines[]` lists the offsets; `remote_problems[]` any machine
+  that couldn't be read.
+- The page reads a peer entry's videos, log ranges and live screen through
+  `/api/peers/{node}/…` (new: `/api/peers/{node}/devices/{id}/screenshot`).
+  A run listed from another machine opens that machine's merged timeline
+  (`#play=<run>@<node>`).

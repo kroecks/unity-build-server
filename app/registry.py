@@ -458,14 +458,43 @@ def clean_profile(x: dict) -> dict:
       args                command-line args (Android: `am start -e unity "<args>"`)
       keep_awake_minutes  0 = off; else keep the device awake that long after
                           launch (Quest: proximity override; varies by device)
+      source              optional: the paired machine's profile this one was
+                          copied from (clean_profile_source)
     New launch settings belong here, so every target kind (devices today,
     simulators / local processes later) gets them the same way."""
     try:
         mins = max(0, int(x.get("keep_awake_minutes") or 0))
     except (TypeError, ValueError):
         mins = 0
-    return {"name": str(x.get("name", "")), "args": str(x.get("args", "")),
-            "keep_awake_minutes": mins}
+    out = {"name": str(x.get("name", "")), "args": str(x.get("args", "")),
+           "keep_awake_minutes": mins}
+    src = clean_profile_source(x.get("source"))
+    if src:
+        out["source"] = src
+    return out
+
+
+def clean_profile_source(src) -> Optional[dict]:
+    """Where a profile was copied from (another build machine's profile), so
+    the page can tell when the original has changed there:
+      node_id / node   that machine's id and name
+      name             the profile's name there
+      args / keep_awake_minutes   its settings when copied (or last updated)
+      copied_at        epoch seconds
+    None if absent or unusable."""
+    if not isinstance(src, dict) or not src.get("node_id") or not src.get("name"):
+        return None
+    try:
+        mins = max(0, int(src.get("keep_awake_minutes") or 0))
+    except (TypeError, ValueError):
+        mins = 0
+    try:
+        at = float(src.get("copied_at") or 0)
+    except (TypeError, ValueError):
+        at = 0.0
+    return {"node_id": str(src["node_id"])[:120], "node": str(src.get("node") or "")[:120],
+            "name": str(src["name"])[:80], "args": str(src.get("args") or ""),
+            "keep_awake_minutes": mins, "copied_at": at}
 
 
 class LaunchProfiles:

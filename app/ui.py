@@ -191,6 +191,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
                   background:#14171d; }
   .peer-section { border-style:dashed; }
   .peer-section .sec-head a { font-size:13px; white-space:nowrap; }
+  .peer-section > .peer-busy, .peer-section > .tprog { margin:2px 0 8px; }
   .peer-card { padding:10px 12px; }
   .peer-card .proj-name { font-weight:600; }
   .peer-card .pc-lines { font-size:13px; margin-top:6px; }
@@ -461,8 +462,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   @keyframes ulpulse { 50% { box-shadow:0 0 0 4px rgba(239,68,68,.35), 0 6px 24px rgba(0,0,0,.55); } }
   body.has-unlock { padding-bottom:120px; }
   /* Floating "current build": the running build, pinned to the bottom of the
-     Builds tab whenever its own rows (Recent builds / the log card) are
-     scrolled out of view. Tap = jump to its live log. */
+     page on every tab for as long as it runs. Tap = jump to its live log. */
   .cur-float { pointer-events:auto; display:none; width:100%; max-width:696px; cursor:pointer;
                background:#111827; border:1px solid #1d4ed8; color:#dbeafe; border-radius:12px;
                padding:8px 12px; box-shadow:0 6px 24px rgba(0,0,0,.55); }
@@ -1549,6 +1549,30 @@ function renderLaunchProfiles() {
                 style="margin-top:4px; font-family:ui-monospace,monospace; font-size:13px">${esc(lp.args)}</textarea>`;
     row.querySelectorAll("[data-k]").forEach(i => { i.oninput = () => { lp[i.dataset.k] = i.value; }; });
     row.appendChild(awakeControl(() => lp.keep_awake_minutes || 0, v => { lp.keep_awake_minutes = v; }));
+    if (lp.source) {
+      const src = lp.source, up = lpUpstream(lp);
+      const from = src.node || "another machine";
+      const note = document.createElement("div"); note.className = "meta"; note.style.marginTop = "4px";
+      note.innerHTML = `Copied from ${esc(from)}${src.name !== lp.name ? ` (“${esc(src.name)}”)` : ""}`
+        + (src.copied_at ? ` · ${esc(new Date(src.copied_at * 1000).toLocaleDateString())}` : "")
+        + (up ? ` · <b>changed there</b>: <code>${esc(up.args || "no arguments")}</code>${up.keep_awake_minutes ? ` · keep awake ${up.keep_awake_minutes} min` : ""}` : "");
+      if (up) {
+        const b = document.createElement("button"); b.className = "sec"; b.style.marginLeft = "6px";
+        b.textContent = `Update from ${from}`;
+        b.title = "Take that machine's current settings (then Save profiles)";
+        b.onclick = () => {
+          lp.args = up.args || ""; lp.keep_awake_minutes = up.keep_awake_minutes || 0;
+          lp.source = { ...src, args: lp.args, keep_awake_minutes: lp.keep_awake_minutes, copied_at: Date.now() / 1000 };
+          renderLaunchProfiles();
+        };
+        note.appendChild(b);
+      }
+      const unlink = document.createElement("button"); unlink.className = "sec"; unlink.style.marginLeft = "6px";
+      unlink.textContent = "Forget source"; unlink.title = "Keep this profile but stop tracking the other machine's copy";
+      unlink.onclick = () => { delete lp.source; renderLaunchProfiles(); };
+      note.appendChild(unlink);
+      row.appendChild(note);
+    }
     row.querySelector('[data-m="rm"]').onclick = () => { list.splice(idx, 1); renderLaunchProfiles(); };
     wrap.appendChild(row);
   });
@@ -1560,7 +1584,8 @@ function setLpOpen(open) {
 $("lpToggle").onclick = () => setLpOpen($("lpSection").style.display === "none");
 $("lpAdd").onclick = () => { setLpOpen(true); lpDraft = lpDraft || []; lpDraft.push({ name: "", args: "", keep_awake_minutes: 0 }); renderLaunchProfiles(); };
 $("lpSave").onclick = async () => {
-  const list = (lpDraft || []).map(x => ({ name: x.name.trim(), args: x.args, keep_awake_minutes: x.keep_awake_minutes || 0 }))
+  const list = (lpDraft || []).map(x => ({ name: x.name.trim(), args: x.args, keep_awake_minutes: x.keep_awake_minutes || 0,
+                                           ...(x.source ? { source: x.source } : {}) }))
     .filter(x => x.name || x.args.trim() || x.keep_awake_minutes);
   try { lpDraft = null; await saveLaunchProfiles(list); await loadProjects(); }   // defaults may have been cleared
   catch(e) { lpDraft = list; renderLaunchProfiles(); alert("Save failed: " + e.message); }
@@ -1570,6 +1595,59 @@ $("lpSave").onclick = async () => {
 function lpOptions(selected, extra) {
   return extra.concat(LAUNCH_PROFILES.map(x => [x.name, x.name]))
     .map(([v, t]) => `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(t)}</option>`).join("");
+}
+
+// ---- paired machines' launch profiles ------------------------------------- //
+// Shown under "From <machine>" in the launch selects of a launch plan. Picking
+// one copies it into this machine's library (POST /api/launch-profiles/import)
+// and selects the copy, so the plan keeps working when that machine is off.
+const LP_PEER = "__ubs_peer__";
+const lpPeerValue = (node, name) => LP_PEER + encodeURIComponent(node) + "/" + encodeURIComponent(name);
+function lpPeerParse(v) {
+  if (!v || !v.startsWith(LP_PEER)) return null;
+  const [node, name] = v.slice(LP_PEER.length).split("/").map(decodeURIComponent);
+  return { node, name };
+}
+// PEER is declared further down (paired machines); null until then.
+const lpPeers = () => { try { return PEER; } catch(e) { return null; } };
+const lpSame = (a, b) => (a.args || "") === (b.args || "") && (a.keep_awake_minutes || 0) === (b.keep_awake_minutes || 0);
+// This machine's copy of a peer profile, if it has one.
+const lpLocalCopy = (node, lp) => LAUNCH_PROFILES.find(x => x.source && x.source.node_id === node && x.source.name === lp.name)
+  || LAUNCH_PROFILES.find(x => x.name === lp.name && lpSame(x, lp));
+// <optgroup>s of the paired machines' profiles this machine has no copy of.
+// prefer = a node id listed first (the machine the devices are on).
+function lpPeerOptgroups(prefer) {
+  const P = lpPeers();
+  if (!P || !P.list) return "";
+  const peers = [...(P.list.paired || [])].sort((a, b) => (b.node_id === prefer) - (a.node_id === prefer));
+  return peers.map(p => {
+    const ov = P.ov[p.node_id];
+    const lps = ((ov && ov.launch_profiles) || []).filter(lp => !lpLocalCopy(p.node_id, lp));
+    if (!lps.length) return "";
+    return `<optgroup label="From ${esc((ov && ov.name) || p.name)} (copies it here)">` + lps.map(lp =>
+      `<option value="${esc(lpPeerValue(p.node_id, lp.name))}" title="${esc(lp.args || "no arguments")}">${esc(lp.name)}${lp.args ? " — " + esc(lp.args.length > 40 ? lp.args.slice(0, 40) + "…" : lp.args) : ""}</option>`).join("")
+      + "</optgroup>";
+  }).join("");
+}
+// Copy a peer's profile here; returns this machine's profile (or null + alert).
+async function lpImportPeer(ref) {
+  try {
+    const r = await api("POST", "/api/launch-profiles/import", { node_id: ref.node, name: ref.name });
+    LAUNCH_PROFILES = r.profiles || LAUNCH_PROFILES;
+    lpDraft = null; renderLaunchProfiles();
+    return r.profile;
+  } catch(e) { alert(`Couldn't copy the launch profile: ${e.message}`); return null; }
+}
+// A copied profile whose original has changed on its machine: that machine's
+// current version (else null). Unknown while the machine is offline.
+function lpUpstream(lp) {
+  const src = lp && lp.source;
+  const P = lpPeers();
+  if (!src || !P) return null;
+  const ov = P.ov[src.node_id];
+  if (!ov || !ov.online) return null;
+  const now = (ov.launch_profiles || []).find(x => x.name === src.name);
+  return now && !lpSame(now, src) ? now : null;
 }
 
 // One target's launch control in the picker: profile / no args / custom text.
@@ -1606,7 +1684,7 @@ function launchRow(entry, opts = {}) {
     el.innerHTML = `<div class="row" style="align-items:center">
       <select data-l="choice" style="flex:1">${lpOptions(entry.choice,
         [["", "▶ launch with no arguments"]])}
-        <option value="${LP_CUSTOM}" ${custom ? "selected" : ""}>Custom…</option></select>
+        <option value="${LP_CUSTOM}" ${custom ? "selected" : ""}>Custom…</option>${opts.peers ? lpPeerOptgroups(opts.peerNode) : ""}</select>
       ${custom ? `<input type="text" data-l="args" value="${esc(entry.args)}" placeholder="-DFlag1 -DFlag2"
                    style="flex:2; font-family:ui-monospace,monospace; font-size:13px">` : ""}
       </div><div class="row" data-l="awakeRow" style="align-items:center; justify-content:space-between"></div>`;
@@ -1630,7 +1708,15 @@ function launchRow(entry, opts = {}) {
       ar.appendChild(sb);
     }
     const sel = el.querySelector('[data-l="choice"]');
-    sel.onchange = () => {
+    sel.onchange = async () => {
+      const ref = lpPeerParse(sel.value);
+      if (ref) {
+        sel.disabled = true;
+        const lp = await lpImportPeer(ref);
+        if (lp) { entry.choice = lp.name; entry.awake = lp.keep_awake_minutes || 0; }
+        draw(); if (opts.onChange) opts.onChange();
+        return;
+      }
       const prev = lpByName(entry.choice);
       if (sel.value === LP_CUSTOM) { if (prev) entry.args = prev.args; }   // start custom from the profile
       else { const lp = lpByName(sel.value); entry.awake = lp ? lp.keep_awake_minutes || 0 : 0; }
@@ -4513,19 +4599,12 @@ function renderTargetProgress() {
     if (a) a.onclick = ev => { ev.preventDefault(); reattach(LIVE.current); };
   });
 }
-// Builds tab only, and only while neither the active-builds list nor the log
-// card showing this build is on screen.
-function inView(el) {
-  if (!el || el.offsetParent === null) return false;
-  const r = el.getBoundingClientRect();
-  return r.bottom > 40 && r.top < window.innerHeight - 40;
-}
+// Shown on every tab while a build runs here (hidden only under a dialog).
 function renderCurFloat() {
   const el = $("curFloat"), cur = LIVE.current;
   const live = cur && (cur.state === "running" || cur.state === "queued");
   const modalOpen = [...document.querySelectorAll(".modal")].some(m => m.style.display && m.style.display !== "none");
-  const show = live && !modalOpen && $("paneBuilds").style.display !== "none"
-    && !inView($("history")) && !(currentBuildId === cur.id && inView($("buildCard")));
+  const show = live && !modalOpen;
   el.classList.toggle("show", !!show);
   document.body.classList.toggle("has-curfloat", !!show);
   if (!show) { el.dataset.sig = ""; return; }
@@ -4538,13 +4617,14 @@ function renderCurFloat() {
       cur.version_label ? ` <span class="hint">${esc(cur.version_label)}</span>` : ""}</span>
     <span class="cf-more">${q ? `+${q} queued · ` : ""}tap for the log ↓</span></div>${cur.state === "running" ? rowProgHtml(cur) : ""}`;
 }
-$("curFloat").onclick = () => { if (LIVE.current) reattach(LIVE.current); };
-$("curFloat").onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && LIVE.current) { e.preventDefault(); reattach(LIVE.current); } };
-let cfScroll = 0;
-window.addEventListener("scroll", () => {
-  if (cfScroll) return;
-  cfScroll = requestAnimationFrame(() => { cfScroll = 0; renderCurFloat(); });
-}, { passive: true });
+// From another tab, go to Builds first: the live log is there.
+function curFloatOpen() {
+  if (!LIVE.current) return;
+  if ($("paneBuilds").style.display === "none") $("mtBuilds").click();
+  reattach(LIVE.current);
+}
+$("curFloat").onclick = curFloatOpen;
+$("curFloat").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); curFloatOpen(); } };
 function reattach(b) {
   $("buildCard").style.display="block";
   $("buildTitle").textContent = "Building: " + b.project_name;
@@ -4998,8 +5078,8 @@ async function openBuildFromHash() {
   if (location.hash === "#launch") { switchMain("launch"); return; }
   if (location.hash === "#storage") { switchMain("storage"); return; }
   if (location.hash === "#settings") { switchMain("settings"); return; }
-  const pm = location.hash.match(/^#play=([0-9a-f]{12})/);
-  if (pm) { switchMain("launch"); if (!PB.tl || PB.tl.id !== pm[1]) pbOpen(pm[1]); return; }
+  const pm = location.hash.match(/^#play=([0-9a-f]{12})(?:@([\w-]+))?/);
+  if (pm) { switchMain("launch"); if (!PB.tl || PB.tl.id !== pm[1]) pbOpen(pm[1], undefined, false, pm[2] || ""); return; }
   const rm = location.hash.match(/^#run=([0-9a-f]{12})(?:&dev=(\d+))?/);
   if (rm) { lnOpenRunLink(rm[1], rm[2] == null ? null : +rm[2]); return; }
   const m = location.hash.match(/^#build=([\w-]+)/);
@@ -5170,7 +5250,7 @@ function lnRenderEntries() {
           ${awake ? `<span class="badge awake" title="keep awake after launch">☀ ${awake} min</span>` : ""}
         </div>
         <select data-l="lp" aria-label="Launch configuration">${lpOptions(e.profile, [["", "▶ no arguments"]])}
-          <option value="${LP_CUSTOM}" ${!e.profile && e.args ? "selected" : ""}>${!e.profile && e.args ? esc("Custom: " + e.args) : "Custom…"}</option></select>
+          <option value="${LP_CUSTOM}" ${!e.profile && e.args ? "selected" : ""}>${!e.profile && e.args ? esc("Custom: " + e.args) : "Custom…"}</option>${lpPeerOptgroups(e.node || "")}</select>
         ${r && r.state !== "pending" ? `<div class="ln-warn">⚠ ${esc(r.note || r.state)} — this device will be skipped</div>`
           : r && r.note ? `<div class="ln-warn">${r.takeover ? "↻ " : ""}${esc(r.note)}</div>` : ""}
       </div>
@@ -5178,9 +5258,17 @@ function lnRenderEntries() {
     const sel = row.querySelector("select");
     if (!e.profile && !e.args) sel.value = "";
     sel.onclick = ev => ev.stopPropagation();
-    sel.onchange = () => {
+    sel.onchange = async () => {
       if (sel.value === LP_CUSTOM) { lnOpenModal(i); return; }
-      e.profile = sel.value; e.args = ""; e.keep_awake_minutes = null;
+      const ref = lpPeerParse(sel.value);
+      let pick = sel.value;
+      if (ref) {
+        sel.disabled = true;
+        const lp = await lpImportPeer(ref);
+        if (!lp) { lnRenderEntries(); return; }
+        pick = lp.name;
+      }
+      e.profile = pick; e.args = ""; e.keep_awake_minutes = null;
       lnFlattenProfile(e);
       lnChanged();
     };
@@ -5417,11 +5505,12 @@ function lnOpenModal(editIdx) {
   };
   const drawLaunch = () => {
     $("lmLaunch").innerHTML = "";
-    const lr = launchRow(row); lr.style.padding = "0"; lr.style.borderBottom = "none";
+    const lr = launchRow(row, { peers: true, peerNode: node }); lr.style.padding = "0"; lr.style.borderBottom = "none";
     $("lmLaunch").appendChild(lr);
     $("lmAwakeNote").textContent = [
       devs().some(d => d.platform === "ios") ? "iOS: launch args are passed as the app's command line; keep awake doesn't apply (set Auto-Lock → Never)." : "",
-      node ? `A launch profile is sent to ${peerName(node)} as its arguments.` : ""].filter(Boolean).join(" ");
+      node ? `A launch profile is sent to ${peerName(node)} as its arguments.` : "",
+      lpPeerOptgroups(node) ? "Profiles listed “From” another machine are copied to this one when picked." : ""].filter(Boolean).join(" ");
   };
   const loadBuilds = async () => {
     const my = ++seq;
@@ -5569,13 +5658,13 @@ async function lnLoadRuns() {
     const where = home ? machineBadge(home) : machines.size > 1 ? ` <span class="badge machine">🖥 ${machines.size} machines</span>` : "";
     el.innerHTML = `<div class="grow"><b>${esc(r.name)}</b>${where} <span class="meta">${esc(r.started_iso)}</span>
         <div class="meta" style="margin-top:0">${esc(r.stop_reason || "")} · ${esc(sum)}</div></div>
-      ${!home && r.entries.some(e => (e.recordings || []).length || e.device_bytes)
+      ${ents.some(e => (e.recordings || []).length || e.device_bytes)
         ? `<button class="sec" data-a="play" title="Play back every device's screen and log on one timeline">▶</button>` : ""}
       <a href="${runBase(r, home)}/zip" title="Download every log of this run"><button class="sec">⤓ Logs</button></a>
       ${home ? "" : `<button class="sec" data-a="rm" title="Delete this run and its logs">✕</button>`}`;
     el.querySelector(".grow").onclick = () => { lnShownRun = r.id; lnShownNode = home; lnLoadRuns(); };
     const pl = el.querySelector('[data-a="play"]');
-    if (pl) pl.onclick = () => pbOpen(r.id);
+    if (pl) pl.onclick = () => pbOpen(r.id, undefined, false, home);
     const rm = el.querySelector('[data-a="rm"]');
     if (rm) rm.onclick = async () => {
       if (!confirm(`Delete the run “${r.name}” (${r.started_iso}) and its logs?`)) return;
@@ -5876,8 +5965,8 @@ function lnRunCard(r, home) {
       <span>
         ${live ? `<button class="sec" data-a="ext" title="Push the auto-stop back 15 minutes${cross ? " (on every machine)" : ""}">+15 min</button>
                   <button class="danger" data-a="stop">■ Stop</button>` : `<button class="sec" data-a="hide">✕</button>`}
-        ${!home && r.entries.some(e => (e.recordings || []).length || e.device_bytes)
-          ? `<button class="sec" data-a="play" title="Play back this machine's screens and logs on one timeline">▶ Playback</button>` : ""}
+        ${runAllEntries(r, home).some(e => (e.recordings || []).length || e.device_bytes)
+          ? `<button class="sec" data-a="play" title="Play back every device's screen and log on one timeline${cross ? ", across machines" : ""}">▶ Playback</button>` : ""}
         <a href="${base}/zip"><button class="sec" title="Download every log of this run${parts.length > 1 ? " on this machine" : ""}">⤓ Logs</button></a>
       </span>
     </div>`;
@@ -5941,7 +6030,7 @@ function lnRunCard(r, home) {
     catch(e) { alert("Stop failed: " + e.message); stop.disabled = false; }
   };
   const play = el.querySelector('[data-a="play"]');
-  if (play) play.onclick = () => pbOpen(r.id);
+  if (play) play.onclick = () => pbOpen(r.id, undefined, false, home);
   const hide = el.querySelector('[data-a="hide"]');
   if (hide) hide.onclick = () => { lnShownRun = ""; lnShownNode = ""; lnLoadRuns(); };
   return el;
@@ -6179,6 +6268,8 @@ async function loadPeers(force) {
     }));
   }
   renderPeers();
+  // Copied launch profiles may now show "changed there" (not while one is being typed in).
+  if (!$("lpSection").contains(document.activeElement)) renderLaunchProfiles();
   setUnlockWaits(null);        // their unlock countdowns, next to this machine's
   if ($("paneSettings").style.display !== "none") renderMachines();
 }
@@ -6214,7 +6305,7 @@ function peerSection(p, ov, projs) {
   const state = ov.online === false ? `<span class="dot-off">○ offline</span>`
     : ov.error ? `<span class="dot-warn">● ${esc(ov.error.includes("token") ? "pair again" : "problem")}</span>`
     : ov.online ? `<span class="dot-on">● online</span>` : `<span class="dot-off">○ checking…</span>`;
-  const busy = ov.current ? ` · building ${esc(ov.current.project_name || "")}` : "";
+  const busy = ov.online !== false ? peerBusyHtml(p, ov) : "";
   // X / Y: targets whose newest finished build succeeded, of those with a build.
   const built = projs.filter(t => t.status && t.status.last && t.status.last.state !== "running");
   const green = built.filter(t => t.status.last.state === "success").length;
@@ -6225,9 +6316,10 @@ function peerSection(p, ov, projs) {
       <button class="sec collapser" data-act="sec" aria-expanded="true">
         <span class="caret">▸</span> 🖥 ${esc(ov.name || p.name)}
         <span class="hint" style="font-weight:400">${os ? esc(os) + " · " : ""}${plural(projs.length, "target")}</span>${health}</button>
-      <span class="hint">${state}${busy} · <a href="${peerUrl(ov.url || p.url, "/")}" target="_blank" rel="noopener"
+      <span class="hint">${state} · <a href="${peerUrl(ov.url || p.url, "/")}" target="_blank" rel="noopener"
         title="Everything else (Edit, Install, devices, logs) on that machine's own page">Open its page ↗</a></span>
     </div>
+    ${busy}
     ${ov.error ? `<div class="meta" style="color:#fbbf24">${esc(ov.error)}</div>` : ""}
     <div class="sec-body"></div>`;
   const body = sec.querySelector(".sec-body");
@@ -6256,6 +6348,21 @@ function peerSection(p, ov, projs) {
   };
   setOpen(secOpen(key));
   return sec;
+}
+
+// The machine's running build (and queue) under its header, so it shows
+// with the section collapsed.
+function peerBusyHtml(p, ov) {
+  const cur = ov.current, q = (ov.queued || []).length, base = ov.url || p.url;
+  if (!cur && !q) return "";
+  if (!cur) return `<div class="tprog"><div class="tp-head"><span class="queued">…</span> ${plural(q, "build")} queued</div></div>`;
+  return `<div class="tprog peer-busy">
+    <div class="tp-head"><span class="running">●</span> <b>${cur.source === "install" ? "Installing" : "Building"} ${esc(cur.project_name || "")}</b>
+      ${cur.version_label ? `<span class="hint">${esc(cur.version_label)}</span>` : ""}
+      <a href="${peerUrl(base, "/#build=" + encodeURIComponent(cur.id))}" target="_blank" rel="noopener"
+        title="Follow the live log on that machine">live log ↗</a>
+      ${q ? `<span class="queued">· ${q} queued</span>` : ""}</div>
+    ${cur.state === "running" ? rowProgHtml(cur) : ""}</div>`;
 }
 
 function peerBuildLine(base, b, label) {
@@ -6446,7 +6553,30 @@ function pbOffsetAt(ent, t) {
   return Math.round(t1 === t0 ? s1 : s0 + (s1 - s0) * (t - t0) / (t1 - t0));
 }
 
-async function pbOpen(runId, at, quiet) {
+// Where a timeline entry's logs and videos are. A timeline can merge several
+// machines' parts of a run (node / run_id / src_idx per entry); the ones not
+// on this machine are read through this server's peer proxy.
+function pbOwner(e) {
+  const n = e.node || PB.home || "";
+  return n && n !== myNode() ? n : "";
+}
+function pbEntryBase(e) {
+  const n = pbOwner(e), rid = encodeURIComponent(e.run_id || PB.tl.id);
+  return n ? `/api/peers/${encodeURIComponent(n)}/launch-runs/${rid}` : `/api/launch-runs/${rid}`;
+}
+const pbSrcIdx = e => e.src_idx != null ? e.src_idx : e.idx;
+const pbTimelineUrl = (runId, home) => home && home !== myNode()
+  ? `/api/peers/${encodeURIComponent(home)}/launch-runs/${encodeURIComponent(runId)}/timeline`
+  : `/api/launch-runs/${encodeURIComponent(runId)}/timeline`;
+// "· pc" after a device's name when the timeline spans machines.
+function pbMachine(e) {
+  if (!PB.multi) return "";
+  return e.node_name || (pbOwner(e) ? peerName(pbOwner(e)) : (((PEER.list || {}).self || {}).name || ""));
+}
+
+async function pbOpen(runId, at, quiet, home) {
+  if (home !== undefined) PB.home = home || "";
+  else if (!PB.tl || PB.tl.id !== runId) PB.home = "";
   // Show something right away: a big log takes a moment to index the first time.
   const fresh = !PB.tl || PB.tl.id !== runId;
   if (quiet && !fresh) return pbRefreshQuiet();
@@ -6457,13 +6587,14 @@ async function pbOpen(runId, at, quiet) {
   const slow = setTimeout(() => { $("pbLoadMsg").textContent += " (indexing a big log — only the first time)"; }, 2500);
   $("pbLoad").style.display = "flex"; $("pbReload").disabled = true;
   let tl;
-  try { tl = await api("GET", `/api/launch-runs/${runId}/timeline`); }
+  try { tl = await api("GET", pbTimelineUrl(runId, PB.home)); }
   catch(e) { $("pbLoad").style.display = "none"; $("pbReload").disabled = false; clearTimeout(slow);
              if (fresh) pbClose(); alert("Couldn't load the run: " + e.message); return; }
   finally { clearTimeout(slow); }
   $("pbLoad").style.display = "none"; $("pbReload").disabled = false;
   const first = PB.tl == null || PB.tl.id !== runId;
   PB.tl = tl; PB.chunk = null; PB.logKey = "";
+  PB.multi = new Set(tl.entries.map(e => e.node || "")).size > 1 || tl.entries.some(e => pbOwner(e));
   PB.skew = (tl.now || tl.t1) - Date.now() / 1000;
   if (first) PB.live = !!tl.live && !at;
   if (first) {
@@ -6475,10 +6606,11 @@ async function pbOpen(runId, at, quiet) {
   PB.t = Math.min(Math.max(PB.t, tl.t0), tl.t1);
   $("pbTitle").textContent = tl.name || "Run";
   $("pbSub").textContent = `${new Date(tl.t0 * 1000).toLocaleString()} · ${pbFmtRel(tl.t1 - tl.t0)}`
-    + (tl.live ? " · ● live — ● Live follows it now; scrub back to watch finished recordings" : tl.stop_reason ? ` · ${tl.stop_reason}` : "");
+    + (tl.live ? " · ● live — ● Live follows it now; scrub back to watch finished recordings" : tl.stop_reason ? ` · ${tl.stop_reason}` : "")
+    + pbClockNote(tl);
   $("pbView").style.display = "flex";
   pbBuildTiles(); pbBuildTrack(); pbBuildLogTabs(); pbLiveButton();
-  if (!location.hash.startsWith("#play=")) history.replaceState(null, "", `#play=${runId}`);
+  if (!location.hash.startsWith("#play=")) history.replaceState(null, "", `#play=${runId}${PB.home ? "@" + PB.home : ""}`);
   clearInterval(PB.liveTimer);
   if (tl.live) PB.liveTimer = setInterval(pbRefreshQuiet, 5000);
   PB.last = performance.now();
@@ -6490,7 +6622,7 @@ async function pbRefreshQuiet() {
   if (!PB.tl || PB.refreshing) return;
   PB.refreshing = true;
   try {
-    const tl = await (await fetch(`/api/launch-runs/${PB.tl.id}/timeline`, { headers: hdr() })).json();
+    const tl = await (await fetch(pbTimelineUrl(PB.tl.id, PB.home), { headers: hdr() })).json();
     if (!PB.tl || tl.id !== PB.tl.id) return;
     const sel = PB.mkSel;
     PB.tl = tl; PB.skew = (tl.now || tl.t1) - Date.now() / 1000;
@@ -6524,14 +6656,25 @@ function pbClose() {
   if (location.hash.startsWith("#play=")) history.replaceState(null, "", "#launch");
 }
 $("pbClose").onclick = pbClose;
-$("pbReload").onclick = () => PB.tl && pbOpen(PB.tl.id);
+$("pbReload").onclick = () => PB.tl && pbOpen(PB.tl.id, undefined, false, PB.home);
+
+// How the other machines' clocks were lined up with this one's, and any
+// machine whose part couldn't be loaded.
+function pbClockNote(tl) {
+  // machines[0] is the machine that started the run; the others' offsets are from its clock.
+  const parts = (tl.machines || []).slice(1).map(m => m.offset == null ? `${m.name}: clock measured now`
+    : `${m.name} clock ${m.offset >= 0 ? "+" : "−"}${Math.abs(m.offset).toFixed(2)} s${m.rtt != null ? ` (±${(m.rtt / 2).toFixed(2)})` : ""}`);
+  return (parts.length ? ` · lined up: ${parts.join(", ")}` : "")
+    + ((tl.remote_problems || []).length ? ` · ⚠ not loaded: ${tl.remote_problems.join("; ")}` : "");
+}
 $("pbView").addEventListener("click", ev => { if (ev.target.id === "pbView") pbClose(); });
 
 function pbBuildTiles() {
   const box = $("pbTiles"); box.innerHTML = "";
   for (const e of PB.tl.entries) {
     const d = document.createElement("div"); d.className = "pb-tile"; d.dataset.idx = e.idx;
-    d.innerHTML = `<div class="pb-tile-h"><b>${esc(e.device_name)}</b><span class="meta">${esc(e.kind_label)}</span></div>
+    const mach = pbMachine(e);
+    d.innerHTML = `<div class="pb-tile-h"><b>${esc(e.device_name)}</b><span class="meta">${esc(e.kind_label)}${mach ? ` · 🖥 ${esc(mach)}` : ""}</span></div>
       <div class="pb-vid"><video muted playsinline preload="auto"></video><img alt=""><span class="pb-age"></span>
         <div class="pb-ov"></div><span class="spin big pb-spin"></span><div class="pb-hot"></div></div>`;
     d.onclick = () => pbSelect(e.idx);
@@ -6555,7 +6698,9 @@ function pbBuildTrack() {
   lanes.appendChild(axis);
   for (const e of tl.entries) {
     const lab = document.createElement("div"); lab.dataset.idx = e.idx;
-    lab.textContent = e.device_name; lab.title = `${e.device_name} — ${e.note || e.state}`;
+    const mach = pbMachine(e);
+    lab.textContent = e.device_name + (mach ? ` · ${mach}` : "");
+    lab.title = `${e.device_name}${mach ? ` (on ${mach})` : ""} — ${e.note || e.state}`;
     lab.className = e.idx === PB.sel ? "sel" : ""; lab.onclick = () => pbSelect(e.idx);
     labels.appendChild(lab);
     const row = document.createElement("div"); row.className = "pb-row";
@@ -6580,7 +6725,8 @@ function pbBuildLogTabs() {
   const box = $("pbLogTabs"); box.innerHTML = "";
   for (const e of PB.tl.entries) {
     const b = document.createElement("button");
-    b.className = "pb-tab" + (e.idx === PB.sel ? " sel" : ""); b.textContent = e.device_name;
+    const mach = pbMachine(e);
+    b.className = "pb-tab" + (e.idx === PB.sel ? " sel" : ""); b.textContent = e.device_name + (mach ? ` · ${mach}` : "");
     b.title = e.log_bytes ? `${fmtBytes(e.log_bytes)} · ${({ sampled: "synced", logcat: "logcat timestamps (device clock)", approx: "approximate times (run from before log sync)" })[e.mode] || "no log"}` : "no log";
     b.onclick = () => pbSelect(e.idx);
     box.appendChild(b);
@@ -6688,7 +6834,7 @@ function pbLiveTile(tile, e) {
   if (shotAge != null && shotAge * 1000 < PB_LIVE_EVERY) return;
   if (tile.dataset.errAt && Date.now() - +tile.dataset.errAt < 8000) return;
   tile.dataset.busy = "1";
-  fetch(`/api/devices/${encodeURIComponent(e.device)}/screenshot?t=${Date.now()}`)
+  fetch(`${pbOwner(e) ? `/api/peers/${encodeURIComponent(pbOwner(e))}/devices` : "/api/devices"}/${encodeURIComponent(e.device)}/screenshot?t=${Date.now()}`)
     .then(async r => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status); return r.blob(); })
     .then(b => { const old = img.dataset.url; img.src = img.dataset.url = URL.createObjectURL(b); if (old) URL.revokeObjectURL(old);
                  tile.dataset.at = Date.now(); delete tile.dataset.err; delete tile.dataset.errAt; })
@@ -6717,7 +6863,7 @@ function pbSyncVideos() {
       ov.textContent = msg; ov.style.display = "flex";
       tile.querySelector(".pb-spin").style.display = "none"; delete tile.dataset.loading;
     } else {
-      const src = `/api/launch-runs/${PB.tl.id}/recordings/${e.idx}/${seg.n}`;
+      const src = `${pbEntryBase(e)}/recordings/${pbSrcIdx(e)}/${seg.n}`;
       if (v.dataset.src !== src) { v.dataset.src = src; v.src = src; }
       const want = t - seg.started_at;
       const past = v.duration && want > v.duration + 0.25;
@@ -6771,7 +6917,7 @@ function pbLogTick() {
   PB.chunkBusy = true;
   const spinT = setTimeout(() => { $("pbLogState").innerHTML = '<span class="spin"></span> loading log…'; }, 200);
   const start = Math.max(0, off - PB_BEFORE), end = Math.min(e.log_bytes, off + PB_AFTER) - 1;
-  fetch(`/api/launch-runs/${PB.tl.id}/logs/${e.idx}/raw?kind=device&download=1`, { headers: { Range: `bytes=${start}-${Math.max(start, end)}` } })
+  fetch(`${pbEntryBase(e)}/logs/${pbSrcIdx(e)}/raw?kind=device&download=1`, { headers: { Range: `bytes=${start}-${Math.max(start, end)}` } })
     .then(r => r.arrayBuffer()).then(buf => {
       PB.chunk = { idx: e.idx, start, end: start + buf.byteLength, bytes: new Uint8Array(buf) };
       PB.logKey = key; pbRenderLog(e, off);
