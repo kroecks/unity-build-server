@@ -204,6 +204,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .mc-row .mc-name { font-weight:600; }
   .mc-row .mc-grow { flex:1; min-width:140px; }
   .mc-row button { padding:7px 12px; font-size:14px; }
+  .sec-glance { margin:4px 0 6px; font-size:13px; }
+  .sec-glance .glance-row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .sec-glance .glance-row button { padding:4px 10px; font-size:13px; }
+  .sec-glance .glance-fail { margin-top:4px; }
   .sec-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
   .sec-head .collapser { font-size:17px; font-weight:700; padding:4px 2px; }
   .sec-tools { display:flex; gap:6px; }
@@ -471,7 +475,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .cur-float .cf-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .cur-float .cf-more { font-size:12px; opacity:.75; white-space:nowrap; }
   .cur-float .rowprog { margin-top:4px !important; }
+  .cur-float .cf-row { display:block; color:inherit; text-decoration:none; }
+  .cur-float .cf-row + .cf-row { border-top:1px solid #1e3a8a; margin-top:6px; padding-top:6px; }
+  .cur-float .cf-host { font-weight:400; opacity:.8; }
   body.has-curfloat { padding-bottom:80px; }
+  body.has-curfloat-multi { padding-bottom:140px; }
   body.has-curfloat.has-unlock { padding-bottom:190px; }
   /* In-progress build on its target row (local and other machines' targets). */
   .tprog { margin-top:6px; }
@@ -481,7 +489,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
   <div class="unlock-wrap" id="bottomDock">
-    <div class="cur-float" id="curFloat" role="button" tabindex="0" title="Jump to this build's live log"></div>
+    <div class="cur-float" id="curFloat" role="button" tabindex="0" title="Builds running here and on paired machines"></div>
     <div id="unlockWrap" style="display:contents" aria-live="polite"></div>
   </div>
   <h1>Unity build machine <span class="hint" id="nodeName" style="font-weight:400"></span></h1>
@@ -516,7 +524,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <h2 style="margin:0"><button class="sec collapser" id="devToggle" aria-expanded="false" aria-controls="devSection">
       <span class="caret">▸</span> Devices <span class="hint" id="devSummary"></span></button></h2>
     <span>
-      <button class="sec" id="toggleAddVirt" title="Create iOS Simulators / Android Emulators the server boots for runs">+ Sim / Emu</button>
+      <select id="devHost" aria-label="Whose devices" title="Show and manage this machine's devices or a paired machine's"
+        style="display:none; width:auto; padding:6px 8px; font-size:14px"></select>
+      <button class="sec" id="toggleAddVirt" title="Create iOS Simulators / Android Emulators / Windows clients the server runs apps on">+ Sim / Emu</button>
       <button class="sec" id="toggleAddDev" title="Pair / connect a device over WiFi">+ WiFi device</button>
       <button class="sec" id="scanDevices">↻ Scan</button>
     </span>
@@ -544,14 +554,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="meta" id="devOut" style="white-space:pre-wrap"></div>
   </div>
   <div class="card" id="addVirtPanel" style="display:none">
-    <b>Add a simulator / emulator</b>
+    <b>Add a simulator / emulator / Windows client <span class="hint" id="avHostName"></span></b>
     <div class="meta" style="margin-top:6px">They run headless on the Mac. Runs (Launch tab, Build to…, Install)
       boot them when needed and shut them down at the end; only a few run at once, since each holds 1.5–3 GB of memory.
       iOS Simulators need a <b>Simulator build</b> (Build to… a simulator makes one); emulators take the normal APK
       (ARM64).</div>
     <div class="row" style="margin-top:6px">
       <div><label for="avPlat">Kind</label>
-        <select id="avPlat"><option value="ios">iOS Simulator</option><option value="android">Android Emulator</option></select></div>
+        <select id="avPlat"><option value="ios">iOS Simulator</option><option value="android">Android Emulator</option><option value="windows">Windows client</option></select></div>
       <div><label for="avCount">How many</label>
         <input id="avCount" type="number" min="1" max="8" value="1"></div>
     </div>
@@ -563,6 +573,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <label for="avImage">System image</label><select id="avImage"></select>
       <label for="avProfile">Hardware</label><select id="avProfile"></select>
     </div>
+    <div id="avWin" style="display:none" class="meta">A Windows client is a slot that runs a copy of this machine's
+      Windows build (no install: it runs from the build's folder, with its own args and log). Give it a name like
+      <i>Host</i> or <i>Client 2</i>; remove it from its device panel when you don't need it.</div>
     <label for="avName">Name <small class="hint">(several get numbered)</small></label>
     <input id="avName" type="text" autocomplete="off" data-auto="1">
     <div class="meta" id="avWhere"></div>
@@ -1213,7 +1226,47 @@ function ago(t) {
 const dotCls = d => isVirt(d) ? (d.booted ? "dot on" : d.online ? (/^(booting|waiting)/.test(d.state || "") ? "dot warn" : "dot") : "dot")
   : d.online ? "dot on" : (d.state === "unauthorized" ? "dot warn" : "dot");
 
+// Devices section host: "" = this machine, else a paired machine's node id,
+// whose devices come through this server (/api/peers/<id>/api/devices).
+let DEV_HOST = "";
+const REMOTE_DEV = { node: "", devs: [], errors: [], vcap: null, loaded: false, error: "" };
+const devApi = path => DEV_HOST ? `/api/peers/${encodeURIComponent(DEV_HOST)}${path}` : path;
+const devHostName = () => { if (!DEV_HOST) return ""; try { return peerName(DEV_HOST); } catch(e) { return DEV_HOST; } };
+async function loadRemoteDevices(refresh) {
+  const node = DEV_HOST; if (!node) return;
+  try {
+    const r = await fetch(devApi("/api/devices" + (refresh ? "?refresh=1" : "")));
+    const j = await r.json();
+    if (node !== DEV_HOST) return;
+    if (!r.ok) throw new Error(j.detail || r.status);
+    Object.assign(REMOTE_DEV, { node, devs: j.devices || [], errors: j.errors || [], vcap: j.virtual || null,
+                                loaded: true, error: "" });
+  } catch(e) {
+    if (node === DEV_HOST) Object.assign(REMOTE_DEV, { node, devs: [], errors: [], vcap: null, loaded: true, error: e.message });
+  }
+  renderDevices();
+}
+function fillDevHost() {
+  const sel = $("devHost"); if (!sel) return;
+  let paired = [];
+  try { paired = (PEER.list && PEER.list.paired) || []; } catch(e) {}
+  sel.style.display = paired.length ? "" : "none";
+  if (!paired.some(p => p.node_id === DEV_HOST) && DEV_HOST) { DEV_HOST = ""; }
+  const opts = [["", "This machine"], ...paired.map(p => [p.node_id, "🖥 " + (p.name || p.node_id)])];
+  const html = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+  if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+  sel.value = DEV_HOST;
+}
+$("devHost").onchange = async () => {
+  DEV_HOST = $("devHost").value;
+  Object.assign(REMOTE_DEV, { node: DEV_HOST, devs: [], errors: [], vcap: null, loaded: false, error: "" });
+  $("addVirtPanel").style.display = "none"; $("addDevPanel").style.display = "none"; VOPTS = null;
+  setDevOpen(true);
+  renderDevices();
+  if (DEV_HOST) await loadRemoteDevices(false);
+};
 async function loadDevices(refresh) {
+  if (DEV_HOST) loadRemoteDevices(refresh);
   try {
     const r = await (await fetch("/api/devices" + (refresh ? "?refresh=1" : ""))).json();
     DEVS = r.devices || []; KIND_LABEL = r.kinds || KIND_LABEL;
@@ -1224,57 +1277,90 @@ async function loadDevices(refresh) {
   } catch(e) { $("devices").innerHTML = `<div class="meta">Device scan failed: ${esc(e.message)}</div>`; }
 }
 function renderDevices() {
-  if (!DEVS_LOADED) return;
-  const on = DEVS.filter(d => d.online && !isVirt(d)).length;
-  const virt = DEVS.filter(isVirt);
-  $("devSummary").textContent = DEVS.length
-    ? `· ${DEVS.length - virt.length} known · ${on} online`
-      + (virt.length ? ` · ${virt.length} sim/emu (${VCAP ? VCAP.running : virt.filter(d => d.booted).length} running)` : "")
-      + (DEV_ERRORS.length ? " · ⚠" : "") : "· none yet";
+  const remote = !!DEV_HOST;
+  if (remote ? !REMOTE_DEV.loaded : !DEVS_LOADED) {
+    if (remote) { $("devSummary").textContent = `· ${devHostName()} · loading…`;
+                  $("devices").innerHTML = `<div class="meta">Asking ${esc(devHostName())}…</div>`; }
+    return;
+  }
+  const list = remote ? REMOTE_DEV.devs : DEVS, errs = remote ? REMOTE_DEV.errors : DEV_ERRORS;
+  const vcap = remote ? REMOTE_DEV.vcap : VCAP;
+  const on = list.filter(d => d.online && !isVirt(d) && !isWinClient(d)).length;
+  const virt = list.filter(isVirt), wins = list.filter(isWinClient);
+  $("devSummary").textContent = (remote ? `· ${devHostName()} ` : "") + (list.length
+    ? `· ${list.length - virt.length - wins.length} known · ${on} online`
+      + (virt.length ? ` · ${virt.length} sim/emu (${vcap ? vcap.running : virt.filter(d => d.booted).length} running)` : "")
+      + (wins.length ? ` · ${plural(wins.length, "Windows client")}` : "")
+      + (errs.length || (remote && REMOTE_DEV.error) ? " · ⚠" : "") : "· none yet");
   const wrap = $("devices"); wrap.innerHTML = "";
-  if (!DEVS.length) {
-    wrap.innerHTML = `<div class="meta" style="padding:8px 0">No devices yet. Plug one in over USB
+  if (remote && REMOTE_DEV.error) {
+    wrap.innerHTML = `<div class="meta" style="padding:8px 0; color:#fbbf24">${esc(REMOTE_DEV.error)}</div>`;
+    return;
+  }
+  if (!list.length) {
+    wrap.innerHTML = `<div class="meta" style="padding:8px 0">No devices yet${remote ? " on " + esc(devHostName()) : ""}. Plug one in over USB
       (Quest: Developer Mode on, accept “Allow USB debugging”), or add one over WiFi.</div>`;
   }
-  for (const d of sortByGroup(DEVS)) {
+  // Another machine's targets' default devices, for its "default for" lines.
+  let peerProjs = [];
+  if (remote) { try { peerProjs = ((PEER.ov[DEV_HOST] || {}).projects) || []; } catch(e) {} }
+  let peerBase = "";
+  if (remote) { try { const o = PEER.ov[DEV_HOST] || {}; peerBase = o.url || ((PEER.list.paired || []).find(p => p.node_id === DEV_HOST) || {}).url || ""; } catch(e) {} }
+  for (const d of remote ? list : sortByGroup(list)) {
     const row = document.createElement("div"); row.className = "dev click";
-    row.title = isVirt(d) ? "Simulator / emulator: boot, shut down, install, screenshot"
-                          : "Device panel: install, wake, stay awake";
-    const users = PROJS.filter(p => defaultIds(p).includes(d.id)).map(p => p.name);
+    row.title = remote ? `Opens ${devHostName()}'s page for this device's panel (install, screen, power)`
+      : isWinClient(d) ? "Windows client: open a Windows build here, see what's running"
+      : isVirt(d) ? "Simulator / emulator: boot, shut down, install, screenshot"
+      : "Device panel: install, wake, stay awake";
+    const users = (remote ? peerProjs.filter(p => (p.deploy_devices || []).includes(d.id))
+                          : PROJS.filter(p => defaultIds(p).includes(d.id))).map(p => p.name);
+    // Simulators and Windows clients are deleted (they're this server's own); devices are forgotten.
+    const removable = isWinClient(d) || (isVirt(d) && d.state !== "not seen");
     row.innerHTML = `
       <span class="${dotCls(d)}"></span>
       <div class="grow">
-        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span>${holdBadge(d)}${groupBadges(d)}</div>
+        <div><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind)}</span>${remote ? "" : holdBadge(d) + groupBadges(d)}</div>
         <div class="meta">${esc(devState(d))}${d.model && d.model !== d.name ? " · " + esc(d.model) : ""}
           · <span title="device id">${esc(d.id)}</span></div>
         ${users.length ? `<div class="meta">default for: ${users.map(esc).join(", ")}</div>` : ""}
       </div>
       <button class="sec" data-a="ren" title="Rename">✎</button>
-      ${isVirt(d) && d.state !== "not seen" ? "" : '<button class="sec" data-a="forget" title="Forget">✕</button>'}`;
+      ${isWinClient(d) ? '<button class="sec" data-a="del" title="Remove this Windows client">✕</button>'
+        : removable ? "" : '<button class="sec" data-a="forget" title="Forget">✕</button>'}`;
     // The row opens the device panel; its own buttons keep their actions.
-    row.onclick = (e) => { if (!e.target.closest("button")) openDevicePanel(d.id); };
+    row.onclick = (e) => {
+      if (e.target.closest("button")) return;
+      if (remote) { if (peerBase) window.open(peerBase.replace(/\/+$/, "") + "/", "_blank", "noopener"); return; }
+      openDevicePanel(d.id);
+    };
     row.querySelector('[data-a="ren"]').onclick = async () => {
       const n = prompt("Name for this device:", d.name); if (n === null) return;
-      try { await api("PATCH", `/api/devices/${encodeURIComponent(d.id)}`, { name:n }); loadDevices(); }
+      try { await api("PATCH", devApi(`/api/devices/${encodeURIComponent(d.id)}`), { name:n }); loadDevices(); }
       catch(e){ alert("Rename failed: " + e.message); }
     };
     const fb = row.querySelector('[data-a="forget"]');
     if (fb) fb.onclick = async () => {
       if (!confirm(`Forget ${d.name}? It's removed from project defaults; it reappears if scanned again.`)) return;
-      try { await api("DELETE", `/api/devices/${encodeURIComponent(d.id)}`); await loadProjects(); loadDevices(); }
+      try { await api("DELETE", devApi(`/api/devices/${encodeURIComponent(d.id)}`)); if (!remote) await loadProjects(); loadDevices(); }
       catch(e){ alert("Forget failed: " + e.message); }
+    };
+    const db = row.querySelector('[data-a="del"]');
+    if (db) db.onclick = async () => {
+      if (!confirm(`Remove the Windows client ${d.name}? It's also taken out of launch plans.`)) return;
+      try { await api("DELETE", devApi(`/api/virtual/${encodeURIComponent(d.id)}`)); if (!remote) await loadProjects(); loadDevices(); }
+      catch(e){ alert("Remove failed: " + e.message); }
     };
     wrap.appendChild(row);
   }
-  if (VCAP && virt.length) {
+  if (vcap && virt.length) {
     const m = document.createElement("div"); m.className = "meta";
-    m.textContent = `Simulators / emulators: ${VCAP.running} of ${VCAP.limit} boot slots in use`
-      + (VCAP.build_running && VCAP.limit < VCAP.max_running ? ` (${VCAP.max_running} when no build runs)` : "")
-      + (VCAP.mem_available != null ? ` · ${(VCAP.mem_available / 1e9).toFixed(1)} GB memory free` : "")
+    m.textContent = `Simulators / emulators: ${vcap.running} of ${vcap.limit} boot slots in use`
+      + (vcap.build_running && vcap.limit < vcap.max_running ? ` (${vcap.max_running} when no build runs)` : "")
+      + (vcap.mem_available != null ? ` · ${(vcap.mem_available / 1e9).toFixed(1)} GB memory free` : "")
       + ". Runs boot them when needed and shut them down at the end.";
     wrap.appendChild(m);
   }
-  for (const e of DEV_ERRORS) {
+  for (const e of errs) {
     const m = document.createElement("div"); m.className = "meta"; m.style.color = "#fbbf24";
     m.textContent = e; wrap.appendChild(m);
   }
@@ -1306,15 +1392,36 @@ $("toggleAddVirt").onclick = async () => {
 };
 async function loadVirtOptions() {
   $("avOut").textContent = "Loading…";
-  try { VOPTS = (await (await fetch("/api/virtual")).json()).options; $("avOut").textContent = ""; }
+  $("avHostName").textContent = DEV_HOST ? "on " + devHostName() : "";
+  try {
+    const r = await fetch(devApi("/api/virtual")); const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || r.status);
+    VOPTS = j.options; $("avOut").textContent = "";
+  }
   catch(e) { $("avOut").textContent = "Couldn't load options: " + e.message; return; }
   avRender();
 }
 function avRender() {
   if (!VOPTS) return;
-  const ios = $("avPlat").value === "ios", o = ios ? VOPTS.ios : VOPTS.android;
+  // Offer what the machine can make: Windows clients only on a Windows machine,
+  // simulators / emulators only where they exist.
+  const winOk = !!(VOPTS.windows && VOPTS.windows.available);
+  const winOpt = [...$("avPlat").options].find(o => o.value === "windows");
+  if (winOpt) winOpt.hidden = !winOk;
+  if (winOk && !(VOPTS.ios || {}).runtimes?.length && !(VOPTS.android || {}).available && $("avPlat").dataset.picked !== "1")
+    $("avPlat").value = "windows";
+  if (!winOk && $("avPlat").value === "windows") $("avPlat").value = "ios";
+  const win = $("avPlat").value === "windows";
+  const ios = $("avPlat").value === "ios", o = win ? VOPTS.windows : ios ? VOPTS.ios : VOPTS.android;
   $("avIos").style.display = ios ? "block" : "none";
-  $("avAnd").style.display = ios ? "none" : "block";
+  $("avAnd").style.display = !ios && !win ? "block" : "none";
+  $("avWin").style.display = win ? "block" : "none";
+  if (win) {
+    if (!$("avName").value || $("avName").dataset.auto === "1") { $("avName").value = `Client ${(o.count || 0) + 1}`; $("avName").dataset.auto = "1"; }
+    $("avWhere").textContent = `${o.count || 0} of ${o.max} Windows clients on ${o.host}.`
+      + (o.desktop ? "" : " The server has no desktop (session 0): clients run headless only.");
+    return;
+  }
   if (ios) {
     const rts = o.runtimes || [];
     // Each runtime build with how many models it runs: a device-specific
@@ -1378,40 +1485,44 @@ function avRender() {
       : `Stored in ${o.avd_home}.`;
   }
 }
-$("avPlat").onchange = () => { $("avName").dataset.auto = "1"; $("avName").value = ""; avRender(); };
+$("avPlat").onchange = () => { $("avPlat").dataset.picked = "1"; $("avName").dataset.auto = "1"; $("avName").value = ""; avRender(); };
 $("avRuntime").onchange = avRender;
 $("avType").onchange = () => { if ($("avName").dataset.auto === "1") $("avName").value = $("avType").selectedOptions[0].dataset.name; };
 $("avProfile").onchange = () => { if ($("avName").dataset.auto === "1") $("avName").value = $("avProfile").selectedOptions[0].text.replace(/\s+/g, "_"); };
 $("avName").oninput = () => { $("avName").dataset.auto = "0"; };
 $("avCreate").onclick = async () => {
-  const ios = $("avPlat").value === "ios";
-  const body = ios ? { platform: "ios", name: $("avName").value.trim(), device_type: $("avType").value, runtime: $("avRuntime").value.split("|")[0] }
+  const plat = $("avPlat").value, ios = plat === "ios";
+  const body = plat === "windows" ? { platform: "windows", name: $("avName").value.trim() }
+             : ios ? { platform: "ios", name: $("avName").value.trim(), device_type: $("avType").value, runtime: $("avRuntime").value.split("|")[0] }
                    : { platform: "android", name: $("avName").value.trim(), image: $("avImage").value, profile: $("avProfile").value };
   body.count = parseInt($("avCount").value) || 1;
   $("avCreate").disabled = true; $("avOut").textContent = "Creating…";
   try {
-    const r = await api("POST", "/api/virtual", body);
+    const r = await api("POST", devApi("/api/virtual"), body);
     $("avOut").textContent = `✓ Created ${r.created.length}.` + (r.errors.length ? " " + r.errors.join("; ") : "")
-      + " Allow its kind in a project's settings to target it.";
+      + (plat === "windows" ? " Add it to a launch plan, or open a build on it from its device panel."
+                            : " Allow its kind in a project's settings to target it.");
+    if (plat === "windows") { $("avName").dataset.auto = "1"; $("avName").value = ""; VOPTS.windows.count += r.created.length; avRender(); }
     loadDevices();
   } catch(e) { $("avOut").textContent = "✕ " + e.message; }
   finally { $("avCreate").disabled = false; }
 };
-// Devices list is collapsible (it gets tall with a few headsets); the choice is
-// remembered on this device. Collapsed by default — the header shows the counts.
+// Devices list is collapsible (it gets tall with a few headsets). It always
+// starts collapsed — the header shows the counts — and opens on a tap, a host
+// change, or + Sim / Emu.
 function setDevOpen(open) {
   $("devSection").style.display = open ? "block" : "none";
   $("devToggle").setAttribute("aria-expanded", open ? "true" : "false");
-  try { localStorage.setItem("ubs_devices_open", open ? "1" : "0"); } catch(e) {}
 }
 $("devToggle").onclick = () => setDevOpen($("devSection").style.display === "none");
-setDevOpen((() => { try { return localStorage.getItem("ubs_devices_open") === "1"; } catch(e) { return false; } })());
+try { localStorage.removeItem("ubs_devices_open"); } catch(e) {}
+setDevOpen(false);
 async function devWifi(kind) {
   const body = { address: $("devAddr").value.trim() };
   if (kind === "pair") body.code = $("devCode").value.trim();
   $("devOut").textContent = kind === "pair" ? "Pairing…" : "Connecting…";
   try {
-    const r = await api("POST", `/api/devices/${kind}`, body);
+    const r = await api("POST", devApi(`/api/devices/${kind}`), body);
     $("devOut").textContent = (r.ok ? "✓ " : "✕ ") + (r.output || "")
       + (r.ok && kind === "pair" ? "\nPaired. It should appear above within a scan or two." : "");
     loadDevices(true);
@@ -1785,7 +1896,7 @@ function launchPayload(id, e) {
 // same API as the build list's 📲 Install.
 const devInstallProjects = (d) => PROJS.filter(p => !p.onboard_state && compatible(p, d));
 function devInstallBlocker(d) {
-  if (isWinClient(d)) return "Windows clients have nothing to install: add this slot to a launch plan (▶ Launch tab) to run a Windows build here, with its own args and log.";
+  if (isWinClient(d)) return "Nothing to install on a Windows client: ▶ Open above runs a build straight from its folder (with its log on the Launch tab). For several clients at once with their own args, use a launch plan.";
   if (isVirt(d) && !d.online) return d.state || "Not available.";
   if (!d.online) return d.state === "unauthorized"
     ? "Accept the USB debugging prompt on the device first." : "The device is offline — it can be installed to once it's seen again.";
@@ -1800,6 +1911,23 @@ function canSteam(b) {
   if (b.platform !== "windows" || isDerivedRun(b) || b.state !== "success" || !b.has_artifact) return false;
   const p = (typeof PROJS !== "undefined" ? PROJS : []).find(x => x.id === b.project_id);
   return !!(p && p.steam_content_dir && p.steam_upload_script);
+}
+// Download buttons: with debug symbols, ⤓ Download is the app + its symbols
+// in one zip, and the app or the symbols alone are one tap away.
+function dlHtml(b, cls, wrap) {
+  wrap = wrap || (u => u);
+  const btn = (href, label, title) =>
+    `<a href="${esc(wrap(href))}" title="${esc(title)}"><button${cls ? ` class="${cls}"` : ""}>${label}</button></a>`;
+  if (!b.has_symbols) return btn(b.artifact_url, "⤓ Download", "Download the build");
+  return btn(b.bundle_url, "⤓ Download + symbols", "The build and its debug symbols (dSYMs / Android symbols.zip / PDBs) in one zip")
+    + ` <a class="hint" href="${esc(wrap(b.artifact_url))}" title="Just the build">app only</a>`
+    + ` · <a class="hint" href="${esc(wrap(b.symbols_url))}" title="Just the debug symbols, for Play Console / Meta / crash reporters">🐞 symbols</a>`;
+}
+function dlLinks(b, wrap) {
+  wrap = wrap || (u => u);
+  if (!b.has_artifact || !b.artifact_url) return "";
+  return ` · <a href="${esc(wrap(b.artifact_url))}" title="Download the artifact">⤓</a>`
+    + (b.has_symbols ? ` <a href="${esc(wrap(b.symbols_url))}" title="Debug symbols">🐞</a>` : "");
 }
 const steamBtnHtml = (b) => canSteam(b)
   ? `<button class="sec" data-a="steam" title="Fill the Steam content folder and run the upload batch file">☁ Steam${b.steam_build_id ? " ✓" : ""}</button>` : "";
@@ -1877,10 +2005,15 @@ function renderPanelHead(d) {
     return;
   }
   if (isWinClient(d)) {
-    $("dpIosNote").innerHTML = `A client slot on this Windows PC. In a launch plan it runs the target's Windows build
-      straight from the build's folder, with its own launch args and its own log (<code>-logFile</code>). Several slots in
-      one run = several clients side by side (host + clients, a VR client …). When the run records, or has more than one
-      windowed client, each window gets its own tile of the screen so they don't overlap.`;
+    $("dpIosNote").innerHTML = `A client slot on this Windows PC. <b>▶ Open</b> below runs a Windows build here straight
+      from the build's folder (nothing to install), with its log saved on the Launch tab. In a launch plan, several slots
+      in one run = several clients side by side (host + clients, a VR client …), each with its own args and log.
+      <div class="btn-row" style="margin-top:8px"><button class="danger" id="wcRemove" title="Remove this client (also from launch plans)">Remove this client</button></div>`;
+    $("wcRemove").onclick = async () => {
+      if (!confirm(`Remove the Windows client ${d.name}? It's also taken out of launch plans.`)) return;
+      try { await api("DELETE", `/api/virtual/${encodeURIComponent(d.id)}`); closeDevicePanel(); await loadProjects(); loadDevices(); }
+      catch(e) { alert("Remove failed: " + e.message); }
+    };
     return;
   }
   $("dpIosNote").innerHTML = android ? "" : `iOS can't be woken, unlocked or held awake from the Mac — there's no
@@ -2064,8 +2197,61 @@ function daBuildBits(b) {
           b.branch ? esc(b.branch) : "", b.created_at ? ago(b.created_at) : ""].filter(Boolean).join(" · ");
 }
 
+// A Windows client: each Windows target of this machine with its newest
+// successful build. ▶ Open starts it here as a one-entry launch run (log
+// captured, as on the Launch tab); ■ Close stops that run's client.
+function winClientRender(id, r) {
+  const d = devById(id) || {};
+  const targets = PROJS.filter(p => !p.onboard_state && platOf(p) === "windows" && !p.host_block);
+  const runs = (r.activity || []).filter(a => a.kind === "run");
+  if (!targets.length) {
+    $("daApps").innerHTML = `<div class="meta">No Windows target on this machine yet: add one (+ Target → Platform Windows) and build it.</div>`;
+    return;
+  }
+  $("daApps").innerHTML = targets.map((p, i) => {
+    const s = PSTATUS[p.id] || {};
+    const ok = s.last_success;
+    const mine = runs.find(a => a.project_id === p.id);
+    return `<div class="da-app">
+      <div class="da-title">${esc(p.name)} ${mine ? `<span class="badge ok">running here</span>` : ""}</div>
+      <div class="da-line">${ok ? `Latest build: ${daBuildLink(ok, ok.version_label || "build")} <span class="meta" style="margin:0">· ${ago(ok.finished_at || ok.created_at)}</span>`
+                               : `<span class="meta" style="margin:0">No successful build yet.</span>`}</div>
+      <div class="row">
+        <button class="sec" data-wc="open" data-i="${i}" ${ok ? "" : "disabled"} title="Run ${esc(ok ? ok.version_label || "the latest build" : "")} here, with its log saved (Launch tab)">▶ Open${ok && ok.version_label ? " " + esc(ok.version_label) : ""}</button>
+        <button class="sec" data-wc="close" data-i="${i}" ${mine ? "" : "disabled"} title="Close it like its window's ✕">■ Close</button>
+        ${mine ? `<a href="${esc(mine.link)}">log ›</a>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+  $("daApps").querySelectorAll("button[data-wc]").forEach(b => b.onclick = async () => {
+    const p = targets[+b.dataset.i], mine = runs.find(a => a.project_id === p.id);
+    b.disabled = true; $("daErr").textContent = "";
+    try {
+      if (b.dataset.wc === "open") {
+        const plan = { name: `${p.name} on ${d.name || id}`, entries: [{ device: id, project_id: p.id, build: "" }],
+                       capture_logs: true, install: false, stop_apps: true };
+        const run = await api("POST", "/api/launch-runs", { plan });
+        $("daErr").style.color = "#86efac";
+        $("daErr").innerHTML = `✓ Started — <a href="#run=${esc(run.id || "")}">its log is on the Launch tab</a>.`;
+        setTimeout(() => { $("daErr").textContent = ""; $("daErr").style.color = ""; }, 8000);
+      } else if (mine) {
+        await api("POST", `/api/launch-runs/${encodeURIComponent(mine.run_id)}/entries/${mine.idx}/stop`);
+      }
+    } catch(e) { $("daErr").style.color = ""; $("daErr").textContent = (b.dataset.wc === "open" ? "Open" : "Close") + " failed: " + e.message; }
+    setTimeout(() => { if (DP.id === id) daLoad(id, true); }, 1500);
+  });
+}
+
 function daRender(id, r) {
   const d = devById(id) || {};
+  if (isWinClient(d)) {
+    $("daChecked").textContent = r.checked_at ? `checked ${new Date(r.checked_at * 1000).toLocaleTimeString()}` : "";
+    const now = (r.activity || []).map(a => `<div class="da-line"><span class="badge run">${a.kind === "build" ? "⚙" : "▶"} ${esc(a.state)}</span>
+      <a href="${esc(a.link)}">${esc(a.text)}</a></div>`);
+    $("daNow").innerHTML = now.length ? now.join("") : `<div class="da-line meta" style="margin:4px 0">Nothing running on this client.</div>`;
+    winClientRender(id, r);
+    return;
+  }
   $("daChecked").textContent = r.checked_at ? `checked ${new Date(r.checked_at * 1000).toLocaleTimeString()}` : "";
   const names = {};
   (r.apps || []).forEach(a => names[a.bundle_id] = (a.projects || []).map(p => p.name).join(" / "));
@@ -2368,6 +2554,7 @@ function projectSection(g, items) {
       </span>` : ""}
     </div>
     <div class="meta sec-repo">${g ? esc(g.repo_url) : "Adopted folders without a remote"}</div>
+    ${g ? `<div class="sec-glance" data-glance="${esc(g.id)}"></div>` : ""}
     <div data-slot></div>
     <div class="sec-body"></div>`;
   const body = sec.querySelector(".sec-body");
@@ -2397,11 +2584,93 @@ function projectSection(g, items) {
     setOpen(open);
   };
   setOpen(secOpen(key));
+  if (g) renderGlance(sec.querySelector("[data-glance]"), g);
   if (g) {
     sec.querySelector('[data-act="gset"]').onclick = () => openGroupPanel("settings", g);
     sec.querySelector('[data-act="addt"]').onclick = () => openGroupPanel("target", g);
   }
   return sec;
+}
+
+// ---- a project at a glance ---------------------------------------------- //
+// Under the project's header: how many of its targets (here and on paired
+// machines, same repo) have a successful build of what's on origin, a Build
+// button for the rest, and each failed build with a link to its log. Either
+// there's something to do (kick off / investigate) or it says so.
+function glanceTargets(g) {
+  const out = [];
+  for (const p of PROJS) {
+    if (p.group !== g.id || p.onboard_state || p.host_block) continue;
+    out.push({ node: "", id: p.id, name: p.name, s: PSTATUS[p.id] || null });
+  }
+  let P = null;
+  try { P = PEER; } catch(e) {}
+  const want = repoKey(g.repo_url);
+  if (P && P.list && want) for (const peer of P.list.paired || []) {
+    const ov = P.ov[peer.node_id];
+    if (!ov || !ov.online) continue;
+    for (const t of ov.projects || []) {
+      if (repoKey(t.repo_url) !== want || t.onboard_state || t.host_block) continue;
+      out.push({ node: peer.node_id, machine: ov.name || peer.name, base: ov.url || peer.url,
+                 id: t.id, name: t.name, s: t.status || null });
+    }
+  }
+  for (const t of out) {
+    const s = t.s || {};
+    const built = s.git && s.git.built;
+    t.busy = !!(s.running || s.queued);
+    t.failed = !!(s.last && (s.last.state === "failed" || s.last.state === "interrupted"));
+    // Up to date: a successful build, and the git check doesn't say it's behind origin.
+    t.ok = !!(s.last_success && !(built && !built.current && !built.unknown));
+    t.need = !!t.s && !t.busy && !t.ok;
+  }
+  return out;
+}
+function glanceLogLink(t, b) {
+  return t.node
+    ? `<a href="${peerUrl(t.base, "/#build=" + encodeURIComponent(b.id))}" target="_blank" rel="noopener" title="Open the log on ${esc(t.machine)}">log ↗</a>`
+    : buildLink(b, "view log");
+}
+function renderGlance(el, g) {
+  if (!el) return;
+  const ts = glanceTargets(g);
+  if (!ts.length) { el.innerHTML = ""; return; }
+  const known = ts.filter(t => t.s);
+  const ok = ts.filter(t => t.ok).length, busy = ts.filter(t => t.busy), need = ts.filter(t => t.need);
+  const failed = ts.filter(t => t.failed && !t.busy);
+  const where = t => t.node ? ` <span class="hint">on ${esc(t.machine)}</span>` : "";
+  const parts = [`<span class="badge ${ok === ts.length ? "ok" : ok ? "amber" : "bad"}"
+      title="Targets with a successful build of what's on origin, of ${ts.length}${ts.some(t => t.node) ? " (here and on paired machines)" : ""}">✓ ${ok}/${ts.length} up to date</span>`];
+  if (busy.length) parts.push(`<span class="badge run">● ${busy.length} building / queued</span>`);
+  if (need.length) parts.push(`<button class="sec" data-glance-build title="Build: ${esc(need.map(t => t.name + (t.node ? " (" + t.machine + ")" : "")).join(", "))}">▶ Build ${
+      need.length === 1 ? esc(need[0].name) : plural(need.length, "target")}</button>`);
+  if (!need.length && !busy.length && !failed.length && known.length === ts.length)
+    parts.push(`<span class="hint">nothing to do</span>`);
+  const fails = failed.map(t => `<div class="glance-fail"><span class="failed">✕</span> <b>${esc(t.name)}</b>${where(t)}
+      <span class="hint">${esc(t.s.last.state)} ${ago(t.s.last.finished_at || t.s.last.created_at)}</span> · ${glanceLogLink(t, t.s.last)}</div>`).join("");
+  const sig = parts.join("") + fails;
+  if (el.dataset.sig === sig) return;
+  el.dataset.sig = sig;
+  el.innerHTML = `<div class="glance-row">${parts.join(" ")}</div>${fails}`;
+  const btn = el.querySelector("[data-glance-build]");
+  if (btn) btn.onclick = async () => {
+    if (need.length > 1 && !confirm(`Build ${need.length} targets?\n\n${need.map(t => "• " + t.name + (t.node ? "  (on " + t.machine + ")" : "")).join("\n")}`)) return;
+    btn.disabled = true; btn.textContent = "Starting…";
+    const errs = [];
+    for (const t of need) {
+      try {
+        await api("POST", t.node ? `/api/peers/${encodeURIComponent(t.node)}/build/${encodeURIComponent(t.id)}` : `/build/${encodeURIComponent(t.id)}`, {});
+      } catch(e) { errs.push(`${t.name}: ${e.message}`); }
+    }
+    if (errs.length) alert("Some builds didn't start:\n" + errs.join("\n"));
+    refreshStatus(); loadProjectStatus(false);
+    try { loadPeers(true); } catch(e) {}
+  };
+}
+function renderGlances() {
+  document.querySelectorAll("[data-glance]").forEach(el => {
+    const g = groupById(el.dataset.glance); if (g) renderGlance(el, g);
+  });
 }
 
 // Opens ⚙ Project or + Target inside the project's section. Tapping the same
@@ -3178,6 +3447,8 @@ function toggleEdit(el, p) {
     <div class="toggle"><input type="checkbox" data-f="record_deploys" ${p.record_deploys?"checked":""}><label>Record device screens after a deploy <small class="hint">(the run that follows a build / Install: iOS Simulators and Android; not physical iPhones)</small></label></div>
     </div>
 
+    <div class="toggle"><input type="checkbox" data-f="debug_symbols" ${p.debug_symbols!==false?"checked":""}><label>Keep debug symbols with the download <small class="hint">(Android symbols.zip for Play / Meta, iOS dSYMs, Windows PDBs + Burst info; ⤓ Download zips them in)</small></label></div>
+
     <div class="ed-sec">Content / CCD</div>
     <div class="row">
       <div><label>CCD project id</label><input type="text" data-f="ccd_project_id" value="${esc(p.ccd_project_id)}"></div>
@@ -3929,7 +4200,7 @@ function allBuildRow(b) {
   const isBuild = !isDerivedRun(b);
   const actions = showActions ? `
     <div class="row" style="margin-top:8px;gap:6px">
-      ${isBuild && b.has_artifact ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>` : ""}
+      ${isBuild && b.has_artifact ? dlHtml(b, "sec") : ""}
       ${isBuild && canInstall(b) ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
       ${!isBuild || b.platform === "android" || b.platform === "windows" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
       ${steamBtnHtml(b)}
@@ -4108,7 +4379,7 @@ function renderBuildInfo(b, loading) {
     ? '<button data-a="log">● Watch live</button>'
     : `<button ${ok ? 'class="sec"' : ""} data-a="log">📄 View log</button>`);
   const isBuild = !isDerivedRun(b);   // install / distribute runs: see "Installed from"
-  if (isBuild && b.has_artifact) acts.push(`<a href="${esc(b.artifact_url)}"><button>⤓ Download</button></a>`);
+  if (isBuild && b.has_artifact) acts.push(dlHtml(b, ""));
   if (ok) {
     if (isBuild) {
       if (canInstall(b)) acts.push('<button class="sec" data-a="install">📲 Install</button>');
@@ -4502,7 +4773,7 @@ function historyRow(b, active) {
     <div class="logbar" data-noclick="1">
       <span>${isInstallable(b) ? "artifact ready" : ""}</span>
       <span>
-        ${isInstallable(b) ? `<a href="${b.artifact_url}"><button class="sec">⤓ Download</button></a>
+        ${isInstallable(b) ? `${dlHtml(b, "sec")}
           ${canInstall(b) ? '<button class="sec" data-a="install">📲 Install</button>' : ""}
           ${b.platform === "android" || b.platform === "windows" || b.sim ? "" : '<button class="sec" data-a="distribute">🚀 Distribute</button>'}
           ${steamBtnHtml(b)}` : ""}
@@ -4599,23 +4870,50 @@ function renderTargetProgress() {
     if (a) a.onclick = ev => { ev.preventDefault(); reattach(LIVE.current); };
   });
 }
-// Shown on every tab while a build runs here (hidden only under a dialog).
+// Shown on every tab while a build runs here or on a paired machine (hidden
+// only under a dialog): one row per machine that's building. This machine's
+// row jumps to its live log; another machine's opens its log on that machine.
+function curFloatRows() {
+  const rows = [];
+  const isLive = b => b && (b.state === "running" || b.state === "queued");
+  const cur = LIVE.current;
+  if (isLive(cur)) rows.push({ local: true, cur, q: (LIVE.queued || []).length, machine: "" });
+  let P = null;
+  try { P = PEER; } catch(e) {}     // declared further down; the first status poll can come first
+  if (P && P.list) for (const p of P.list.paired || []) {
+    const ov = P.ov[p.node_id];
+    if (!ov || ov.online === false || !isLive(ov.current)) continue;
+    rows.push({ local: false, cur: ov.current, q: (ov.queued || []).length, machine: ov.name || p.name,
+                base: ov.url || p.url });
+  }
+  return rows;
+}
 function renderCurFloat() {
-  const el = $("curFloat"), cur = LIVE.current;
-  const live = cur && (cur.state === "running" || cur.state === "queued");
+  const el = $("curFloat");
+  const rows = curFloatRows();
   const modalOpen = [...document.querySelectorAll(".modal")].some(m => m.style.display && m.style.display !== "none");
-  const show = live && !modalOpen;
+  const show = rows.length && !modalOpen;
   el.classList.toggle("show", !!show);
   document.body.classList.toggle("has-curfloat", !!show);
+  document.body.classList.toggle("has-curfloat-multi", !!show && rows.length > 1);
   if (!show) { el.dataset.sig = ""; return; }
-  const q = (LIVE.queued || []).length;
-  const sig = `${cur.id}|${cur.state}|${cur.avg_duration}|${q}`;
+  const sig = rows.map(r => `${r.machine}|${r.cur.id}|${r.cur.state}|${r.cur.avg_duration}|${r.q}`).join(";");
   if (el.dataset.sig === sig) return;
   el.dataset.sig = sig;
-  el.innerHTML = `<div class="cf-top"><span class="cf-name"><span class="running">●</span> ${
-      cur.source === "install" ? "Installing" : "Building"} ${esc(cur.project_name || "")}${
-      cur.version_label ? ` <span class="hint">${esc(cur.version_label)}</span>` : ""}</span>
-    <span class="cf-more">${q ? `+${q} queued · ` : ""}tap for the log ↓</span></div>${cur.state === "running" ? rowProgHtml(cur) : ""}`;
+  const many = rows.length > 1;
+  let me = "this machine";
+  try { me = (PEER.list && PEER.list.self && PEER.list.self.name) || me; } catch(e) {}
+  el.innerHTML = rows.map(r => {
+    const verb = r.cur.source === "install" ? "Installing" : r.cur.state === "queued" ? "Queued" : "Building";
+    const where = r.local ? (many ? `<span class="cf-host">${esc(me)}</span> ` : "") : `<span class="cf-host">🖥 ${esc(r.machine)}</span> `;
+    const more = (r.q ? `+${r.q} queued · ` : "") + (r.local ? "tap for the log ↓" : "log ↗");
+    const top = `<div class="cf-top"><span class="cf-name"><span class="running">●</span> ${where}${verb} ${esc(r.cur.project_name || "")}${
+        r.cur.version_label ? ` <span class="hint">${esc(r.cur.version_label)}</span>` : ""}</span>
+      <span class="cf-more">${more}</span></div>${r.cur.state === "running" ? rowProgHtml(r.cur) : ""}`;
+    return r.local ? `<div class="cf-row" data-cf-local>${top}</div>`
+      : `<a class="cf-row" href="${peerUrl(r.base, "/#build=" + encodeURIComponent(r.cur.id))}" target="_blank" rel="noopener"
+           title="Follow the live log on ${esc(r.machine)}">${top}</a>`;
+  }).join("");
 }
 // From another tab, go to Builds first: the live log is there.
 function curFloatOpen() {
@@ -4623,7 +4921,7 @@ function curFloatOpen() {
   if ($("paneBuilds").style.display === "none") $("mtBuilds").click();
   reattach(LIVE.current);
 }
-$("curFloat").onclick = curFloatOpen;
+$("curFloat").onclick = ev => { if (ev.target.closest("[data-cf-local]")) curFloatOpen(); };
 $("curFloat").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); curFloatOpen(); } };
 function reattach(b) {
   $("buildCard").style.display="block";
@@ -4655,6 +4953,7 @@ async function loadProjectStatus(refresh) {
     box.querySelectorAll("details").forEach((d, i) => { if (open[i] && !d.hasAttribute("data-sc")) d.open = true; });
     wireStatus(box.closest(".card"), p);
   }
+  renderGlances();
   // Re-poll sooner while a git check is in flight, otherwise every 20 s.
   const checking = Object.values(PSTATUS).some(s => s.checking || (s.steam_setup && s.steam_setup.checking));
   pstatusTimer = setTimeout(() => loadProjectStatus(false), checking ? 2500 : 20000);
@@ -4686,7 +4985,7 @@ function buildLine(b, okText) {
   if (b.commit_short) bits.push(`<span class="sha">${esc(b.commit_short)}</span>`);
   bits.push(esc(b.source));
   return `${icon} ${buildLink(b, okText || esc(b.state))} <span class="hint">· ${bits.join(" · ")}</span>${
-    b.has_artifact ? ` · <a href="${b.artifact_url}" title="Download the artifact">⤓</a>` : ""}`;
+    dlLinks(b)}`;
 }
 
 // Decide the two headline badges: build health and freshness.
@@ -6268,10 +6567,13 @@ async function loadPeers(force) {
     }));
   }
   renderPeers();
+  renderGlances();
+  fillDevHost();
   // Copied launch profiles may now show "changed there" (not while one is being typed in).
   if (!$("lpSection").contains(document.activeElement)) renderLaunchProfiles();
   setUnlockWaits(null);        // their unlock countdowns, next to this machine's
   if ($("paneSettings").style.display !== "none") renderMachines();
+  renderCurFloat();
 }
 
 function renderPeers() {
@@ -6373,7 +6675,7 @@ function peerBuildLine(base, b, label) {
   if (b.commit_short) bits.push(`<span class="sha">${esc(b.commit_short)}</span>`);
   return `<div>${label} ${icon} <a href="${peerUrl(base, "/#build=" + encodeURIComponent(b.id))}" target="_blank" rel="noopener"
     title="Open the log on that machine">${esc(b.state)} ↗</a> <span class="hint">· ${bits.join(" · ")}</span>${
-    b.has_artifact && b.artifact_url ? ` · <a href="${peerUrl(base, b.artifact_url)}" title="Download the artifact from that machine">⤓</a>` : ""}</div>`;
+    dlLinks(b, u => String(base || "").replace(/\/+$/, "") + u)}</div>`;
 }
 
 function peerCard(p, ov, t) {
@@ -6490,7 +6792,10 @@ $("mcAddrTok").addEventListener("keydown", e => { if (e.key === "Enter") $("mcAd
 $("mtSettings").addEventListener("click", () => loadPeers());
 document.addEventListener("visibilitychange", () => { if (!document.hidden) loadPeers(); });
 loadPeers(true);
-setInterval(() => loadPeers(), 5000);
+// Off the Builds / Launch tabs, still look every 15 s: the floating bar shows
+// the other machines' running builds on every tab.
+let PEER_TICK = 0;
+setInterval(() => { PEER_TICK++; loadPeers(!document.hidden && PEER_TICK % 3 === 0); }, 5000);
 
 refreshHost();
 setInterval(refreshHost, 3000);

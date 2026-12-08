@@ -150,8 +150,8 @@ SCHEMA = [
      "help": "Windows build machine: winget install Gyan.FFmpeg. Uses the frames-per-second and bit-rate settings above."},
     {"key": "windows_local_clients", "group": "Launch & deploy", "label": "Windows clients on this PC",
      "type": "int", "default": 4, "min": 0, "max": 16, "live": False,
-     "help": "Windows build machine: launch slots (win:1 …) for running several copies of a Windows build at once "
-             "from the Launch tab, each with its own args and log. 0 hides them. Restart to apply."},
+     "help": "Windows build machine: how many client slots (win:1 …) to start with, the first time. After that, "
+             "add and remove clients under Devices → + Sim / Emu → Windows client."},
 
     # ---- simulators & emulators --------------------------------------------
     {"key": "virtual_max_running", "group": "Simulators & emulators", "label": "Booted at once", "type": "int",

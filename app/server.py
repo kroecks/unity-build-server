@@ -104,6 +104,7 @@ from . import shipping
 from . import winlocal
 from . import notify as notifymod
 from . import mergeresolve
+from . import symbols as symbolsmod
 from .hostos import proc as hproc, Sig
 from .ui import INDEX_HTML
 
@@ -282,11 +283,19 @@ VIRTUAL = virtmod.VirtualDevices(virtmod.Config(
 ))
 # Windows client slots (win:1 … win:N) on a Windows build machine: launch
 # targets for this machine's own Windows builds (app/winlocal.py).
-WIN_CLIENTS = max(0, min(16, int(CFG.get("windows_local_clients", winlocal.DEFAULT_SLOTS))))
+# Created / removed from Devices → + Sim / Emu; the first time, seeded with
+# windows_local_clients slots so existing plans' win:1 … keep working.
+WIN_CLIENTS = winlocal.ClientStore(
+    Path(CFG.get("win_clients_path", str(DEVICES_PATH.parent / "win_clients.json"))).expanduser(),
+    seed=max(0, min(16, int(CFG.get("windows_local_clients", winlocal.DEFAULT_SLOTS)))))
+
+
+def _win_host_name() -> str:
+    return CFG.get("node_name") or os.environ.get("COMPUTERNAME") or "This PC"
 
 
 async def _virtual_and_local() -> list:
-    return (await VIRTUAL.list()) + winlocal.devices(WIN_CLIENTS, CFG.get("node_name") or os.environ.get("COMPUTERNAME") or "This PC")
+    return (await VIRTUAL.list()) + winlocal.devices(WIN_CLIENTS.list(), _win_host_name())
 
 
 DEVICES = devmod.DeviceStore(DEVICES_PATH, _adb_path, virtual=_virtual_and_local)
@@ -336,6 +345,7 @@ class Build:
     returncode: Optional[int] = None
     output_dir: str = ""
     artifact: str = ""          # path to the final .ipa/.app/archive, if produced
+    symbols: str = ""           # <output>/symbols/*-symbols.zip (dSYMs / Android symbols / PDBs), if any
     version: str = ""           # Unity bundleVersion, e.g. "1.4.2"
     build_number: str = ""      # the (auto-incremented) build number, e.g. "57"
     commit_sha: str = ""        # the git commit this build came from (short)
@@ -427,6 +437,10 @@ class Build:
         d["kind"] = build_kind(self)
         d["kind_label"] = build_kind_label(self)
         d["artifact_url"] = f"/artifact/{self.id}" if d["has_artifact"] else ""
+        d["has_symbols"] = bool(d["has_artifact"] and self.symbols and Path(self.symbols).exists())
+        d["symbols_url"] = f"/artifact/{self.id}/symbols" if d["has_symbols"] else ""
+        # The download with the symbols zipped in alongside the app.
+        d["bundle_url"] = f"/artifact/{self.id}/bundle" if d["has_symbols"] else ""
         # Human-friendly version label, e.g. "1.4.2 (57)". Empty if unknown.
         if self.version and self.build_number:
             d["version_label"] = f"{self.version} ({self.build_number})"
@@ -939,6 +953,8 @@ async def run_build(build: Build, project: Project) -> None:
         "UBS_BUILD_METHOD": build_method,
         # Android signing/output. Passwords come from host config, not the registry.
         "UBS_ANDROID_AAB": "1" if project.android_build_aab else "0",
+        # Android native debug symbols: public (Play / Meta upload), debugging, off.
+        "UBS_ANDROID_SYMBOLS": "public" if project.debug_symbols else "off",
         "UBS_KEYSTORE_PATH": str(Path(project.keystore_path).expanduser()) if project.keystore_path else "",
         "UBS_KEYSTORE_ALIAS": project.keystore_alias,
         "UBS_KEYSTORE_PASS": store_pass,
@@ -1165,6 +1181,10 @@ def finalize_build(build: Build, project: Optional[Project], rc: Optional[int],
                 build.commit_sha = str(info.get("commit_sha", "") or build.commit_sha)
         except Exception:
             pass
+        # Debug symbols (store / crash-report uploads), zipped next to the artifact.
+        if build.artifact and build.state == "success":
+            build.symbols = symbolsmod.collect(build.output_dir, platform, build.project_name,
+                                               build.build_number)
         # build-info.json is only written after Unity succeeds; commit.txt is
         # written right after the git sync, so failed builds still say which
         # commit they attempted.
@@ -3014,6 +3034,36 @@ async def api_peer_cancel(node_id: str, build_id: str, x_build_token: str = Head
     return res
 
 
+# A paired machine's device and Windows-client / simulator APIs, through this
+# server, so the Devices section can show and manage another machine's devices
+# (host dropdown) without the browser talking to it. Only these API families
+# pass; reads need no token here (like this server's own lists), changes do.
+PEER_PROXY_PREFIXES = ("devices", "virtual")
+
+
+@app.api_route("/api/peers/{node_id}/api/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
+async def api_peer_proxy(node_id: str, path: str, request: Request, x_build_token: str = Header(default="")):
+    first = path.split("/", 1)[0]
+    if first not in PEER_PROXY_PREFIXES or ".." in path.split("/"):
+        raise HTTPException(status_code=404, detail="not available through a paired machine")
+    if path.endswith("/screenshot"):
+        raise HTTPException(status_code=404, detail="use /api/peers/{node}/devices/{id}/screenshot")
+    if request.method != "GET":
+        _check_token(x_build_token)
+    body = await _json_body(request) if request.method in ("POST", "PATCH") else None
+    q = request.url.query
+    target = "/api/" + "/".join(urllib.parse.quote(seg, safe="") for seg in path.split("/")) + (f"?{q}" if q else "")
+    # Creating a simulator or a scan can take a while on the other machine.
+    timeout = 120 if first == "virtual" and request.method != "GET" else 30
+    try:
+        res = await PEERS.call(node_id, request.method, target, body, timeout=timeout)
+    except peersmod.PeerError as e:
+        raise _peer_http(e)
+    if request.method != "GET":
+        PEERS.forget_cache(node_id)
+    return res
+
+
 # A paired machine's launch runs, read through this server: the run card and
 # Playback show another machine's devices without the browser talking to it.
 # Readable without a token, like this server's own runs.
@@ -3313,7 +3363,8 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
                "default_launch_profile", "default_launches", "inherit", "group",
                "auto_build", "push_merge", "channel",
                "steam_content_dir", "steam_upload_script", "steam_clean_content",
-               "steam_app_id", "steam_branch", "ship_guard", "ship_require_new_version"}
+               "steam_app_id", "steam_branch", "ship_guard", "ship_require_new_version",
+               "debug_symbols"}
     fields = {k: v for k, v in body.items() if k in allowed}
     if "steam_app_id" in fields:
         fields["steam_app_id"] = str(fields["steam_app_id"] or "").strip()
@@ -3329,6 +3380,8 @@ async def api_edit(project_id: str, request: Request, x_build_token: str = Heade
             fields[k] = str(fields[k] or "").strip().strip('"')[:500]
     if "steam_clean_content" in fields:
         fields["steam_clean_content"] = bool(fields["steam_clean_content"])
+    if "debug_symbols" in fields:
+        fields["debug_symbols"] = bool(fields["debug_symbols"])
     if "inherit" in fields:
         inh = fields["inherit"]
         if not isinstance(inh, list) or any(k not in INHERITABLE_KEYS for k in inh):
@@ -3903,6 +3956,10 @@ async def api_virtual():
     x hardware profiles), where they're stored, and the boot slots."""
     opts = await asyncio.to_thread(VIRTUAL.options)
     await VIRTUAL.list()
+    # Windows clients: copies of this machine's own Windows builds (app/winlocal.py).
+    opts = {**opts, "windows": {"available": winlocal.IS_WINDOWS, "desktop": winlocal.has_desktop(),
+                                "count": len(WIN_CLIENTS.list()), "max": winlocal.MAX_CLIENTS,
+                                "host": _win_host_name()}}
     return {"options": opts, "capacity": VIRTUAL.capacity(),
             "idle_minutes": VIRTUAL.cfg.idle_minutes}
 
@@ -3922,7 +3979,7 @@ async def api_virtual_create(request: Request, x_build_token: str = Header(defau
         raise HTTPException(status_code=400, detail="count must be 1 to 8")
     made, errors = [], []
     for i in range(count):
-        n = name if i == 0 else (f"{name} {i + 1}" if plat == "ios" else f"{name}_{i + 1}")
+        n = name if i == 0 else (f"{name} {i + 1}" if plat in ("ios", "windows") else f"{name}_{i + 1}")
         try:
             if plat == "ios":
                 made.append(await VIRTUAL.create_sim(n, str(body.get("device_type") or ""),
@@ -3930,8 +3987,16 @@ async def api_virtual_create(request: Request, x_build_token: str = Header(defau
             elif plat == "android":
                 made.append(await VIRTUAL.create_avd(n, str(body.get("image") or ""),
                                                      str(body.get("profile") or "")))
+            elif plat == "windows":
+                if not winlocal.IS_WINDOWS:
+                    raise virtmod.VirtualError("Windows clients run on a Windows build machine")
+                try:
+                    rec = WIN_CLIENTS.add(n if name else "")
+                except ValueError as e:
+                    raise virtmod.VirtualError(str(e))
+                made.append(rec["id"])
             else:
-                raise virtmod.VirtualError("platform must be ios or android")
+                raise virtmod.VirtualError("platform must be ios, android or windows")
         except virtmod.VirtualError as e:
             errors.append(f"{n}: {e}")
             break
@@ -3976,14 +4041,21 @@ async def api_virtual_action(dev_id: str, request: Request, x_build_token: str =
 async def api_virtual_delete(dev_id: str, x_build_token: str = Header(default="")):
     """Delete a simulator / emulator and its data, and forget it everywhere."""
     _check_token(x_build_token)
-    _virtual_or_404(dev_id)
+    d = DEVICES.get(dev_id)
+    win = bool(d and d.get("kind") == winlocal.KIND) or (not d and dev_id.startswith(winlocal.PREFIX))
+    if not win:
+        _virtual_or_404(dev_id)
     busy = LAUNCH_RUNS.busy_devices()
     if dev_id in busy:
         raise HTTPException(status_code=409, detail=f"in use by launch run “{busy[dev_id]}” — stop it first")
-    try:
-        await VIRTUAL.delete(dev_id)
-    except virtmod.VirtualError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+    if win:
+        if not WIN_CLIENTS.remove(dev_id) and not d:
+            raise HTTPException(status_code=404, detail="no such Windows client")
+    else:
+        try:
+            await VIRTUAL.delete(dev_id)
+        except virtmod.VirtualError as e:
+            raise HTTPException(status_code=409, detail=str(e))
     DEVICES.forget(dev_id)
     LAUNCH_PLANS.drop_device(dev_id)
     GROUPS.drop_device(dev_id)
@@ -4245,6 +4317,7 @@ def _device_activity(dev_id: str) -> list[dict]:
         for e in r.get("entries") or []:
             if e.get("device") == dev_id and e.get("state") in launchruns.ACTIVE_ENTRY:
                 out.append({"kind": "run", "state": e.get("state"), "link": f"#run={r['id']}",
+                            "run_id": r["id"], "idx": e.get("idx"), "project_id": e.get("project_id"),
                             "text": f"{r.get('name') or 'launch run'}"
                                     + (f" — {e['note']}" if e.get("note") else "")})
     return out
@@ -4586,7 +4659,8 @@ def build_summary(p: Project) -> dict:
         d = b.public()
         return {k: d.get(k) for k in ("id", "state", "source", "created_at", "created_iso",
                                       "finished_at", "elapsed", "version_label", "commit_short",
-                                      "has_artifact", "artifact_url", "label", "returncode")}
+                                      "has_artifact", "artifact_url", "has_symbols", "symbols_url",
+                                      "label", "returncode")}
     return {"last": brief(last), "last_success": brief(last_ok),
             "running": brief(running), "queued": len(queued),
             "recent": {"success": sum(1 for b in recent if b.state == "success"), "total": len(recent)},
@@ -6079,6 +6153,33 @@ async def download_artifact(build_id: str):
                     z.write(f, f.relative_to(p.parent))
         return FileResponse(str(tmp), filename=tmp.name)
     return FileResponse(str(p), filename=p.name)
+
+
+def _symbols_of(build_id: str) -> tuple:
+    b = find_build(build_id)
+    if not b or not b.artifact or not Path(b.artifact).exists():
+        raise HTTPException(status_code=404, detail="no artifact for this build")
+    if not b.symbols or not Path(b.symbols).exists():
+        raise HTTPException(status_code=404, detail="this build has no debug symbols")
+    return b, Path(b.artifact), Path(b.symbols)
+
+
+@app.get("/artifact/{build_id}/symbols")
+async def download_symbols(build_id: str):
+    """The build's debug symbols zip on its own (Play / Meta / crash reporter upload)."""
+    _b, _art, sym = _symbols_of(build_id)
+    return FileResponse(str(sym), filename=sym.name, media_type="application/zip")
+
+
+@app.get("/artifact/{build_id}/bundle")
+async def download_bundle(build_id: str):
+    """The artifact and its symbols zip in one download."""
+    b, art, sym = _symbols_of(build_id)
+    import tempfile
+    stem = (art.stem if art.is_file() else art.name).replace(" ", "_")
+    dest = Path(tempfile.gettempdir()) / f"{b.id}-{stem}-with-symbols.zip"
+    path = await asyncio.to_thread(symbolsmod.bundle, art, sym, dest)
+    return FileResponse(path, filename=dest.name.split("-", 1)[1], media_type="application/zip")
 
 
 def _reject_derived(b: Build, what: str) -> None:

@@ -5,7 +5,8 @@ several times at once (host + clients, a VR client …) from the Launch tab.
 Each client is a "device" in the inventory, so launch plans, runs, logs,
 recording and Playback treat it like a phone:
 
-    id        win:1 … win:N  (N = windows_local_clients, default 4)
+    id        win:1 … win:N  (created / removed under Devices → + Sim / Emu;
+                             kept in win_clients.json, see ClientStore)
     kind      "win-local"    (platform "windows")
     transport "local"
 
@@ -74,17 +75,82 @@ def has_desktop() -> bool:
     return IS_WINDOWS and session_id() != 0
 
 
-def devices(slots: int, host_name: str = "This PC") -> list:
-    """The client slots as device-scan results (DeviceStore._apply format)."""
-    if not IS_WINDOWS or slots <= 0:
+MAX_CLIENTS = 16
+
+
+class ClientStore:
+    """The Windows clients this machine has: [{"id": "win:N", "name": ...}]
+    in win_clients.json. Created / removed from Devices → + Sim / Emu (and the
+    device panel's Delete) like simulators. The first time, it's seeded with
+    `seed` slots (the old windows_local_clients setting) so plans that use
+    win:1 … keep working."""
+
+    def __init__(self, path: Path, seed: int = DEFAULT_SLOTS):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._seed = max(0, min(int(seed), MAX_CLIENTS))
+
+    def _read(self) -> list:
+        import json
+        try:
+            with open(self.path) as f:
+                data = json.load(f)
+            return [c for c in data if isinstance(c, dict) and str(c.get("id", "")).startswith(PREFIX)] \
+                if isinstance(data, list) else []
+        except FileNotFoundError:
+            return [{"id": f"{PREFIX}{i}", "name": ""} for i in range(1, self._seed + 1)]
+        except (OSError, ValueError):
+            return []
+
+    def _write(self, data: list) -> None:
+        import json
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, self.path)
+
+    def list(self) -> list:
+        with self._lock:
+            return self._read()
+
+    def add(self, name: str = "") -> dict:
+        with self._lock:
+            data = self._read()
+            if len(data) >= MAX_CLIENTS:
+                raise ValueError(f"at most {MAX_CLIENTS} Windows clients")
+            used = {c["id"] for c in data}
+            n = next(i for i in range(1, MAX_CLIENTS * 4) if f"{PREFIX}{i}" not in used)
+            rec = {"id": f"{PREFIX}{n}", "name": " ".join(str(name or "").split())[:60]}
+            data.append(rec)
+            self._write(data)
+            return rec
+
+    def remove(self, dev_id: str) -> bool:
+        with self._lock:
+            data = self._read()
+            keep = [c for c in data if c["id"] != dev_id]
+            if len(keep) == len(data):
+                return False
+            self._write(keep)
+            return True
+
+
+def devices(clients, host_name: str = "This PC") -> list:
+    """The client slots as device-scan results (DeviceStore._apply format).
+    clients: a ClientStore's list(), or (older callers) a number of slots."""
+    if isinstance(clients, int):
+        clients = [{"id": f"{PREFIX}{i}", "name": ""} for i in range(1, max(0, min(clients, MAX_CLIENTS)) + 1)]
+    if not IS_WINDOWS or not clients:
         return []
     desk = has_desktop()
     state = "available" if desk else "no desktop (session 0) — headless clients only"
-    return [{"id": f"{PREFIX}{i}", "platform": "windows", "kind": KIND,
-             "model": "Windows client", "name_hint": f"{host_name} · client {i}",
+    return [{"id": c["id"], "platform": "windows", "kind": KIND,
+             "model": "Windows client",
+             "name_hint": c.get("name") or f"{host_name} · client {c['id'][len(PREFIX):]}",
              "online": True, "state": state, "transport": "local", "connection": "local",
              "virtual": True}
-            for i in range(1, max(0, min(int(slots), 16)) + 1)]
+            for c in clients]
 
 
 # --------------------------------------------------------------------------- #

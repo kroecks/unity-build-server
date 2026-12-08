@@ -47,6 +47,9 @@ public static class BuildScript
     ///   UBS_KEYSTORE_PATH    release keystore; blank = Unity debug keystore
     ///   UBS_KEYSTORE_ALIAS, UBS_KEYSTORE_PASS, UBS_KEY_ALIAS_PASS
     ///   UBS_BUNDLE_ID        expected package name (warned on mismatch only)
+    ///   UBS_ANDROID_SYMBOLS  public (default) | debugging | off — the
+    ///                        *.symbols.zip Unity writes next to the player,
+    ///                        for Play Console / Meta / crash reporters
     /// Passwords are set in memory only: Unity never serializes keystore/alias
     /// passwords into ProjectSettings, and the build server resets the tree
     /// every run, so nothing leaks into git.
@@ -66,6 +69,7 @@ public static class BuildScript
             EditorUserBuildSettings.buildAppBundle = aab;
             EditorUserBuildSettings.exportAsGoogleAndroidProject = false;  // want the binary, not a Gradle project
             ConfigureAndroidSigning(aab);
+            ConfigureAndroidSymbols(Env("UBS_ANDROID_SYMBOLS"));
             ApplyBuildNumber();
 
             var expected = Env("UBS_BUNDLE_ID");
@@ -226,6 +230,73 @@ public static class BuildScript
         PlayerSettings.Android.keyaliasName = alias;
         PlayerSettings.Android.keyaliasPass = keyPass;
         Debug.Log($"[BuildScript] Signing with keystore {Path.GetFileName(ks)}, alias '{alias}'.");
+    }
+
+    /// <summary>
+    /// Have Unity write the native debug symbols zip next to the .apk/.aab.
+    /// The API moved between Unity versions, so each one is tried by
+    /// reflection and the first that exists wins:
+    ///   Unity 6+:      UnityEditor.Android.UserBuildSettings.DebugSymbols.level / .format
+    ///   2021.1 – 2023: EditorUserBuildSettings.androidCreateSymbols (enum)
+    ///   2019 – 2020:   EditorUserBuildSettings.androidCreateSymbolsZip (bool)
+    /// </summary>
+    private static void ConfigureAndroidSymbols(string mode)
+    {
+        var want = string.IsNullOrEmpty(mode) ? "public" : mode.ToLowerInvariant();
+        bool on = want != "off";
+        // Enum member names differ: Public / Debugging / Disabled (2021+),
+        // SymbolTable / Full / None (Unity 6 DebugSymbolLevel).
+        string[] names = want == "off" ? new[] { "None", "Disabled" }
+            : want == "debugging" ? new[] { "Full", "Debugging" } : new[] { "SymbolTable", "Public" };
+        const System.Reflection.BindingFlags F = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static;
+        try
+        {
+            var u6 = Type.GetType("UnityEditor.Android.UserBuildSettings+DebugSymbols, UnityEditor.Android.Extensions");
+            var lvl = u6?.GetProperty("level", F);
+            if (lvl != null && lvl.CanWrite && TrySetEnum(lvl, names))
+            {
+                var fmt = u6.GetProperty("format", F);
+                if (fmt != null && fmt.CanWrite && fmt.PropertyType.IsEnum && on)
+                {
+                    // Flags enum: ask for the separate zip (keep whatever else is set).
+                    var cur = Convert.ToInt64(fmt.GetValue(null));
+                    if (Enum.GetNames(fmt.PropertyType).Contains("Zip"))
+                    {
+                        var zip = Convert.ToInt64(Enum.Parse(fmt.PropertyType, "Zip"));
+                        fmt.SetValue(null, Enum.ToObject(fmt.PropertyType, cur | zip));
+                    }
+                }
+                Debug.Log($"[BuildScript] Android debug symbols: {lvl.GetValue(null)} (Unity 6 API)");
+                return;
+            }
+            var mid = typeof(EditorUserBuildSettings).GetProperty("androidCreateSymbols", F);
+            if (mid != null && mid.CanWrite && TrySetEnum(mid, names))
+            {
+                Debug.Log($"[BuildScript] Android debug symbols: {mid.GetValue(null)}");
+                return;
+            }
+            var old = typeof(EditorUserBuildSettings).GetProperty("androidCreateSymbolsZip", F);
+            if (old != null && old.CanWrite)
+            {
+                old.SetValue(null, on);
+                Debug.Log($"[BuildScript] Android debug symbols zip: {(on ? "on" : "off")}");
+                return;
+            }
+            Debug.Log("[BuildScript] This Unity version has no Android symbols setting; skipped.");
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning($"[BuildScript] Could not set Android debug symbols: {e.Message}");
+        }
+    }
+
+    private static bool TrySetEnum(System.Reflection.PropertyInfo prop, string[] names)
+    {
+        if (!prop.PropertyType.IsEnum) return false;
+        var have = Enum.GetNames(prop.PropertyType);
+        foreach (var n in names)
+            if (have.Contains(n)) { prop.SetValue(null, Enum.Parse(prop.PropertyType, n)); return true; }
+        return false;
     }
 
     // PlayerSettings.iOS.simulatorSdkArchitecture exists only in newer Unity

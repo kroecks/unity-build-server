@@ -286,6 +286,32 @@ class TwoServers(unittest.TestCase):
         else:
             self.assertEqual(st, 200, r)
 
+    def test_3b_devices_through_the_paired_machine(self):
+        """The Devices section's host dropdown: the PC's devices, read and
+        renamed from the Mac's page, through the Mac."""
+        self.pair()
+        pc = self.pid["pc"]
+        st, r = _req("GET", f"{self.url['mac']}/api/peers/{pc}/api/devices?refresh=1")
+        self.assertEqual(st, 200, r)
+        quest = next(d for d in r["devices"] if d.get("kind") == "quest")
+        # Changes need the Mac's token.
+        st, _ = self.mac("PATCH", f"/api/peers/{pc}/api/devices/{quest['id']}", {"name": "Lab Quest"}, token="")
+        self.assertEqual(st, 401)
+        st, r = self.mac("PATCH", f"/api/peers/{pc}/api/devices/{quest['id']}", {"name": "Lab Quest"})
+        self.assertEqual(st, 200, r)
+        st, r = _req("GET", self.url["pc"] + "/api/devices")
+        self.assertEqual(next(d for d in r["devices"] if d["id"] == quest["id"])["name"], "Lab Quest")
+        self.mac("PATCH", f"/api/peers/{pc}/api/devices/{quest['id']}", {"name": quest["name"]})   # later tests use its name
+        # What it can create (simulators / emulators / Windows clients) comes through too.
+        st, r = _req("GET", f"{self.url['mac']}/api/peers/{pc}/api/virtual")
+        self.assertEqual(st, 200, r)
+        self.assertIn("windows", r["options"])
+        # Only the device families pass.
+        st, _ = _req("GET", f"{self.url['mac']}/api/peers/{pc}/api/projects")
+        self.assertEqual(st, 404)
+        st, _ = self.mac("POST", f"/api/peers/{pc}/api/settings", {})
+        self.assertEqual(st, 404)
+
     def test_4_new_token_is_handed_over(self):
         self.pair()
         st, _ = _req("PUT", self.url["pc"] + "/api/settings", self.tok["pc"], {"build_token": {"set": "tokPc2"}})

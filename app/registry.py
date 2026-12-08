@@ -70,6 +70,9 @@ class Project:
     # come from host config (config.json "android_keystores"), like the ASC key.
     # Blank keystore_path = Unity's debug keystore (fine for sideloading/Quest dev).
     android_build_aab: bool = False     # True = .aab (Play Store), False = .apk (adb / Quest)
+    # Keep the build's debug symbols (Android symbols.zip, iOS dSYMs, Windows
+    # PDBs) in <output>/symbols/ and offer them with the download.
+    debug_symbols: bool = True
     keystore_path: str = ""             # absolute path on the mini, e.g. ~/keys/game.keystore
     keystore_alias: str = ""
     # Version-code conflicts with what's already on a device (Android refuses
@@ -244,6 +247,7 @@ INHERITABLE = [
     ("default_launch_profile", "Default launch profile", "profile", ""),
     ("webhook_deploys", "Install to default devices after git-push builds", "bool", ""),
     ("record_deploys", "Record device screens after a deploy", "bool", ""),
+    ("debug_symbols", "Keep debug symbols with the download", "bool", ""),
     ("reclaim_disk", "Uninstall other Unity versions to save space", "bool", ""),
     ("clean_ignored", "git clean -fdx (nukes Library/)", "bool", ""),
     ("auto_distribute", "Auto-upload webhook builds to TestFlight", "bool", "ios"),

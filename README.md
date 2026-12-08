@@ -53,9 +53,37 @@ saved by the service in `config/projects.json` — still no script editing.
 A running build shows a progress bar (elapsed vs. that target's average) on its
 target's row, and a **current build** bar stays at the bottom of the page on
 every tab for as long as it runs; tap it for the live log (it switches to
-Builds). A paired machine's running build (and its queue) shows under that
-machine's header in the Builds tab, with its progress bar, even with its
-targets collapsed.
+Builds). The bar has one row per machine that's building: paired machines'
+running builds show there too (checked every 15 s off the Builds / Launch
+tabs), and their row opens the live log on that machine. A paired machine's
+running build (and its queue) also shows under that machine's header in the
+Builds tab, with its progress bar, even with its targets collapsed.
+
+**A project at a glance.** Under each project's header in the Builds tab:
+**✓ X/Y up to date** (targets with a successful build of what's on origin,
+counting the same repo's targets on paired machines), a **▶ Build** button
+for every target that isn't (never built, last build failed, or behind
+origin; a Windows target on the Mac is left to the PC), and each target whose
+last build failed with a link to its log. "nothing to do" when it's all green.
+
+### Debug symbols (on by default)
+
+Each successful build keeps its debug symbols in `<output>/symbols/`, and
+**⤓ Download + symbols** gives you the app and its symbols in one zip
+(**app only** and **🐞 symbols** are next to it):
+
+- **Android / Quest:** Unity's `*.symbols.zip` (BuildScript turns on
+  *Create symbols.zip* at the *Public* level, whatever the Unity version).
+  Upload it in Play Console → App bundle explorer → Downloads → Native debug
+  symbols, or to Meta's dashboard / your crash reporter.
+- **iOS:** the `.dSYM`s inside the build's `.xcarchive`, zipped.
+- **Windows:** the player's `.pdb` files (IL2CPP's `GameAssembly.pdb` is in
+  the `*_BackUpThisFolder_ButDontShipItWithYourGame` folder) and the
+  `*_BurstDebugInformation_DoNotShip` folder. Neither ships to Steam.
+
+Turn it off per target (or project) with Edit → *Keep debug symbols with the
+download*. API: `GET /artifact/{build}/symbols`, `GET /artifact/{build}/bundle`;
+builds carry `has_symbols`, `symbols_url`, `bundle_url`.
 
 ### Deploy logs (on by default)
 
@@ -385,9 +413,17 @@ Steam** (see [Steam](#steam-uploads)).
 
 ### Windows clients on the build PC
 
-On a Windows build machine the device list has **client slots**, `win:1` …
-`win:4` ("<PC> · client 1" …; `windows_local_clients` in ⚙ Settings, 0 hides
-them). Put several in a launch plan with a Windows target and **▶ Launch**
+On a Windows build machine the device list has **Windows clients**, `win:1`,
+`win:2` … Add one under **Devices → + Sim / Emu → Windows client** (just a
+name, e.g. *Host*, *Client 2*), and remove it with ✕ on its row or **Remove
+this client** in its panel. They're kept in `config/win_clients.json`; the
+first time, it starts with `windows_local_clients` (default 4) so older plans
+keep working.
+
+**▶ Open** in a client's device panel runs a Windows target's newest
+successful build there (a one-entry launch run: its log is on the Launch tab),
+and **■ Close** closes it. There's no Install: the player runs from the
+build's own folder. Put several in a launch plan with a Windows target and **▶ Launch**
 runs that many copies of the build side by side. Each slot is its own row, so
 each copy gets its own launch profile or args: `-host` on one, `-client` on
 another, `-vrmode OpenXR` on a third.
@@ -567,6 +603,14 @@ the PC appear together.
   the new one to the machines it's paired with.
 - A paired machine whose address changes (DHCP) is followed automatically while
   discovery can see it. Otherwise pair it again by address.
+
+**Devices of another machine.** With a machine paired, the Devices header has
+a machine dropdown: pick it to list *its* devices on this page, rename or
+forget them, pair a WiFi headset to it, and create its simulators /
+emulators / Windows clients with + Sim / Emu. Tapping one of its devices opens
+that machine's page for the full device panel. This goes through
+`/api/peers/{id}/api/devices…` and `/api/peers/{id}/api/virtual…` (reads with
+no token, changes with this machine's).
 
 Each machine's header shows **✓ X/Y succeeding** (targets whose last build
 succeeded, of those with one); each target shows its last 10 builds' success

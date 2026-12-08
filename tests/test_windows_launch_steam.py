@@ -303,3 +303,40 @@ class WindowsClientRuns(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsClientStore(unittest.TestCase):
+    """Windows clients are created / removed like simulators (winlocal.ClientStore)."""
+
+    def setUp(self):
+        import tempfile
+        self.path = Path(tempfile.mkdtemp(prefix="ubs-wc-")) / "win_clients.json"
+
+    def test_first_run_is_seeded_from_the_old_slot_count(self):
+        st = winlocal.ClientStore(self.path, seed=2)
+        self.assertEqual([c["id"] for c in st.list()], ["win:1", "win:2"])
+        self.assertFalse(self.path.exists())          # nothing written until a change
+
+    def test_add_takes_the_first_free_id_and_keeps_the_name(self):
+        st = winlocal.ClientStore(self.path, seed=3)
+        self.assertTrue(st.remove("win:2"))
+        rec = st.add("  Host   one ")
+        self.assertEqual(rec, {"id": "win:2", "name": "Host one"})
+        self.assertEqual(st.add("")["id"], "win:4")
+        self.assertEqual(len(winlocal.ClientStore(self.path, seed=0).list()), 4)   # persisted
+
+    def test_remove_all_stays_empty(self):
+        st = winlocal.ClientStore(self.path, seed=1)
+        st.remove("win:1")
+        self.assertEqual(winlocal.ClientStore(self.path, seed=4).list(), [])
+        self.assertFalse(st.remove("win:9"))
+
+    def test_cap(self):
+        st = winlocal.ClientStore(self.path, seed=winlocal.MAX_CLIENTS)
+        with self.assertRaises(ValueError):
+            st.add("one too many")
+
+    def test_devices_use_the_names(self):
+        with mock.patch.object(winlocal, "IS_WINDOWS", True), mock.patch.object(winlocal, "has_desktop", return_value=True):
+            ds = winlocal.devices([{"id": "win:3", "name": "Host"}, {"id": "win:5", "name": ""}], "PC")
+        self.assertEqual([(d["id"], d["name_hint"]) for d in ds], [("win:3", "Host"), ("win:5", "PC · client 5")])
