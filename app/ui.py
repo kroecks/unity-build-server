@@ -36,7 +36,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .scr-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px; margin:6px 0; }
   .scr-tile { background:#151922; border:1px solid #2a3040; border-radius:10px; padding:6px; cursor:pointer;
               display:flex; flex-direction:column; gap:4px; min-width:0; }
-  .scr-tile img { width:100%; aspect-ratio:9/16; object-fit:contain; background:#000; border-radius:6px; }
+  .scr-tile img { width:100%; aspect-ratio:var(--ar, 9/16); object-fit:contain; background:#000; border-radius:6px; }
+  .scr-tile.wide { grid-column:span 2; }       /* a landscape screen gets two columns */
   .scr-tile .scr-name { font-weight:600; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .scr-tile .scr-sub { font-size:11px; opacity:.7; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .scr-tile.stale img { opacity:.45; }
@@ -412,13 +413,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pb-spin { position:absolute; top:50%; left:50%; margin:-17px 0 0 -17px; z-index:4; display:none; }
   /* ---- playback view ---- */
   .pb-box { position:relative; max-width:1500px !important; width:97vw; max-height:95vh; display:flex; flex-direction:column; gap:8px; }
-  .pb-tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; overflow:auto; min-height:0; flex:1 1 auto; }
-  .pb-tile { background:#0b0d12; border:2px solid #222733; border-radius:10px; overflow:hidden; display:flex; flex-direction:column; min-width:0; transition:border-color .15s; }
+  /* Tiles share a row's width in proportion to their video's aspect ratio (--ar,
+     set from the video itself), so a row's tiles are the same height whatever
+     mix of portrait and landscape it holds; --pb-h caps that height. */
+  .pb-tiles { --pb-h:min(44vh, 520px); display:flex; flex-wrap:wrap; justify-content:center; align-items:flex-start;
+              gap:8px; overflow:auto; min-height:0; flex:1 1 auto; }
+  .pb-tile { --ar:9/16; flex:var(--ar-n, .5625) 1 calc(200px * var(--ar-n, .5625) + 4px); max-width:calc(var(--pb-h) * var(--ar-n, .5625) + 4px);
+            background:#0b0d12; border:2px solid #222733; border-radius:10px; overflow:hidden; display:flex; flex-direction:column; min-width:0; transition:border-color .15s; }
   .pb-tile.hot { border-color:#ef4444; }
   .pb-tile.hot.warn { border-color:#f59e0b; }
   .pb-tile-h { display:flex; justify-content:space-between; gap:6px; padding:4px 8px; font-size:12px; background:#151820; }
   .pb-tile-h b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .pb-vid { position:relative; background:#000; display:flex; align-items:center; justify-content:center; height:min(44vh, 520px); }
+  .pb-vid { position:relative; background:#000; display:flex; align-items:center; justify-content:center; width:100%; aspect-ratio:var(--ar); max-height:var(--pb-h); }
   .pb-vid video, .pb-vid img { width:100%; height:100%; object-fit:contain; display:block; }
   .pb-vid img { position:absolute; inset:0; display:none; }
   #pbLive.on { background:#b91c1c; color:#fff; }
@@ -466,7 +472,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pb-log .now { background:#1e3a8a66; }
   .pb-log .k-err { color:#fdba74; } .pb-log .k-exc { color:#fca5a5; } .pb-log .k-crash { color:#ff6b81; font-weight:700; }
   .pb-log .hid { color:#6b7280; font-style:italic; }
-  @media (max-width:700px){ .pb-vid { height:30vh; } pre.pb-log { height:18vh; } .pb-tiles { grid-template-columns:repeat(2, 1fr); } }
+  @media (max-width:700px){ .pb-tiles { --pb-h:30vh; } pre.pb-log { height:18vh; } }
   /* "Unlock the device" countdown: pinned to the bottom of the screen while a
      deploy waits for a locked device; the bar drains to the lockout. */
   .unlock-wrap { position:fixed; left:0; right:0; bottom:12px; z-index:900; display:flex;
@@ -6577,6 +6583,10 @@ async function scrTick() {
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
       const url = URL.createObjectURL(await r.blob());
       const img = t.el.querySelector("img"), old = t.url;
+      img.onload = () => {
+        const w = img.naturalWidth, h = img.naturalHeight;
+        if (w > 0 && h > 0) { t.el.style.setProperty("--ar", `${w} / ${h}`); t.el.classList.toggle("wide", w > h); }
+      };
       img.src = url; t.url = url; t.at = Date.now();
       if (old) URL.revokeObjectURL(old);
       t.el.classList.remove("stale"); t.err = "";
@@ -7605,8 +7615,24 @@ function pbBuildTiles() {
       <div class="pb-vid"><video muted playsinline preload="auto"></video><img alt=""><span class="pb-age"></span>
         <div class="pb-ov"></div><span class="spin big pb-spin"></span><div class="pb-hot"></div></div>`;
     d.onclick = () => pbSelect(e.idx);
+    // Until a frame arrives, guess: Windows clients are windows (landscape), devices portrait.
+    pbSetAspect(d, e.kind === "win-local" ? 16 : 9, e.kind === "win-local" ? 9 : 16);
+    const v = d.querySelector("video"), img = d.querySelector("img");
+    // "resize" fires when the frame size changes mid-recording (the phone rotated).
+    const fromVid = () => pbSetAspect(d, v.videoWidth, v.videoHeight);
+    v.addEventListener("loadedmetadata", fromVid); v.addEventListener("resize", fromVid);
+    img.addEventListener("load", () => pbSetAspect(d, img.naturalWidth, img.naturalHeight));
     box.appendChild(d);
   }
+}
+// Size a tile to its video's shape (width:height); ignores a zero size (no frame yet).
+function pbSetAspect(el, w, h) {
+  if (!(w > 0 && h > 0)) return;
+  const r = w / h;
+  if (el.dataset.ar && Math.abs(+el.dataset.ar - r) < 0.01) return;
+  el.dataset.ar = r;
+  el.style.setProperty("--ar", `${w} / ${h}`);
+  el.style.setProperty("--ar-n", r.toFixed(4));
 }
 function pbSelect(idx) {
   PB.sel = idx; PB.logKey = ""; PB.chunk = null;
