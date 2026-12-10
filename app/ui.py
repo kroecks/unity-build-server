@@ -515,6 +515,29 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .tprog { margin-top:6px; }
   .tprog .tp-head { font-size:12px; display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
   .tprog .tp-head a { font-size:12px; }
+  /* ---- Finished-build notifications (side stack) -------------------------
+     One card per build this page watched finish; stays until dismissed. */
+  #doneStack { position:fixed; top:84px; right:12px; z-index:45; width:320px; max-width:calc(100vw - 24px);
+               display:flex; flex-direction:column; gap:8px; pointer-events:none; }
+  #doneStack:empty { display:none; }
+  .dn { pointer-events:auto; background:#111827; border:1px solid #2a2f3a; border-left:4px solid #22c55e;
+        border-radius:10px; padding:9px 10px 10px 12px; box-shadow:0 6px 24px rgba(0,0,0,.55);
+        font-size:13px; animation:dnIn .25s ease-out; }
+  .dn[data-st="failed"], .dn[data-st="interrupted"] { border-left-color:#ef4444; }
+  .dn[data-st="cancelled"] { border-left-color:#6b7280; }
+  @keyframes dnIn { from { opacity:0; transform:translateX(24px); } to { opacity:1; transform:none; } }
+  .dn-head { display:flex; align-items:center; gap:6px; }
+  .dn-head .dn-name { font-weight:600; font-size:14px; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .dn-head .dn-x { padding:0 6px; font-size:14px; background:transparent; opacity:.6; line-height:1.4; }
+  .dn-head .dn-x:hover { opacity:1; }
+  .dn-meta { display:flex; flex-wrap:wrap; gap:4px 6px; margin-top:5px; align-items:center; }
+  .dn-meta .hint { font-size:12px; }
+  .dn-acts { display:flex; gap:6px; margin-top:8px; }
+  .dn-acts button { flex:1; padding:6px 8px; font-size:13px; border-radius:8px; }
+  .dn-clear { pointer-events:auto; align-self:flex-end; padding:3px 10px; font-size:12px; border-radius:8px;
+              background:#1f2937; opacity:.85; }
+  @media (max-width:740px) { #doneStack { top:8px; right:8px; left:8px; width:auto; max-width:none; } }
+
   /* ---- Wide screens ---------------------------------------------------
      Below 1100px the page is the phone layout: one 720px column. Wider than
      that, the page uses the whole window: projects sit side by side (at least
@@ -555,6 +578,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="cur-float" id="curFloat" role="button" tabindex="0" title="Builds running here and on paired machines"></div>
     <div id="unlockWrap" style="display:contents" aria-live="polite"></div>
   </div>
+  <div id="doneStack" aria-live="polite"></div>
   <h1>Unity build machine <span class="hint" id="nodeName" style="font-weight:400"></span></h1>
 
   <div id="hostBar" class="hostbar" role="button" tabindex="0" aria-expanded="false"
@@ -4422,6 +4446,74 @@ function tickUnlock() {
 // tab doesn't flicker as the status poll and the peers refresh take turns.
 function setTitle(t) { if (document.title !== t) document.title = t; }
 
+// ---- finished-build notifications --------------------------------------- //
+// Every status poll lists the running + queued builds. A build this page saw
+// live that has dropped off that list has finished: show a card on the side
+// (project, platform, how long it took, Log / Launch) until it's dismissed.
+// The first poll only seeds what's live, so a reload doesn't replay old builds.
+const DONE = { live: null, list: [] };     // live: ids running/queued last poll
+const DONE_MAX = 6;
+function doneWatch(st) {
+  const now = new Set([st.current, ...(st.queued || [])].filter(Boolean).map(b => b.id));
+  const was = DONE.live; DONE.live = now;
+  if (!was) return;
+  for (const id of was) {
+    if (now.has(id) || DONE.list.some(n => n.b.id === id)) continue;
+    const hit = (st.history || []).find(b => b.id === id);
+    if (hit) doneAdd(hit);
+    else api("GET", `/api/builds/${encodeURIComponent(id)}`).then(b => {
+      if (b && !["running", "queued"].includes(b.state)) doneAdd(b);
+    }).catch(() => {});
+  }
+}
+function doneAdd(b) {
+  if (DONE.list.some(n => n.b.id === b.id)) return;
+  DONE.list.unshift({ b, at: Date.now() });
+  DONE.list = DONE.list.slice(0, DONE_MAX);
+  renderDone();
+}
+function doneCanLaunch(b) {
+  if (b.state !== "success" || isDerivedRun(b) || b.sim) return false;
+  const t = PROJS.find(p => p.id === b.project_id);
+  return !!(t && !t.onboard_state);
+}
+function doneTitle(b) {
+  const verb = { install: "Install", distribute: "Upload", steam: "Steam upload" }[b.source];
+  const what = { success: verb ? `${verb} done` : "Build succeeded", failed: verb ? `${verb} failed` : "Build failed",
+                 cancelled: "Cancelled", interrupted: "Interrupted" }[b.state] || b.state;
+  return what;
+}
+function renderDone() {
+  const box = $("doneStack"); if (!box) return;
+  box.innerHTML = DONE.list.map(({ b }) => {
+      const plat = PLAT_LABEL[b.platform] || b.platform || "";
+      return `<div class="dn" data-st="${esc(b.state)}" data-dn="${esc(b.id)}">
+        <div class="dn-head"><span class="${esc(b.state)}">${ICON[b.state] || "•"}</span>
+          <span class="dn-name" title="${esc(b.project_name)}">${esc(b.project_name || "Build")}</span>
+          <button class="dn-x" data-dn-x title="Dismiss" aria-label="Dismiss">✕</button></div>
+        <div class="dn-meta">
+          ${plat ? `<span class="badge">${esc(plat)}${b.sim ? " Sim" : ""}</span>` : ""}
+          <span class="badge" title="Build duration">⏱ ${b.elapsed != null ? esc(fmtDur(b.elapsed)) : "—"}</span>
+          <span class="hint">${esc(doneTitle(b))}${b.version_label ? " · " + esc(b.version_label) : ""}</span>
+        </div>
+        <div class="dn-acts">
+          <button class="sec" data-dn-log>📄 Logs</button>
+          ${doneCanLaunch(b) ? `<button data-dn-launch>▶ Launch</button>` : ""}
+        </div></div>`;
+    }).join("") + (DONE.list.length > 1 ? `<button class="dn-clear" data-dn-clear>Clear all (${DONE.list.length})</button>` : "");
+  const byId = id => (DONE.list.find(n => n.b.id === id) || {}).b;
+  const drop = id => { DONE.list = DONE.list.filter(n => n.b.id !== id); renderDone(); };
+  box.querySelectorAll("[data-dn]").forEach(el => {
+    const id = el.dataset.dn, b = byId(id);
+    el.querySelector("[data-dn-x]").onclick = () => drop(id);
+    el.querySelector("[data-dn-log]").onclick = () => { switchMain("builds"); viewLog(b); };
+    const lb = el.querySelector("[data-dn-launch]");
+    if (lb) lb.onclick = () => qlOpen({ target: b.project_id, build: b.id });
+  });
+  const clr = box.querySelector("[data-dn-clear]");
+  if (clr) clr.onclick = () => { DONE.list = []; renderDone(); };
+}
+
 async function refreshStatus() {
   let st;
   try { st = await (await fetch("/status")).json(); } catch(e){ return; }
@@ -4434,6 +4526,7 @@ async function refreshStatus() {
       + `Builds and saves may fail. Delete old build outputs under output_root.`;
   } else { dw.style.display = "none"; }
   LIVE = { current: st.current, queued: st.queued || [] };
+  doneWatch(st);
   renderTargetProgress();
   renderCurFloat();
   const wrap = $("history"); wrap.innerHTML = "";
@@ -6226,7 +6319,7 @@ function qlOpen(opts) {
   let node = home;
   let tsel = seed ? seed.id : (targetsOn(home).length === 1 ? targetsOn(home)[0].id : "*");
   const picked = new Set(), over = new Map();   // ticked device ids; "*" mode per-device target picks
-  let build = "", showOff = false, res = {};
+  let build = opts.build || "", showOff = false, res = {};
   const lp0 = seed && !home ? lpByName(seed.default_launch_profile || (grp && (grp.settings || {}).default_launch_profile) || "") : null;
   let row = { choice: lp0 ? lp0.name : "", args: "", awake: lp0 ? lp0.keep_awake_minutes || 0 : 0 };
   const settings = qlLoadSettings();
