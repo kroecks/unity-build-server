@@ -184,6 +184,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   /* ⚙ Edit / ⧉ Duplicate next to a target's Build: same height, icon only. */
   .head-btns { display:flex; gap:6px; flex:0 0 auto; align-items:center; }
   button.icon-btn { padding:8px 11px; flex:0 0 auto; font-size:15px; line-height:1.2; min-width:38px; }
+  /* ▶ Launch on target cards: just ▶ on a phone, so the target's name keeps its room */
+  @media (max-width:560px){ .ql-lbl { display:none; } [data-act="launch"]:has(.ql-lbl) { padding:8px 11px; min-width:38px; } }
   .peer-card .pc-btns button.icon-btn { padding:7px 10px; }
   .sum-badges { margin-top:6px; display:flex; flex-wrap:wrap; gap:4px; }
   .sum-badges [data-sumbadges] { display:contents; }
@@ -966,6 +968,49 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="btn-row">
       <button class="danger" id="lmRemove" style="flex:0 0 auto; display:none">Remove</button>
       <button id="lmGo">Add</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="qlModal" style="display:none">
+  <div class="modal-box">
+    <div class="proj-head">
+      <b id="qlTitle">Launch</b>
+      <button class="sec" id="qlClose" style="padding:6px 10px" aria-label="Close">✕</button>
+    </div>
+    <div class="meta">An ad-hoc launch run — nothing is saved as a plan. “Add to manifest” moves these devices to the Launch tab instead.</div>
+    <div id="qlNodeWrap" style="display:none">
+      <label for="qlNode">Machine</label>
+      <select id="qlNode"></select>
+    </div>
+    <label for="qlTarget">Target</label>
+    <select id="qlTarget"></select>
+    <div class="meta" id="qlTargetNote"></div>
+    <div class="logbar" style="margin-top:12px">
+      <b style="opacity:1">Devices <span class="hint" id="qlDevCount"></span></b>
+      <span><button class="sec" id="qlShowOff" style="padding:4px 10px; font-size:12px; display:none"></button></span>
+    </div>
+    <div id="qlDevices"></div>
+    <div id="qlBuildWrap">
+      <label for="qlBuild">Build</label>
+      <select id="qlBuild"></select>
+    </div>
+    <label>Launch</label>
+    <div id="qlLaunch"></div>
+    <details class="ln-set" id="qlSettings" style="margin-top:10px">
+      <summary style="cursor:pointer; font-size:13px; opacity:.85">Run settings · <span id="qlSetSum"></span></summary>
+      <label for="qlTimeout">Auto-stop after (minutes)</label>
+      <input id="qlTimeout" type="number" min="1" max="720" step="1" value="30" style="width:110px">
+      <label class="toggle"><input type="checkbox" id="qlInstall"> Install the build first <small class="hint">(untick: launch what's already on each device)</small></label>
+      <label class="toggle"><input type="checkbox" id="qlCapture"> Capture each device's log</label>
+      <label class="toggle"><input type="checkbox" id="qlStopApps"> Stop the apps when the run ends</label>
+      <label class="toggle"><input type="checkbox" id="qlRecord"> Record each device's screen <small class="hint">(simulators, emulators, Android devices)</small></label>
+      <label class="toggle"><input type="checkbox" id="qlShutVirt"> Shut down the simulators / emulators it booted</label>
+    </details>
+    <div class="meta" id="qlErr" style="color:#fca5a5; white-space:pre-wrap"></div>
+    <div class="btn-row">
+      <button class="sec" id="qlToManifest" title="Put these devices in the Launch tab's manifest (to save as a plan or combine with others)">Add to manifest</button>
+      <button id="qlGo">▶ Launch</button>
     </div>
   </div>
 </div>
@@ -2709,6 +2754,7 @@ function projectSection(g, items) {
         <span class="caret">▸</span> ${esc(g ? g.name : "Other targets")}
         <span class="hint" style="font-weight:400">${plural(items.length, "target")} · ${nb} branch${nb === 1 ? "" : "es"}</span></button>
       ${g ? `<span class="sec-tools">
+        ${items.some(p => !p.onboard_state) ? `<button class="sec" data-act="launch" title="Launch ${esc(g.name)} on devices you pick — pick a target or let each device use its own">▶ Launch</button>` : ""}
         <button class="sec" data-act="gset" title="Settings its targets share, debug-only defines, and its devices">⚙ Project</button>
         <button class="sec" data-act="addt" title="Another build of this repo: a new branch, or another configuration of a branch (dev / release / Quest …)">+ Target</button>
       </span>` : ""}
@@ -2748,6 +2794,8 @@ function projectSection(g, items) {
   if (g) {
     sec.querySelector('[data-act="gset"]').onclick = () => openGroupPanel("settings", g);
     sec.querySelector('[data-act="addt"]').onclick = () => openGroupPanel("target", g);
+    const lb = sec.querySelector('[data-act="launch"]');
+    if (lb) lb.onclick = () => qlOpen({ group: g.id });
   }
   return sec;
 }
@@ -3440,6 +3488,7 @@ function projectCard(p) {
       <span class="head-btns">
         <button class="sec icon-btn" data-act="edit" title="Edit this target's settings" aria-label="Edit">⚙</button>
         ${groupById(p.group) ? `<button class="sec icon-btn" data-act="dup" title="Duplicate: a new target starting as a copy of this one (e.g. a release build next to this dev one)" aria-label="Duplicate">⧉</button>` : ""}
+        <button class="sec" data-act="launch" title="Launch ${esc(p.name)} on devices you pick (an ad-hoc launch run)" aria-label="Launch">▶<span class="ql-lbl"> Launch</span></button>
         <button data-act="build" class="build-btn" ${needs.length || releaseClash(p).length || p.host_block ?"disabled":""}
           ${p.host_block ? `title="${esc(p.host_block)}"` : releaseClash(p).length ? `title="Release target with debug-only defines: ${esc(releaseClash(p).join(", "))}"` : ""}>Build${needs.length?" (configure first)":""}</button>
       </span>
@@ -3480,6 +3529,7 @@ function projectCard(p) {
   tog.onclick = () => setOpen(body.style.display === "none");
   setOpen((() => { try { return localStorage.getItem("ubs_open_" + p.id) === "1"; } catch(e) { return false; } })());
   el.querySelector('[data-act="build"]').onclick = (ev) => { ev.stopPropagation(); startBuild(p); };
+  el.querySelector('[data-act="launch"]').onclick = (ev) => { ev.stopPropagation(); qlOpen({ target: p.id }); };
   if (el.querySelector('[data-act="buildto"]')) el.querySelector('[data-act="buildto"]').onclick = async () => {
     const pick = await pickDevices(p, { title: "Build and install to…", go: "Build & install", launch: true });
     const ids = pick && (Array.isArray(pick) ? pick : pick.ids);
@@ -6075,6 +6125,261 @@ $("lnAdd").onclick = () => {
   lnOpenModal(null);
 };
 
+// ---- ▶ Launch from a project / target card (ad-hoc run) --------------------- //
+// The manifest's Add devices, scoped to one project (or one of its targets):
+// tick the devices that can run it, then launch straight away as an unsaved
+// run, or hand the devices to the manifest. opts: { node: "" | a paired
+// machine, group: the project's id on that machine, target: a target's id }.
+// "Each device's target" (a project with several targets) gives each ticked
+// device the target that deploys to it by default, else the first that fits.
+const QL_SET_KEY = "ubs_ql_settings";
+function qlLoadSettings() {
+  let s = {}; try { s = JSON.parse(localStorage.getItem(QL_SET_KEY) || "{}") || {}; } catch(e) {}
+  const out = { ...LN_DEFAULTS };
+  for (const k of Object.keys(LN_DEFAULTS)) if (s[k] !== undefined) out[k] = s[k];
+  return out;
+}
+let qlResolveTimer = null, qlSeq = 0;
+function qlOpen(opts) {
+  const home = opts.node || "";
+  const projsOn = n => n ? ((peerOv(n) || {}).projects || []) : PROJS;
+  const groupsOn = n => n ? ((peerOv(n) || {}).groups || []) : GROUPS;
+  const seed = opts.target ? projsOn(home).find(t => t.id === opts.target) : null;
+  const groupId = opts.group || (seed && seed.group) || "";
+  const grp = groupsOn(home).find(g => g.id === groupId) || null;
+  const repo = repoKey((grp && grp.repo_url) || (seed && seed.repo_url) || "");
+  // A machine's targets in scope: the project's, or (another machine) the same repo's.
+  const targetsOn = n => projsOn(n).filter(t => !t.onboard_state && (
+    (n === home && ((groupId && t.group === groupId) || (seed && t.id === seed.id)))
+    || (repo && repoKey(t.repo_url) === repo)));
+  const machines = () => {
+    const out = [];
+    if (targetsOn("").length || !home) out.push("");
+    for (const p of pairedPeers()) {
+      const ov = peerOv(p.node_id);
+      if (p.node_id === home || (ov && ov.online && targetsOn(p.node_id).length)) out.push(p.node_id);
+    }
+    return out;
+  };
+
+  let node = home;
+  let tsel = seed ? seed.id : (targetsOn(home).length === 1 ? targetsOn(home)[0].id : "*");
+  const picked = new Set(), over = new Map();   // ticked device ids; "*" mode per-device target picks
+  let build = "", showOff = false, res = {};
+  const lp0 = seed && !home ? lpByName(seed.default_launch_profile || (grp && (grp.settings || {}).default_launch_profile) || "") : null;
+  let row = { choice: lp0 ? lp0.name : "", args: "", awake: lp0 ? lp0.keep_awake_minutes || 0 : 0 };
+  const settings = qlLoadSettings();
+  const my = ++qlSeq;
+
+  const targets = () => targetsOn(node);
+  const curT = () => tsel === "*" ? null : targets().find(t => t.id === tsel) || null;
+  const devList = () => node ? ((peerOv(node) || {}).devices || []) : DEVS;
+  const fits = d => { const t = curT(); return t ? compatible(t, d) : targets().some(t => compatible(t, d)); };
+  const usable = d => !!d.online;
+  const bestTarget = d => {
+    const ok = targets().filter(t => compatible(t, d));
+    return ok.find(t => defaultIds(t, devList()).includes(d.id)) || ok[0] || null;
+  };
+  const targetFor = id => {
+    if (tsel !== "*") return curT();
+    const d = devList().find(x => x.id === id);
+    return targets().find(t => t.id === over.get(id)) || (d && bestTarget(d)) || null;
+  };
+  const scopeName = () => curT() ? curT().name : grp ? grp.name : seed ? seed.name : "project";
+  const entries = () => [...picked].filter(id => devList().some(d => d.id === id && fits(d))).map(id => {
+    const t = targetFor(id);
+    return t ? lnFlattenProfile(lnFromRow(row, { ...(node ? { node } : {}), device: id, project_id: t.id,
+                                                 build: tsel === "*" ? "" : build })) : null;
+  }).filter(Boolean);
+  const plan = () => ({ name: `Launch · ${scopeName()}`, entries: entries(), ...settings });
+
+  $("qlTitle").textContent = `▶ Launch ${seed ? seed.name : grp ? grp.name : "project"}`;
+  $("qlErr").textContent = "";
+
+  const drawNode = () => {
+    const ms = machines();
+    $("qlNodeWrap").style.display = ms.length > 1 ? "block" : "none";
+    const me = ((PEER.list || {}).self || {}).name || "This machine";
+    $("qlNode").innerHTML = ms.map(n => n ? `<option value="${esc(n)}">${esc(peerName(n))}${(peerOv(n) || {}).online === false ? " — offline" : ""}</option>`
+                                          : `<option value="">${esc(me)} (this machine)</option>`).join("");
+    $("qlNode").value = node;
+  };
+  const drawTargets = () => {
+    const ts = targets();
+    if (tsel !== "*" && !ts.some(t => t.id === tsel)) tsel = ts.length === 1 ? ts[0].id : "*";
+    $("qlTarget").innerHTML = (ts.length > 1 ? `<option value="*">Each device's target (any of ${ts.length})</option>` : "")
+      + ts.map(t => `<option value="${esc(t.id)}">${esc(t.name)} · ${esc(PLAT_LABEL[platOf(t)] || platOf(t))}${t.branch ? " · ⎇ " + esc(t.branch) : ""}</option>`).join("");
+    if (!ts.length) $("qlTarget").innerHTML = `<option value="">No targets${node ? " on " + esc(peerName(node)) : ""}</option>`;
+    $("qlTarget").value = ts.length ? tsel : "";
+    $("qlTarget").disabled = !ts.length;
+    $("qlTargetNote").textContent = tsel === "*" && ts.length > 1
+      ? "Each ticked device runs the target that deploys to it by default (else the first that fits); change one beside the device." : "";
+    $("qlBuildWrap").style.display = tsel === "*" ? "none" : "block";
+  };
+  const drawDevices = () => {
+    const wrap = $("qlDevices"); wrap.innerHTML = "";
+    const ov = node ? peerOv(node) : null;
+    if (node && (!ov || !ov.online)) {
+      wrap.innerHTML = `<div class="meta">${esc(peerName(node))} isn't answering${ov && ov.error ? ": " + esc(ov.error) : ""}.</div>`;
+      $("qlShowOff").style.display = "none"; $("qlDevCount").textContent = ""; update(); return;
+    }
+    const all = sortByGroup(devList().filter(fits));
+    const on = all.filter(usable), off = all.filter(d => !usable(d));
+    // A ticked device that went away / stopped fitting is dropped.
+    for (const id of [...picked]) if (!all.some(d => d.id === id)) picked.delete(id);
+    $("qlShowOff").style.display = off.length ? "" : "none";
+    $("qlShowOff").textContent = showOff ? "Hide offline" : `Show ${off.length} offline`;
+    $("qlDevCount").textContent = all.length ? `· ${on.length} ready${picked.size ? ` · ${picked.size} ticked` : ""}` : "";
+    if (!all.length) {
+      wrap.innerHTML = `<div class="meta" style="padding:8px 0">No ${node ? esc(peerName(node)) + " " : ""}device can run ${esc(scopeName())}
+        (${esc([...new Set((curT() ? [curT()] : targets()).flatMap(allowedKinds))].map(k => KIND_LABEL[k] || k).join(" / ")) || "no device kinds"}).
+        Plug one in, or add one over WiFi / a simulator under Devices.</div>`;
+      update(); return;
+    }
+    if (!on.length && !showOff) wrap.innerHTML = `<div class="meta" style="padding:8px 0">None of the ${plural(all.length, "device")} that can run it is online right now.</div>`;
+    for (const d of showOff ? [...on, ...off] : on) {
+      const r = res[d.id];
+      const busy = node ? "" : LN.busy[d.id];
+      const el = document.createElement("div"); el.className = "pick"; el.style.cursor = "default";
+      const tOpts = tsel === "*" && picked.has(d.id) ? targets().filter(t => compatible(t, d)) : [];
+      const tCur = targetFor(d.id);
+      el.innerHTML = `<label style="display:flex; align-items:center; gap:10px; flex:1; min-width:0; cursor:pointer">
+          <input type="checkbox" ${picked.has(d.id) ? "checked" : ""}>
+          <span class="${dotCls(d)}"></span>
+          <div style="flex:1; min-width:0"><b>${esc(d.name)}</b> <span class="badge">${esc(d.kind_label || d.kind || "")}</span>${node ? "" : groupBadges(d)}
+            <div class="meta">${esc(devState(d))}${busy ? ` · in launch run “${esc(busy)}”` : ""}</div>
+            ${picked.has(d.id) && r ? (r.state !== "pending" ? `<div class="ln-warn">⚠ ${esc(r.note || r.state)} — will be skipped</div>`
+              : `<div class="meta">${r.version_label ? `${settings.install ? "installs" : "launches"} ${esc(r.version_label)}` : ""}${r.note ? `${r.version_label ? " · " : ""}<span class="ln-warn">${r.takeover ? "↻ " : ""}${esc(r.note)}</span>` : ""}</div>`) : ""}
+          </div></label>
+        ${tOpts.length > 1 ? `<select aria-label="Target for ${esc(d.name)}" style="flex:0 1 180px; width:auto; padding:6px 8px; font-size:13px">${
+          tOpts.map(t => `<option value="${esc(t.id)}" ${tCur && tCur.id === t.id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>`
+          : tOpts.length === 1 ? `<span class="badge proj" style="flex:0 0 auto">${esc(tOpts[0].name)}</span>` : ""}`;
+      el.querySelector("input").onchange = ev => { ev.target.checked ? picked.add(d.id) : picked.delete(d.id); drawDevices(); resolveSoon(); };
+      const ts = el.querySelector("select");
+      if (ts) ts.onchange = () => { over.set(d.id, ts.value); resolveSoon(); };
+      wrap.appendChild(el);
+    }
+    update();
+  };
+  // Tick what this target / project deploys to by default (online ones); else the only one ready.
+  const preselect = () => {
+    picked.clear(); over.clear();
+    const ready = devList().filter(d => fits(d) && usable(d));
+    for (const d of ready) if ((curT() ? [curT()] : targets()).some(t => defaultIds(t, devList()).includes(d.id))) picked.add(d.id);
+    if (!picked.size && ready.length === 1) picked.add(ready[0].id);
+  };
+  const loadBuilds = async () => {
+    const mySeq = qlSeq, sel = $("qlBuild"), t = curT();
+    if (!t) { update(); return; }
+    if (node) {
+      sel.innerHTML = `<option value="">Latest successful build on ${esc(peerName(node))} when it runs</option>`;
+      sel.value = ""; sel.disabled = true; build = ""; update(); return;
+    }
+    sel.innerHTML = "<option>Loading…</option>"; sel.disabled = true;
+    let list = [];
+    try {
+      const r = await (await fetch(`/api/builds?project_id=${encodeURIComponent(t.id)}&state=success&limit=200`)).json();
+      list = (r.builds || []).filter(b => isInstallable(b) && !(t.platform === "android" && isAab(b)));
+    } catch(e) {}
+    if (mySeq !== qlSeq || curT() !== t) return;
+    const latest = list[0];
+    sel.innerHTML = `<option value="">Latest successful build${latest ? ` (${esc(latest.version_label || latest.created_iso)})` : " (none yet)"}</option>`
+      + list.map(b => `<option value="${esc(b.id)}">${esc(buildOptionText(b))}</option>`).join("");
+    sel.value = list.some(b => b.id === build) ? build : "";
+    build = sel.value; sel.disabled = false;
+    update();
+  };
+  const drawLaunch = () => {
+    $("qlLaunch").innerHTML = "";
+    const lr = launchRow(row, { peers: true, peerNode: node, onChange: resolveSoon });
+    lr.style.padding = "0"; lr.style.borderBottom = "none";
+    $("qlLaunch").appendChild(lr);
+  };
+  const drawSettings = () => {
+    const s = settings;
+    $("qlTimeout").value = s.timeout_minutes; $("qlInstall").checked = s.install; $("qlCapture").checked = s.capture_logs;
+    $("qlStopApps").checked = s.stop_apps; $("qlRecord").checked = !!s.record_screens; $("qlShutVirt").checked = s.shutdown_virtual !== false;
+    $("qlSetSum").textContent = [`auto-stop ${fmtMins(s.timeout_minutes)}`, s.install ? "install + launch" : "launch only",
+      s.capture_logs ? "logs captured" : "no logs", ...(s.record_screens ? ["screens recorded"] : []),
+      s.stop_apps ? "apps stopped at the end" : "apps left running"].join(" · ");
+  };
+  const saveSettings = () => { try { localStorage.setItem(QL_SET_KEY, JSON.stringify(settings)); } catch(e) {} drawSettings(); };
+  for (const [id, k] of [["qlInstall", "install"], ["qlCapture", "capture_logs"], ["qlStopApps", "stop_apps"], ["qlShutVirt", "shutdown_virtual"], ["qlRecord", "record_screens"]])
+    $(id).onchange = () => { settings[k] = $(id).checked; saveSettings(); if (k === "install") resolveSoon(); };
+  $("qlTimeout").oninput = () => { const v = parseInt($("qlTimeout").value); if (v > 0) { settings.timeout_minutes = Math.min(720, v); saveSettings(); } };
+
+  // What would run (latest → a build code, missing builds, devices in another run).
+  const resolveSoon = () => { clearTimeout(qlResolveTimer); qlResolveTimer = setTimeout(resolve, 250); };
+  const resolve = async () => {
+    const es = entries(), mySeq = qlSeq;
+    if (!es.length) { res = {}; update(); return; }
+    const key = JSON.stringify(es);
+    try {
+      const r = await api("POST", "/api/launch-plans/resolve", { plan: plan() });
+      if (mySeq !== qlSeq || key !== JSON.stringify(entries())) return;
+      res = Object.fromEntries((r.entries || []).map(x => [x.device, x]));
+    } catch(e) { res = {}; }
+    drawDevices();
+  };
+  const update = () => {
+    const es = entries(), n = es.length;
+    const ready = es.filter(e => (res[e.device] || {}).state === "pending").length;
+    const known = es.filter(e => res[e.device]).length === n;
+    $("qlGo").disabled = !n || (known && !ready);
+    $("qlGo").textContent = !n ? "▶ Launch" : `▶ Launch on ${known ? ready : n} device${(known ? ready : n) === 1 ? "" : "s"}`
+      + (known && ready < n ? ` (${n - ready} skipped)` : "")
+      + (es.some(e => (res[e.device] || {}).takeover) ? " · restarts running apps" : "");
+    $("qlToManifest").disabled = !n;
+  };
+
+  $("qlNode").onchange = async () => {
+    node = $("qlNode").value; build = ""; res = {};
+    tsel = targets().length === 1 ? targets()[0].id : (seed && targets().some(t => t.id === seed.id) ? seed.id : "*");
+    drawTargets(); preselect(); drawDevices(); drawLaunch(); loadBuilds(); resolveSoon();
+    if (node) { await loadPeers(true); if (my === qlSeq && $("qlNode").value === node) { drawTargets(); drawDevices(); } }
+  };
+  $("qlTarget").onchange = () => {
+    tsel = $("qlTarget").value; build = ""; res = {};
+    drawTargets(); preselect(); drawDevices(); loadBuilds(); resolveSoon();
+  };
+  $("qlBuild").onchange = () => { build = $("qlBuild").value; resolveSoon(); };
+  $("qlShowOff").onclick = () => { showOff = !showOff; drawDevices(); };
+  const close = () => { $("qlModal").style.display = "none"; qlSeq++; clearTimeout(qlResolveTimer); };
+  $("qlClose").onclick = close;
+  $("qlModal").onclick = ev => { if (ev.target === $("qlModal")) close(); };
+  $("qlToManifest").onclick = () => {
+    const es = entries(); if (!es.length) return;
+    for (const e of es) {
+      const i = LN.entries.findIndex(x => lnKey(x) === lnKey(e));
+      if (i >= 0) LN.entries[i] = e; else LN.entries.push(e);
+    }
+    close();
+    history.replaceState(null, "", "#launch"); switchMain("launch"); lnChanged();
+    $("lnManifest").scrollIntoView({ behavior: "smooth" });
+  };
+  $("qlGo").onclick = async () => {
+    $("qlErr").textContent = "";
+    const es = entries();
+    const skipped = es.filter(e => res[e.device] && res[e.device].state !== "pending");
+    if (skipped.length && !confirm(`${plural(skipped.length, "device")} will be skipped:\n` + skipped.map(e =>
+          `• ${res[e.device].device_name || (devOn(e.node, e.device) || {}).name || e.device}: ${res[e.device].note || res[e.device].state}`).join("\n")
+          + "\n\nLaunch the rest?")) return;
+    $("qlGo").disabled = true; $("qlGo").textContent = "Starting…";
+    try {
+      const run = await api("POST", "/api/launch-runs", { plan: plan() });
+      close();
+      history.replaceState(null, "", "#launch"); switchMain("launch");
+      lnShowRun(run.id); await lnLoadRuns(); lnLoadPlans();
+      $("lnRunView").scrollIntoView({ behavior: "smooth" });
+    } catch(e) { $("qlErr").textContent = "Launch failed: " + e.message; update(); }
+  };
+
+  drawNode(); drawTargets(); preselect(); drawDevices(); drawLaunch(); drawSettings(); loadBuilds(); resolveSoon();
+  $("qlModal").style.display = "flex";
+  // The peer's device list may be a few seconds old: refresh it, then redraw.
+  if (node) loadPeers(true).then(() => { if (my === qlSeq) { drawTargets(); drawDevices(); } }).catch(() => {});
+}
+
 // ---- runs -------------------------------------------------------------------- //
 const RUN_ICON = { pending: "…", deploying: "⇣", running: "●", exited: "⏏", stopped: "■", failed: "✕", skipped: "–" };
 const RUN_TEXT = { pending: "waiting", deploying: "deploying", running: "running", exited: "app exited",
@@ -6902,6 +7207,7 @@ function peerProjectSection(p, ov, g, items, canEdit) {
         <span class="caret">▸</span> ${esc(g ? g.name : "Other targets")}
         <span class="hint" style="font-weight:400">${plural(items.length, "target")}${nb ? ` · ${nb} branch${nb === 1 ? "" : "es"}` : ""}</span></button>
       ${g ? `<span class="sec-tools">
+        ${items.some(t => !t.onboard_state) ? `<button class="sec" data-act="launch" ${dis || `title="Launch ${esc(g.name)} on ${esc(ov.name || p.name)}'s devices"`}>▶ Launch</button>` : ""}
         <button class="sec" data-act="gset" ${dis || `title="${esc(g.name)}'s shared settings, debug-only defines and devices on ${esc(ov.name || p.name)}"`}>⚙ Project</button>
         <button class="sec" data-act="addt" ${dis || `title="Another build of this repo on ${esc(ov.name || p.name)}"`}>+ Target</button>
       </span>` : ""}
@@ -6938,6 +7244,8 @@ function peerProjectSection(p, ov, g, items, canEdit) {
     const gs = sec.querySelector('[data-act="gset"]'), at = sec.querySelector('[data-act="addt"]');
     gs.onclick = () => openPeerGroupPanel(node, g.id, "settings", undefined, gs);
     at.onclick = () => openPeerGroupPanel(node, g.id, "target", undefined, at);
+    const lb = sec.querySelector('[data-act="launch"]');
+    if (lb) lb.onclick = () => qlOpen({ node, group: g.id });
   }
   return sec;
 }
@@ -6996,6 +7304,8 @@ function peerCard(p, ov, t, inGroup) {
         <button class="sec icon-btn" data-act="edit" aria-label="Edit" ${!ov.online || ov.error ? `disabled title="That machine isn't answering"` : t.onboard_state ? `disabled title="Still being set up on that machine"`
           : `title="Edit this target's settings on ${esc(ov.name || p.name)}, saved there"`}>⚙</button>
         ${inGroup ? `<button class="sec icon-btn" data-act="dup" aria-label="Duplicate" ${t.onboard_state ? "disabled" : ""} title="Duplicate: a new target on ${esc(ov.name || p.name)} starting as a copy of this one">⧉</button>` : ""}
+        <button class="sec" data-act="launch" ${!ov.online || ov.error ? `disabled title="That machine isn't answering"` : t.onboard_state ? `disabled title="Still being set up on that machine"`
+          : `title="Launch it on ${esc(ov.name || p.name)}'s devices (an ad-hoc launch run)"`} aria-label="Launch">▶<span class="ql-lbl"> Launch</span></button>
         <button data-act="build" ${why ? `disabled title="${esc(why)}"` : `title="Build it on ${esc(ov.name || p.name)}, as its own Build button does"`}>Build</button>
       </span>
     </div>
@@ -7017,6 +7327,7 @@ function peerCard(p, ov, t, inGroup) {
     const b = await api("POST", `/api/peers/${encodeURIComponent(p.node_id)}/build/${encodeURIComponent(t.id)}`, {});
     return b.state === "queued" && ov.current ? "Queued behind the build running there." : "Build started.";
   });
+  el.querySelector('[data-act="launch"]').onclick = () => qlOpen({ node: p.node_id, group: t.group, target: t.id });
   const ed = el.querySelector('[data-act="edit"]'), area = el.querySelector(".editArea");
   ed.onclick = () => {
     if (area.style.display === "block") { area.style.display = "none"; renderPeers(); return; }
@@ -7107,7 +7418,7 @@ setInterval(refreshHost, 3000);
 refreshStatus();
 setInterval(refreshStatus, 4000);  // keep the page live without a reload
 setInterval(() => { if ($("picker").style.display === "none" && $("devPanel").style.display === "none"
-                         && $("lnModal").style.display === "none") loadDevices(); }, 15000);
+                         && $("lnModal").style.display === "none" && $("qlModal").style.display === "none") loadDevices(); }, 15000);
 setInterval(() => { if ($("runView").style.display !== "none") loadDevices(); }, 8000);
 
 // ---- Playback: a run's screen recordings + device logs on one timeline ----- //
