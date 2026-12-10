@@ -206,11 +206,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
   /* Project (repo) -> Branch -> Target hierarchy */
   .proj-section { border:1px solid #2a2f3a; border-radius:14px; margin:12px 0; padding:8px 10px 4px;
                   background:#14171d; }
-  .peer-section { border-style:dashed; }
-  .peer-section .sec-head a { font-size:13px; white-space:nowrap; }
-  .peer-section > .peer-busy, .peer-section > .tprog { margin:2px 0 8px; }
   .peer-card { padding:10px 12px; }
-  .peer-section .peer-proj { border-style:solid; border-color:#252a35; margin:8px 0; }
+  /* A paired machine's targets inside a project: a dashed block per machine. */
+  .remote-list:empty { display:none; }
+  .remote-list { margin:4px 0 6px; }
+  .peer-proj { border-style:dashed; border-color:#334055; background:#12151b; margin:8px 0; }
+  .peer-proj .branch { margin-left:4px; }
+  .remote-only { border-style:dashed; }
+  .peer-machine { padding:10px 12px; }
+  .peer-machine .sec-head a { font-size:13px; white-space:nowrap; }
+  .peer-machine .tprog { margin:6px 0 0; }
   .peer-card .btn-row { margin-top:8px; }
   .remote-note { color:#93c5fd; opacity:.9; margin-bottom:6px; }
   .peer-card .proj-name { font-weight:600; }
@@ -510,6 +515,39 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .tprog { margin-top:6px; }
   .tprog .tp-head { font-size:12px; display:flex; gap:6px; align-items:baseline; flex-wrap:wrap; }
   .tprog .tp-head a { font-size:12px; }
+  /* ---- Wide screens ---------------------------------------------------
+     Below 1100px the page is the phone layout: one 720px column. Wider than
+     that, the page uses the whole window: projects sit side by side (at least
+     --projcol each, sharing the width), and card lists (targets in a branch,
+     builds, launch plans, devices, settings groups) flow into columns of
+     about --col each. The page still scrolls vertically. */
+  :root { --col:520px; --projcol:560px; }
+  @media (min-width:1100px) {
+    body { max-width:none; }
+    /* Projects side by side; inside a wide project column its targets flow
+       into columns too. */
+    #projects { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(var(--projcol), 100%), 1fr));
+                column-gap:12px; align-items:start; }
+    #projects > .proj-section { margin:0 0 12px; min-width:0; }
+    #projects > .meta { grid-column:1 / -1; }
+    #peerProjects { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(var(--col), 100%), 1fr));
+                    column-gap:12px; align-items:start; }
+    #peerProjects > h2, #peerProjects > .meta { grid-column:1 / -1; }
+    .branch, #history, #allbuilds, #lnPlans, #stForm {
+      display:grid; grid-template-columns:repeat(auto-fill, minmax(min(var(--col), 100%), 1fr));
+      column-gap:12px; align-items:start; }
+    .branch > .branch-head { grid-column:1 / -1; }
+    #history > .meta, #allbuilds > .meta, #lnPlans > .meta { grid-column:1 / -1; }
+    #history > .card, #allbuilds > .card, #lnPlans > .card, #stForm > .card { margin:0 0 12px; }
+    #devices { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(380px, 100%), 1fr));
+               column-gap:24px; }
+    #devices > .meta { grid-column:1 / -1; }
+    #devices > .dev:last-child { border-bottom:1px solid #222733; }
+    /* Bars and one-off forms would only stretch, so they keep a readable width. */
+    .maintabs, #groupBar, #buildFilters, #toggleAdd { max-width:960px; }
+    #addPanel, #addDevPanel, #addVirtPanel, #paneSettings > .card, #paneStorage > .card,
+    #paneStorage > details.card, #lnManifest { max-width:1200px; }
+  }
 </style>
 </head>
 <body>
@@ -640,6 +678,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   <div id="paneBuilds">
   <div id="projects"></div>
+  <div id="peerHold" hidden></div>
   <div id="peerProjects"></div>
 
   <button class="full sec" id="toggleAdd" title="Clone a repo the server doesn't have yet. For another build of a repo you already have, use + Target on its project.">+ New project (another repo)</button>
@@ -2711,6 +2750,9 @@ function renderAllChips() {
 // each record the server calls a project is a TARGET: one build configuration
 // of a branch (dev / release / Quest …). Targets of one branch can build in
 // the same folder, so a dev and a release build cost one clone.
+// Which project a section is: its repo, so a paired machine's project of the
+// same repo lands in this machine's section. g = null: targets outside any project.
+const groupRkey = g => !g ? "_loose" : (repoKey(g.repo_url) || "id:" + g.id);
 const secOpen = k => { try { return localStorage.getItem("ubs_sec_" + k) !== "0"; } catch(e) { return true; } };
 const splitDefs = s => String(s || "").split(/[;,\s]+/).map(x => x.trim()).filter(Boolean);
 const debugDefsOf = (p, ctx = LOCAL_CTX) => splitDefs((ctxGroup(ctx, p.group) || {}).debug_defines);
@@ -2725,9 +2767,12 @@ async function loadProjects() {
   // The ⚙ Project / + Target panels live inside a section; park them while the
   // sections are rebuilt, then put an open one back (with what was typed in it).
   const panels = [$("groupPanel"), $("branchPanel")];
-  const inPeer = pn => $("peerProjects").contains(pn) && pn.style.display !== "none";
+  const inPeer = pn => !!pn.closest(".peer-proj, #peerProjects") && pn.style.display !== "none";
   const openPanel = panels.find(pn => pn.style.display !== "none" && !inPeer(pn));
   $("groupBar").after(...panels.filter(pn => !inPeer(pn)));
+  // A paired machine's targets in a project with an editor open survive the
+  // rebuild (renderPeers puts them back); the rest are redrawn.
+  $("peerHold").append(...[...wrap.querySelectorAll(".peer-proj")].filter(peerEditing));
   wrap.innerHTML = "";
   if (!projs.length) {
     wrap.innerHTML = '<div class="card meta">No projects yet. “+ New project” below clones a repo.</div>';
@@ -2751,6 +2796,7 @@ async function loadProjects() {
 function projectSection(g, items) {
   const key = g ? g.id : "_loose";
   const sec = document.createElement("div"); sec.className = "proj-section"; sec.dataset.section = key;
+  sec.dataset.rkey = groupRkey(g);
   const branches = [...new Set(items.map(p => p.branch || "?"))]
     .sort((a, b) => (b === "main") - (a === "main") || a.localeCompare(b));
   const nb = branches.length;
@@ -2784,7 +2830,8 @@ function projectSection(g, items) {
     if (add) add.onclick = () => openGroupPanel("target", g, { branch: b });
     body.appendChild(br);
   }
-  if (!items.length) body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No targets yet — + Target adds one.</div>`;
+  if (!items.length) body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No targets yet here — + Target adds one.</div>`;
+  body.insertAdjacentHTML("beforeend", `<div class="remote-list"></div>`);   // paired machines' targets (renderPeers)
   const tog = sec.querySelector('[data-act="sec"]');
   const setOpen = open => {
     body.style.display = open ? "" : "none";
@@ -2918,6 +2965,11 @@ function openGroupPanel(kind, g, preset, ctx = LOCAL_CTX) {
   // Make sure the section is expanded so the panel is visible.
   const body = sec.querySelector(".sec-body");
   if (body.style.display === "none") sec.querySelector('[data-act="sec"]').click();
+  // A paired machine's targets sit inside a project section: open that too.
+  for (let up = sec.parentElement && sec.parentElement.closest(".proj-section"); up; up = up.parentElement && up.parentElement.closest(".proj-section")) {
+    const ub = up.querySelector(":scope > .sec-body");
+    if (ub && ub.style.display === "none") up.querySelector(':scope > .sec-head [data-act="sec"]').click();
+  }
   sec.querySelector("[data-slot]").appendChild(pn);
   pn.dataset.gid = key; pn.style.display = "block";
   kind === "settings" ? renderGroupPanel(g, ctx) : renderTargetPanel(g, preset || {}, ctx);
@@ -7108,28 +7160,60 @@ async function loadPeers(force) {
 const peerEditing = sec => [...sec.querySelectorAll(".editArea, #groupPanel, #branchPanel")]
   .some(x => x.style.display === "block");
 
+// Paired machines' targets are shown by project, not by machine: each
+// project's section (same repo) gets a collapsible block per machine with that
+// machine's targets in it, under this machine's own. A project that only a
+// paired machine has gets a section of its own after this machine's. The list
+// under the projects is just the machines: online or not, what they're building.
 function renderPeers() {
-  const wrap = $("peerProjects");
+  const wrap = $("peerProjects"), projWrap = $("projects"), hold = $("peerHold");
   if (!wrap || !PEER.list) return;
   const g = CUR_GROUP ? groupById(CUR_GROUP) : null;
   const want = g ? repoKey(g.repo_url) : "";
-  const frozen = new Map([...wrap.querySelectorAll(":scope > .peer-section")]
-    .filter(peerEditing).map(e => [e.dataset.node, e]));
+  // A machine's block with an editor open in it (Edit, ⚙ Project, + Target)
+  // isn't rebuilt by the 5 s refresh, so what's typed stays put.
+  const frozen = new Map([...projWrap.querySelectorAll(".peer-proj"), ...hold.querySelectorAll(".peer-proj")]
+    .filter(peerEditing).map(e => [e.dataset.section, e]));
   // The shared ⚙ Project / + Target panels go back to their parking spot
-  // unless they're open in a kept section.
+  // unless they're open in a kept block.
   for (const pn of [$("groupPanel"), $("branchPanel")])
-    if (wrap.contains(pn) && ![...frozen.values()].some(sec => sec.contains(pn))) {
+    if ((pn.closest(".peer-proj, .remote-only") || wrap.contains(pn)) && ![...frozen.values()].some(sec => sec.contains(pn))) {
       pn.style.display = "none"; $("groupBar").after(pn);
     }
+  projWrap.querySelectorAll(".peer-proj, :scope > .remote-only").forEach(e => e.remove());
+  hold.innerHTML = "";
   wrap.innerHTML = "";
-  for (const p of PEER.list.paired || []) {
-    if (frozen.has(p.node_id)) { wrap.appendChild(frozen.get(p.node_id)); continue; }
+  const sections = new Map([...projWrap.querySelectorAll(":scope > .proj-section")].map(s => [s.dataset.rkey, s]));
+  const onlyThere = new Map();   // rkey -> { sec, targets for its glance }
+  const paired = PEER.list.paired || [];
+  if (paired.length) wrap.insertAdjacentHTML("beforeend", `<h2>Paired machines</h2>`);
+  for (const p of paired) {
     const ov = PEER.ov[p.node_id] || { online: p.online, error: p.error, projects: [], groups: [], queued: [] };
     let projs = ov.projects || [];
-    // One project picked: show the other machine's targets of the same repo.
-    if (CUR_GROUP) { projs = want ? projs.filter(t => repoKey(t.repo_url) === want) : []; if (!projs.length) continue; }
-    wrap.appendChild(peerSection(p, ov, projs));
+    // One project picked: only the other machine's targets of the same repo.
+    if (CUR_GROUP) projs = want ? projs.filter(t => repoKey(t.repo_url) === want) : [];
+    wrap.appendChild(peerMachineRow(p, ov, projs));
+    const groups = (ov.groups || []).filter(pg => !CUR_GROUP || projs.some(t => t.group === pg.id));
+    const known = new Set(groups.map(pg => pg.id));
+    const parts = groups.map(pg => [pg, projs.filter(t => t.group === pg.id)]);
+    const loose = projs.filter(t => !known.has(t.group));
+    if (loose.length) parts.push([null, loose]);
+    const canEdit = !!ov.online && !ov.error;
+    for (const [pg, items] of parts) {
+      const rkey = groupRkey(pg);
+      let host = sections.get(rkey);
+      if (!host) {
+        if (CUR_GROUP && rkey !== want) continue;
+        let o = onlyThere.get(rkey);
+        if (!o) { o = { sec: remoteOnlySection(pg, rkey), ts: [] }; onlyThere.set(rkey, o); projWrap.appendChild(o.sec); }
+        o.ts.push(...peerGlanceTargets(p, ov, items));
+        host = o.sec;
+      }
+      const sid = `${p.node_id}:${pg ? pg.id : "_loose"}`;
+      host.querySelector(".remote-list").appendChild(frozen.get(sid) || peerProjectSection(p, ov, pg, items, canEdit));
+    }
   }
+  for (const o of onlyThere.values()) renderGlanceTargets(o.sec.querySelector("[data-remote-glance]"), o.ts);
   if (!CUR_GROUP) for (const f of PEER.list.found || []) {
     const el = document.createElement("div"); el.className = "card meta";
     el.innerHTML = `🖥 Found <b>${esc(f.name)}</b>${f.os ? ` (${esc(OS_LABEL[f.os] || f.os)})` : ""} on the network.
@@ -7160,42 +7244,48 @@ function openPeerGroupPanel(node, gid, kind, preset, btn) {
   });
 }
 
-function peerSection(p, ov, projs) {
-  const key = "peer_" + p.node_id;
-  const sec = document.createElement("div"); sec.className = "proj-section peer-section"; sec.dataset.node = p.node_id;
+const peerStateHtml = ov => ov.online === false ? `<span class="dot-off">○ offline</span>`
+  : ov.error ? `<span class="dot-warn">● ${esc(ov.error.includes("token") ? "pair again" : "problem")}</span>`
+  : ov.online ? `<span class="dot-on">● online</span>` : `<span class="dot-off">○ checking…</span>`;
+
+// One paired machine in the list under the projects: whether it's answering,
+// how its targets are doing, and its running build (its targets are in the
+// projects above).
+function peerMachineRow(p, ov, projs) {
+  const el = document.createElement("div"); el.className = "card peer-machine"; el.dataset.node = p.node_id;
   const os = OS_LABEL[ov.os || p.os] || ov.os || p.os || "";
-  const state = ov.online === false ? `<span class="dot-off">○ offline</span>`
-    : ov.error ? `<span class="dot-warn">● ${esc(ov.error.includes("token") ? "pair again" : "problem")}</span>`
-    : ov.online ? `<span class="dot-on">● online</span>` : `<span class="dot-off">○ checking…</span>`;
-  const busy = ov.online !== false ? peerBusyHtml(p, ov) : "";
   // X / Y: targets whose newest finished build succeeded, of those with a build.
   const built = projs.filter(t => t.status && t.status.last && t.status.last.state !== "running");
   const green = built.filter(t => t.status.last.state === "success").length;
   const health = built.length ? ` <span class="badge ${green === built.length ? "ok" : green ? "amber" : "bad"}"
     title="Targets whose last build succeeded, of the ${built.length} with a build">✓ ${green}/${built.length} succeeding</span>` : "";
-  // Its projects (groups): the ones with targets here, plus (unfiltered) empty ones.
-  const groups = (ov.groups || []).filter(g => !CUR_GROUP || projs.some(t => t.group === g.id));
-  const nProj = groups.length;
+  el.innerHTML = `
+    <div class="sec-head">
+      <span><b>🖥 ${esc(ov.name || p.name)}</b>
+        <span class="hint">${os ? esc(os) + " · " : ""}${plural(projs.length, "target")}</span>${health}</span>
+      <span class="hint">${peerStateHtml(ov)} · <a href="${peerUrl(ov.url || p.url, "/")}" target="_blank" rel="noopener"
+        title="Logs, Install, devices and Settings on that machine's own page">Open its page ↗</a></span>
+    </div>
+    ${ov.online !== false ? peerBusyHtml(p, ov) : ""}
+    ${ov.error ? `<div class="meta" style="color:#fbbf24">${esc(ov.error)}</div>` : ""}`;
+  return el;
+}
+
+// A project only paired machines have (no section of this machine's for its
+// repo): a section like this machine's, holding just their targets.
+function remoteOnlySection(g, rkey) {
+  const key = "ronly_" + rkey;
+  const sec = document.createElement("div"); sec.className = "proj-section remote-only"; sec.dataset.rkey = rkey;
   sec.innerHTML = `
     <div class="sec-head">
       <button class="sec collapser" data-act="sec" aria-expanded="true">
-        <span class="caret">▸</span> 🖥 ${esc(ov.name || p.name)}
-        <span class="hint" style="font-weight:400">${os ? esc(os) + " · " : ""}${nProj ? plural(nProj, "project") + " · " : ""}${plural(projs.length, "target")}</span>${health}</button>
-      <span class="hint">${state} · <a href="${peerUrl(ov.url || p.url, "/")}" target="_blank" rel="noopener"
-        title="Logs, Install, devices and Settings on that machine's own page">Open its page ↗</a></span>
+        <span class="caret">▸</span> ${esc(g ? g.name : "Other targets")}
+        <span class="hint" style="font-weight:400">only on paired machines</span></button>
     </div>
-    ${busy}
-    ${ov.error ? `<div class="meta" style="color:#fbbf24">${esc(ov.error)}</div>` : ""}
-    <div class="sec-body"></div>`;
-  const body = sec.querySelector(".sec-body");
-  const canEdit = !!ov.online && !ov.error;
-  for (const g of groups) body.appendChild(peerProjectSection(p, ov, g, projs.filter(t => t.group === g.id), canEdit));
-  const known = new Set(groups.map(g => g.id));
-  const loose = projs.filter(t => !known.has(t.group));
-  if (loose.length) body.appendChild(peerProjectSection(p, ov, null, loose, canEdit));
-  if (!projs.length && !nProj && !ov.error && ov.online)
-    body.innerHTML = `<div class="meta" style="margin:6px 0 10px">No projects on ${esc(ov.name || p.name)} yet.</div>`;
-  const tog = sec.querySelector('[data-act="sec"]');
+    <div class="meta sec-repo">${g ? esc(g.repo_url) : "Adopted folders without a remote"}</div>
+    <div class="sec-glance" data-remote-glance></div>
+    <div class="sec-body"><div class="remote-list"></div></div>`;
+  const body = sec.querySelector(".sec-body"), tog = sec.querySelector('[data-act="sec"]');
   const setOpen = o => { body.style.display = o ? "" : "none"; tog.setAttribute("aria-expanded", o ? "true" : "false"); };
   tog.onclick = () => {
     const o = body.style.display === "none";
@@ -7206,9 +7296,10 @@ function peerSection(p, ov, projs) {
   return sec;
 }
 
-// One of a paired machine's projects, laid out like this machine's
-// (projectSection): header with ⚙ Project / + Target, then its branches and
-// their targets. g = null: its targets outside any project.
+// One paired machine's targets in a project, inside that project's section:
+// a collapsible block headed by the machine, with ⚙ Project / + Target for its
+// copy of the project, then its branches and their targets. g = null: its
+// targets outside any project.
 function peerProjectSection(p, ov, g, items, canEdit) {
   const node = p.node_id, key = `peer_${node}_${g ? g.id : "_loose"}`;
   const sec = document.createElement("div"); sec.className = "proj-section peer-proj";
@@ -7220,15 +7311,15 @@ function peerProjectSection(p, ov, g, items, canEdit) {
   sec.innerHTML = `
     <div class="sec-head">
       <button class="sec collapser" data-act="sec" aria-expanded="true">
-        <span class="caret">▸</span> ${esc(g ? g.name : "Other targets")}
+        <span class="caret">▸</span> 🖥 ${esc(ov.name || p.name)}
         <span class="hint" style="font-weight:400">${plural(items.length, "target")}${nb ? ` · ${nb} branch${nb === 1 ? "" : "es"}` : ""}</span></button>
+      ${ov.online === false || ov.error ? `<span class="hint">${peerStateHtml(ov)}</span>` : ""}
       ${g ? `<span class="sec-tools">
         ${items.some(t => !t.onboard_state) ? `<button class="sec" data-act="launch" ${dis || `title="Launch ${esc(g.name)} on ${esc(ov.name || p.name)}'s devices"`}>▶ Launch</button>` : ""}
         <button class="sec" data-act="gset" ${dis || `title="${esc(g.name)}'s shared settings, debug-only defines and devices on ${esc(ov.name || p.name)}"`}>⚙ Project</button>
         <button class="sec" data-act="addt" ${dis || `title="Another build of this repo on ${esc(ov.name || p.name)}"`}>+ Target</button>
       </span>` : ""}
     </div>
-    <div class="meta sec-repo">${g ? esc(g.repo_url) : "Adopted folders without a remote"}</div>
     <div class="sec-glance" data-peer-glance></div>
     <div data-slot></div>
     <div class="sec-body"></div>`;
