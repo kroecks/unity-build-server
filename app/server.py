@@ -66,6 +66,7 @@ the webhook, no request input is ever passed through a shell string.
 
 import asyncio
 import hashlib
+import html
 import hmac
 import json
 import os
@@ -3368,6 +3369,12 @@ async def index(request: Request) -> str:
     if not BUILD_TOKEN:
         return INDEX_HTML.replace("<script>", "<script>window.UBS_SETUP = true;\n", 1)
     if request_authed(request):
+        # Name the tab "Unity Build · <machine>" from the first paint, the same
+        # title the page sets once it loads, so it doesn't change after load.
+        name = PEERS.name
+        if name:
+            return INDEX_HTML.replace("<title>Unity Build</title>",
+                                      f"<title>Unity Build · {html.escape(name)}</title>", 1)
         return INDEX_HTML
     return LOGIN_HTML
 

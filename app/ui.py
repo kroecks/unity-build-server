@@ -4338,7 +4338,7 @@ function setUnlockWaits(st) {
   } else {
     clearInterval(UNLOCK.timer); clearInterval(UNLOCK.fast);
     UNLOCK.timer = UNLOCK.fast = 0;
-    document.title = UNLOCK.baseTitle;
+    setTitle(UNLOCK.baseTitle);
   }
 }
 function fmtLeft(s) {
@@ -4358,8 +4358,11 @@ function tickUnlock() {
     el.classList.toggle("urgent", left <= 20);
     minLeft = Math.min(minLeft, left);
   });
-  if (minLeft !== Infinity) document.title = `🔒 ${fmtLeft(minLeft)} · ${UNLOCK.baseTitle}`;
+  setTitle(minLeft !== Infinity ? `🔒 ${fmtLeft(minLeft)} · ${UNLOCK.baseTitle}` : UNLOCK.baseTitle);
 }
+// One writer for the tab title, and only when it actually changes, so the
+// tab doesn't flicker as the status poll and the peers refresh take turns.
+function setTitle(t) { if (document.title !== t) document.title = t; }
 
 async function refreshStatus() {
   let st;
@@ -7067,7 +7070,10 @@ async function loadPeers(force) {
   try { PEER.list = await (await fetch("/api/peers")).json(); } catch(e) { return; }
   const me = PEER.list.self || {};
   $("nodeName").textContent = me.name ? "· " + me.name : "";
-  document.title = me.name ? `Unity Build · ${me.name}` : "Unity Build";
+  // The base the unlock countdown builds on, too — otherwise its next poll
+  // resets the tab to the plain title captured at page load.
+  UNLOCK.baseTitle = me.name ? `Unity Build · ${me.name}` : "Unity Build";
+  if (!UNLOCK.waits.length) setTitle(UNLOCK.baseTitle);
   if (force || peersVisible()) {
     await Promise.all((PEER.list.paired || []).map(async p => {
       try {
